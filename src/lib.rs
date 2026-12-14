@@ -202,10 +202,6 @@ mod backends;
     feature = "aws-sns-sqs",
     feature = "redis-streams"
 ))]
-#[cfg_attr(
-    all(feature = "nats-core", not(feature = "nats")),
-    allow(dead_code, unused_imports)
-)]
 pub(crate) mod retry;
 #[cfg(any(
     feature = "inmemory",
@@ -278,6 +274,9 @@ pub use markers::Kafka;
 #[cfg(feature = "nats")]
 #[cfg_attr(docsrs, doc(cfg(feature = "nats")))]
 pub use markers::Nats;
+#[cfg(feature = "nats-core")]
+#[cfg_attr(docsrs, doc(cfg(feature = "nats-core")))]
+pub use markers::NatsCore;
 #[cfg(feature = "rabbitmq")]
 #[cfg_attr(docsrs, doc(cfg(feature = "rabbitmq")))]
 pub use markers::RabbitMq;
@@ -343,6 +342,14 @@ pub mod nats {
         NatsConsumerGroupConfig, NatsConsumerGroupRegistry, NatsPublisher, NatsQueueStats,
         NatsQueueStatsProvider, NatsTopologyDeclarer,
     };
+}
+
+#[cfg(feature = "nats-core")]
+#[cfg_attr(docsrs, doc(cfg(feature = "nats-core")))]
+pub mod nats_core {
+    pub use crate::backends::nats_common::connection::NatsConfig;
+    pub use crate::backends::nats_core::{NatsCoreClient, NatsCoreConfig};
+    pub use crate::markers::NatsCore;
 }
 
 #[cfg(feature = "kafka")]
