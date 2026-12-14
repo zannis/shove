@@ -303,19 +303,17 @@ pub(super) struct Unhandled {
 pub(super) fn check_size(
     queue: &str,
     group: Option<&str>,
-    options: &ConsumerOptionsInner,
+    max_message_size: Option<usize>,
     msg: &Message,
 ) -> std::result::Result<(), Unhandled> {
     metrics::record_message_size(queue, group, msg.payload.len());
-    options
-        .validate_payload_message_size(msg.payload.len())
-        .map_err(|e| {
-            tracing::warn!(error = %e, queue, "oversized message");
-            Unhandled {
-                fail: FailReason::Oversize,
-                reason: e.to_string(),
-            }
-        })
+    validate_message_size(msg.payload.len(), max_message_size).map_err(|e| {
+        tracing::warn!(error = %e, queue, "oversized message");
+        Unhandled {
+            fail: FailReason::Oversize,
+            reason: e.to_string(),
+        }
+    })
 }
 
 /// Decodes the message's payload, or says why the handler never sees it.
@@ -411,8 +409,10 @@ impl<T: Topic, H: MessageHandler<T>> Worker<T, H> {
         mut guard: DiscardGuard,
     ) {
         let queue = self.topology.queue();
-        if let Err(unhandled) = check_size(queue, self.group(), &self.options, &msg) {
-            self.settle_unhandled(&msg, &unhandled.reason, unhandled.fail, &mut guard)
+        if let Err(unhandled) = check_size(queue, self.group(), self.options.max_message_size, &msg)
+        {
+            self.dead_letters()
+                .settle_unhandled(&msg, &unhandled, &mut guard)
                 .await;
             return;
         }
@@ -422,7 +422,8 @@ impl<T: Topic, H: MessageHandler<T>> Worker<T, H> {
             let payload = match decode::<T>(queue, &msg) {
                 Ok(payload) => payload,
                 Err(unhandled) => {
-                    self.settle_unhandled(&msg, &unhandled.reason, unhandled.fail, &mut guard)
+                    self.dead_letters()
+                        .settle_unhandled(&msg, &unhandled, &mut guard)
                         .await;
                     return;
                 }
@@ -446,22 +447,13 @@ impl<T: Topic, H: MessageHandler<T>> Worker<T, H> {
         }
     }
 
-    /// Dead-letters, or drops, a message the handler never saw.
-    async fn settle_unhandled(
-        &self,
-        msg: &Message,
-        reason: &str,
-        fail: FailReason,
-        guard: &mut DiscardGuard,
-    ) {
-        let topology = self.topology;
-        let pending = metrics::record_terminal(
-            topology.queue(),
-            self.group(),
-            fail,
-            topology.dlq().is_some(),
-        );
-        self.dead_letter(msg, reason, pending, guard).await;
+    fn dead_letters(&self) -> DeadLetters<'_> {
+        DeadLetters {
+            client: &self.client,
+            topology: self.topology,
+            group: self.group(),
+            flush_timeout: self.dlq_flush_timeout,
+        }
     }
 
     /// Settles `msg` by `outcome`. A `Retry` or `Defer` holds the message
@@ -499,7 +491,9 @@ impl<T: Topic, H: MessageHandler<T>> Worker<T, H> {
                     fail,
                     topology.dlq().is_some(),
                 );
-                self.dead_letter(msg, reason, pending, guard).await;
+                self.dead_letters()
+                    .dead_letter(msg, reason, pending, guard)
+                    .await;
                 Routed::Done
             }
             RetryDecision::Hold { increment } => {
@@ -518,13 +512,54 @@ impl<T: Topic, H: MessageHandler<T>> Worker<T, H> {
         }
     }
 
+    /// Waits out `delay`. `false` when shutdown fired first.
+    async fn hold(&self, delay: Duration) -> bool {
+        let shutdown: &CancellationToken = &self.options.shutdown;
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => {
+                tracing::debug!(queue = self.topology.queue(), "shutdown during a hold, dropping the message");
+                false
+            }
+            _ = tokio::time::sleep(delay) => true,
+        }
+    }
+}
+
+/// Where a consumer sends its dead letters, and how long it waits for one's
+/// flush.
+pub(super) struct DeadLetters<'a> {
+    pub(super) client: &'a NatsCoreClient,
+    pub(super) topology: &'static QueueTopology,
+    pub(super) group: Option<&'a str>,
+    pub(super) flush_timeout: Duration,
+}
+
+impl DeadLetters<'_> {
+    /// Dead-letters, or drops, a message the handler never saw.
+    pub(super) async fn settle_unhandled(
+        &self,
+        msg: &Message,
+        unhandled: &Unhandled,
+        guard: &mut DiscardGuard,
+    ) {
+        let pending = metrics::record_terminal(
+            self.topology.queue(),
+            self.group,
+            unhandled.fail,
+            self.topology.dlq().is_some(),
+        );
+        self.dead_letter(msg, &unhandled.reason, pending, guard)
+            .await;
+    }
+
     /// Publishes `msg` to the topology's DLQ subject with its headers and the
     /// death headers, and settles `pending` and `guard`. Core NATS keeps no
     /// original, so a copy refused before it was enqueued is a loss,
     /// `confirm_lost`. An enqueued copy may still reach the DLQ, so it
     /// `survived` whatever the flush that follows reports. With no DLQ the
     /// message is dropped and `pending` confirmed.
-    async fn dead_letter(
+    pub(super) async fn dead_letter(
         &self,
         msg: &Message,
         reason: &str,
@@ -559,25 +594,12 @@ impl<T: Topic, H: MessageHandler<T>> Worker<T, H> {
         }
         pending.survived();
         guard.disarm();
-        match tokio::time::timeout(self.dlq_flush_timeout, inner.flush()).await {
+        match tokio::time::timeout(self.flush_timeout, inner.flush()).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 tracing::warn!(error = %e, queue, dlq, "dead letter unconfirmed, flush failed")
             }
             Err(_) => tracing::warn!(queue, dlq, "dead letter unconfirmed, flush timed out"),
-        }
-    }
-
-    /// Waits out `delay`. `false` when shutdown fired first.
-    async fn hold(&self, delay: Duration) -> bool {
-        let shutdown: &CancellationToken = &self.options.shutdown;
-        tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => {
-                tracing::debug!(queue = self.topology.queue(), "shutdown during a hold, dropping the message");
-                false
-            }
-            _ = tokio::time::sleep(delay) => true,
         }
     }
 }
@@ -1463,49 +1485,9 @@ mod tests {
 
     #[cfg(feature = "metrics")]
     mod discards {
-        use std::collections::HashMap;
-
-        use metrics_util::CompositeKey;
-        use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
-
         use super::*;
-
-        /// Counter totals across reads: the debugging recorder resets a
-        /// counter each time a snapshot reads it.
-        struct Totals {
-            snapshotter: Snapshotter,
-            seen: Mutex<HashMap<CompositeKey, u64>>,
-        }
-
-        fn install() -> Totals {
-            let recorder = DebuggingRecorder::new();
-            let snapshotter = recorder.snapshotter();
-            recorder.install().expect("install debugging recorder");
-            Totals {
-                snapshotter,
-                seen: Mutex::default(),
-            }
-        }
-
-        /// The sum of every `name` counter series whose labels include `labels`.
-        fn counter(totals: &Totals, name: &str, labels: &[(&str, &str)]) -> u64 {
-            let mut seen = totals.seen.lock().unwrap();
-            for (key, .., value) in totals.snapshotter.snapshot().into_vec() {
-                if let DebugValue::Counter(n) = value {
-                    *seen.entry(key).or_default() += n;
-                }
-            }
-            seen.iter()
-                .filter(|(key, _)| {
-                    let key = key.key();
-                    key.name() == name
-                        && labels
-                            .iter()
-                            .all(|(k, v)| key.labels().any(|l| l.key() == *k && l.value() == *v))
-                })
-                .map(|(_, n)| n)
-                .sum()
-        }
+        use crate::backends::nats_core::test_support::totals::{Totals, counter, install};
+        use crate::backends::nats_core::test_support::wait_until_publish_fails;
 
         /// The sum of every `shove_messages_discarded_total` series.
         fn discarded(totals: &Totals) -> u64 {
@@ -1802,19 +1784,7 @@ mod tests {
             })
             .await;
             client.shutdown().await;
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            while client
-                .inner()
-                .publish("core-con-closed-probe", "x".into())
-                .await
-                .is_ok()
-            {
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "the client still accepts publishes 5 s after shutdown"
-                );
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            wait_until_publish_fails(&client).await;
             gate.add_permits(1);
 
             tokio::time::timeout(TIMEOUT, run)

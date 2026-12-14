@@ -1,0 +1,595 @@
+//! Core NATS batch consumption: messages accumulate in process from the
+//! topic's queue group and reach the handler as one call.
+
+use std::future::Future;
+use std::pin::pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_nats::Message;
+use futures_util::StreamExt;
+use tokio::time::Instant;
+
+use crate::backend::BatchConsumerImpl;
+use crate::backend::batch_consumer::settling::{
+    PREALLOC_CAP, batch_redelivery_backoff, invoke_batch_handler, next_redelivery_delay,
+};
+use crate::backend::batch_consumer::{
+    BatchConsumerOptionsInner, BatchSettlement, settle_batch_outcome, validate_batch_topic,
+};
+use crate::backends::nats_common::headers::get_retry_count;
+use crate::error::{Result, ShoveError};
+use crate::handler::BatchMessageHandler;
+use crate::metadata::MessageMetadata;
+use crate::metrics::{self, FailReason};
+use crate::routing::shutdown_drain_timeout;
+use crate::topic::{NotSequenced, Topic};
+
+use super::client::NatsCoreClient;
+use super::consumer::{
+    DeadLetters, before, check_size, decode, message_metadata, refuse_reconnect_limit,
+    subscription_ended,
+};
+use super::guards::{DiscardGuard, DrainingSubscriber};
+use super::publisher::PUBLISH_FLUSH_TIMEOUT;
+use super::topology::validate_core_topology;
+
+/// Consumes over core NATS in batches: at-most-once, accumulated in process.
+///
+/// Every batch consumer of a topic joins the topic's queue group, so the
+/// server hands each message to one of them. Messages accumulate until
+/// `max_batch_size` or `max_batch_age`, then reach the handler as one call.
+/// A message over `max_message_size` or one that does not decode never
+/// enters a batch: it is dead-lettered, or dropped when the topic has no DLQ.
+///
+/// `Ack` retires the batch. `Reject` publishes each message to the DLQ
+/// subject, with no confirmation, or drops them. `Retry` and `Defer` hand the
+/// same batch, metadata unchanged, back to the handler after the batch
+/// redelivery backoff, with no retry budget; the batch is held in memory
+/// meanwhile, while the subscription goes unread.
+///
+/// Shutdown unsubscribes and lets a handler call in flight finish, within the
+/// shutdown drain timeout: the handler timeout plus 5 s. A batch still held
+/// then, partly accumulated or waiting for redelivery, is dropped and counted
+/// as discarded under `reason="timeout"`, including when the task is aborted.
+#[derive(Clone)]
+pub struct NatsCoreBatchConsumer {
+    client: NatsCoreClient,
+}
+
+impl NatsCoreBatchConsumer {
+    pub fn new(client: NatsCoreClient) -> Self {
+        Self { client }
+    }
+}
+
+/// One accumulated message, counted as discarded unless it is settled.
+struct Held<M> {
+    msg: Message,
+    /// The decoded payload, until a handler call takes it.
+    payload: Option<M>,
+    guard: DiscardGuard,
+}
+
+/// What a flush leaves the batch loop to do.
+enum Settled {
+    /// The batch is settled; accumulate the next one.
+    Done,
+    /// Hand the same batch to the handler again after the backoff.
+    Redeliver,
+}
+
+/// Why the batch loop stopped.
+enum Stop {
+    /// Shutdown fired with nothing in flight, or the subscription ended.
+    Idle(Result<()>),
+    /// Shutdown fired during in-flight work, which has already unsubscribed.
+    Drained,
+}
+
+impl BatchConsumerImpl for NatsCoreBatchConsumer {
+    async fn run_batch<T, H>(
+        &self,
+        handler: H,
+        ctx: H::Context,
+        options: BatchConsumerOptionsInner,
+    ) -> Result<()>
+    where
+        T: NotSequenced,
+        H: BatchMessageHandler<T>,
+    {
+        validate_batch_topic::<T>()?;
+        let topology = T::topology();
+        validate_core_topology(topology)?;
+        refuse_reconnect_limit(options.max_reconnect_attempts)?;
+        let queue = topology.queue();
+
+        let subscriber = self
+            .client
+            .inner()
+            .queue_subscribe(queue.to_string(), queue.to_string())
+            .await
+            .map_err(|e| {
+                ShoveError::Connection(format!("failed to subscribe to '{queue}': {e}"))
+            })?;
+        let topic: Arc<str> = Arc::from(queue);
+        let group = options.consumer_group.clone();
+        let mut subscriber = DrainingSubscriber::new(
+            subscriber,
+            Arc::clone(&topic),
+            group.clone(),
+            self.client.subscription_capacity(),
+        );
+        let drain_timeout = shutdown_drain_timeout(options.handler_timeout);
+        let dead_letters = DeadLetters {
+            client: &self.client,
+            topology,
+            group: options.consumer_group.as_deref(),
+            flush_timeout: PUBLISH_FLUSH_TIMEOUT,
+        };
+        // `with_max_batch_size` refuses zero; a batch of one is the floor regardless.
+        let max_batch_size = options.max_batch_size.max(1);
+        let mut held: Vec<Held<T::Message>> = Vec::with_capacity(max_batch_size.min(PREALLOC_CAP));
+        let mut backoff = batch_redelivery_backoff();
+        tracing::info!(
+            queue,
+            max_batch_size,
+            max_batch_age = ?options.max_batch_age,
+            "NATS core batch consumer started"
+        );
+
+        let stop = 'run: loop {
+            let mut flush_at: Option<Instant> = None;
+            while held.len() < max_batch_size {
+                let next = tokio::select! {
+                    biased;
+                    _ = options.shutdown.cancelled() => break 'run Stop::Idle(Ok(())),
+                    () = until(flush_at), if !held.is_empty() => break,
+                    next = subscriber.next() => next,
+                };
+                let Some(msg) = next else {
+                    break 'run Stop::Idle(subscription_ended(&self.client, queue));
+                };
+                let mut guard =
+                    DiscardGuard::new(Arc::clone(&topic), group.clone(), FailReason::Timeout);
+                let checked = check_size(queue, dead_letters.group, options.max_message_size, &msg)
+                    .and_then(|()| decode::<T>(queue, &msg));
+                match checked {
+                    Ok(payload) => {
+                        if held.is_empty() {
+                            flush_at = Instant::now().checked_add(options.max_batch_age);
+                        }
+                        held.push(Held {
+                            msg,
+                            payload: Some(payload),
+                            guard,
+                        });
+                    }
+                    Err(unhandled) => {
+                        let settle = dead_letters.settle_unhandled(&msg, &unhandled, &mut guard);
+                        let settled = unless_shut_down(
+                            settle,
+                            &options,
+                            &mut subscriber,
+                            drain_timeout,
+                            queue,
+                        )
+                        .await;
+                        if settled.is_none() {
+                            break 'run Stop::Drained;
+                        }
+                    }
+                }
+            }
+
+            loop {
+                let flush = flush::<T, H>(&handler, &ctx, &options, &dead_letters, &mut held);
+                let settled =
+                    unless_shut_down(flush, &options, &mut subscriber, drain_timeout, queue).await;
+                match settled {
+                    None => break 'run Stop::Drained,
+                    Some(Settled::Done) => {
+                        backoff = batch_redelivery_backoff();
+                        break;
+                    }
+                    Some(Settled::Redeliver) => {
+                        let delay = next_redelivery_delay(&mut backoff);
+                        tracing::warn!(
+                            queue,
+                            batch_size = held.len(),
+                            ?delay,
+                            "batch handler returned a non-Ack outcome, redelivering the batch"
+                        );
+                        tokio::select! {
+                            biased;
+                            _ = options.shutdown.cancelled() => break 'run Stop::Idle(Ok(())),
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                    }
+                }
+            }
+        };
+
+        let result = match stop {
+            Stop::Drained => Ok(()),
+            Stop::Idle(result) => {
+                let deadline = Instant::now().checked_add(drain_timeout);
+                unsubscribe(&mut subscriber, deadline, queue).await;
+                result
+            }
+        };
+        if !held.is_empty() {
+            tracing::warn!(
+                queue,
+                held = held.len(),
+                "dropping the batch held at shutdown"
+            );
+        }
+        result
+    }
+}
+
+/// Sleeps until `at`, or forever without one.
+async fn until(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Unsubscribes before `deadline`; the subscription counts what it still buffered.
+async fn unsubscribe(subscriber: &mut DrainingSubscriber, deadline: Option<Instant>, queue: &str) {
+    match before(deadline, subscriber.unsubscribe()).await {
+        Some(Ok(())) => {}
+        Some(Err(e)) => tracing::debug!(error = %e, queue, "unsubscribe at shutdown failed"),
+        None => tracing::warn!(queue, "unsubscribe at shutdown timed out"),
+    }
+}
+
+/// Runs `work` to completion, or until shutdown fires. Then it computes the
+/// one shutdown deadline, unsubscribes and gives `work` what is left of it:
+/// `None` once shutdown fired, whether `work` finished or was dropped.
+async fn unless_shut_down<F: Future>(
+    work: F,
+    options: &BatchConsumerOptionsInner,
+    subscriber: &mut DrainingSubscriber,
+    drain_timeout: Duration,
+    queue: &str,
+) -> Option<F::Output> {
+    let mut work = pin!(work);
+    tokio::select! {
+        biased;
+        out = &mut work => Some(out),
+        _ = options.shutdown.cancelled() => {
+            let deadline = Instant::now().checked_add(drain_timeout);
+            unsubscribe(subscriber, deadline, queue).await;
+            if before(deadline, work).await.is_none() {
+                tracing::warn!(queue, ?drain_timeout, "batch still in flight at the shutdown deadline, dropping it");
+            }
+            None
+        }
+    }
+}
+
+/// Hands `held` to the handler once and settles it by the outcome. A settled
+/// message leaves `held` with its guard disarmed; a `Redeliver` keeps them all.
+async fn flush<T, H>(
+    handler: &H,
+    ctx: &H::Context,
+    options: &BatchConsumerOptionsInner,
+    dead_letters: &DeadLetters<'_>,
+    held: &mut Vec<Held<T::Message>>,
+) -> Settled
+where
+    T: Topic,
+    H: BatchMessageHandler<T>,
+{
+    let topology = dead_letters.topology;
+    let queue = topology.queue();
+    let messages = take_messages::<T>(dead_letters, held).await;
+    if messages.is_empty() {
+        return Settled::Done;
+    }
+    let batch_size = u64::try_from(messages.len()).unwrap_or(u64::MAX);
+    let outcome = invoke_batch_handler(
+        || handler.handle_batch(messages, ctx),
+        options.handler_timeout,
+        options.handler_timeout_outcome.clone(),
+        queue,
+        dead_letters.group,
+        batch_size,
+    )
+    .await;
+    match settle_batch_outcome(&outcome) {
+        BatchSettlement::Commit => {
+            for entry in held.iter_mut() {
+                entry.guard.disarm();
+            }
+            held.clear();
+            Settled::Done
+        }
+        BatchSettlement::DeadLetter => {
+            let has_dlq = topology.dlq().is_some();
+            tracing::warn!(queue, dlq = topology.dlq(), batch_size, "batch rejected");
+            for mut entry in held.drain(..) {
+                let pending = metrics::record_terminal(
+                    queue,
+                    dead_letters.group,
+                    FailReason::Rejected,
+                    has_dlq,
+                );
+                dead_letters
+                    .dead_letter(&entry.msg, "rejected", pending, &mut entry.guard)
+                    .await;
+            }
+            Settled::Done
+        }
+        BatchSettlement::Redeliver => Settled::Redeliver,
+    }
+}
+
+/// The batch's payloads with their metadata. A payload an earlier call took
+/// is decoded again; one that no longer decodes is settled and leaves `held`.
+async fn take_messages<T: Topic>(
+    dead_letters: &DeadLetters<'_>,
+    held: &mut Vec<Held<T::Message>>,
+) -> Vec<(T::Message, MessageMetadata)> {
+    let queue = dead_letters.topology.queue();
+    let mut messages = Vec::with_capacity(held.len());
+    let mut kept = Vec::with_capacity(held.len());
+    for mut entry in held.drain(..) {
+        let payload = match entry.payload.take() {
+            Some(payload) => Ok(payload),
+            None => decode::<T>(queue, &entry.msg),
+        };
+        match payload {
+            Ok(payload) => {
+                let metadata = message_metadata(&entry.msg, get_retry_count(&entry.msg.headers));
+                messages.push((payload, metadata));
+                kept.push(entry);
+            }
+            Err(unhandled) => {
+                dead_letters
+                    .settle_unhandled(&entry.msg, &unhandled, &mut entry.guard)
+                    .await;
+            }
+        }
+    }
+    *held = kept;
+    messages
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use tokio::sync::Semaphore;
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+    #[cfg(feature = "metrics")]
+    use crate::backends::nats_core::test_support::{QUIET, TIMEOUT, subscribe};
+    use crate::backends::nats_core::test_support::{connect, start_server};
+    use crate::batch_consumer::BatchConsumerOptions;
+    use crate::codec::RawBytesCodec;
+    use crate::outcome::Outcome;
+    #[cfg(feature = "nats")]
+    use crate::topology::NatsStreamConfig;
+    use crate::topology::TopologyBuilder;
+    use crate::{define_topic, markers::NatsCore};
+
+    const PROBE: &[u8] = b"probe";
+    const AGE: Duration = Duration::from_millis(200);
+
+    define_topic!(
+        External,
+        Vec<u8>,
+        TopologyBuilder::new("core-batch-external")
+            .external()
+            .build(),
+        codec = RawBytesCodec
+    );
+
+    define_topic!(
+        Plain,
+        Vec<u8>,
+        TopologyBuilder::new("core-batch-plain").build(),
+        codec = RawBytesCodec
+    );
+
+    #[cfg(feature = "metrics")]
+    define_topic!(
+        WithDlq,
+        Vec<u8>,
+        TopologyBuilder::new("core-batch-closed").dlq().build(),
+        codec = RawBytesCodec
+    );
+
+    #[cfg(feature = "nats")]
+    define_topic!(
+        StreamConfigured,
+        Vec<u8>,
+        TopologyBuilder::new("core-batch-stream")
+            .nats_stream_config(NatsStreamConfig::default())
+            .build(),
+        codec = RawBytesCodec
+    );
+
+    #[cfg(feature = "nats")]
+    define_topic!(
+        SubjectsConfigured,
+        Vec<u8>,
+        TopologyBuilder::new("core-batch-subjects")
+            .nats_subjects(["core-batch-subjects.>"])
+            .build(),
+        codec = RawBytesCodec
+    );
+
+    /// Acks batches of probes; answers a batch with real payloads after a
+    /// permit on `gate`, with `outcome`.
+    #[derive(Clone)]
+    struct Gated {
+        ready: Arc<AtomicBool>,
+        batches: Arc<Mutex<Vec<Vec<Vec<u8>>>>>,
+        gate: Arc<Semaphore>,
+        outcome: Outcome,
+    }
+
+    impl Gated {
+        fn new(outcome: Outcome) -> Self {
+            Self {
+                ready: Arc::default(),
+                batches: Arc::default(),
+                gate: Arc::new(Semaphore::new(0)),
+                outcome,
+            }
+        }
+    }
+
+    impl<T: Topic<Message = Vec<u8>>> BatchMessageHandler<T> for Gated {
+        type Context = ();
+
+        async fn handle_batch(&self, messages: Vec<(Vec<u8>, MessageMetadata)>, _: &()) -> Outcome {
+            let payloads: Vec<Vec<u8>> = messages.into_iter().map(|(p, _)| p).collect();
+            if payloads.iter().all(|p| p == PROBE) {
+                self.ready.store(true, Ordering::Release);
+                return Outcome::Ack;
+            }
+            self.batches.lock().unwrap().push(payloads);
+            self.gate.acquire().await.unwrap().forget();
+            self.outcome.clone()
+        }
+    }
+
+    fn options(max_batch_size: usize) -> BatchConsumerOptionsInner {
+        BatchConsumerOptions::<NatsCore>::new()
+            .with_max_batch_size(max_batch_size)
+            .with_max_batch_age(AGE)
+            .with_shutdown(CancellationToken::new())
+            .into_inner()
+    }
+
+    #[cfg(feature = "metrics")]
+    async fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        while !done() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting: {what}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn run_batch_directly_refuses_external_and_jetstream_configured_topologies() {
+        let server = start_server().await;
+        let consumer = NatsCoreBatchConsumer::new(connect(&server.url).await);
+        let handler = Gated::new(Outcome::Ack);
+
+        let err = consumer
+            .run_batch::<External, _>(handler.clone(), (), options(10))
+            .await
+            .expect_err("an external topology is refused");
+        assert!(
+            matches!(&err, ShoveError::Topology(msg) if msg.contains("core-batch-external")),
+            "{err:?}"
+        );
+
+        #[cfg(feature = "nats")]
+        {
+            let err = consumer
+                .run_batch::<StreamConfigured, _>(handler.clone(), (), options(10))
+                .await
+                .expect_err("a NATS stream config is refused");
+            assert!(
+                matches!(&err, ShoveError::Topology(msg) if msg.contains("core-batch-stream")),
+                "{err:?}"
+            );
+            let err = consumer
+                .run_batch::<SubjectsConfigured, _>(handler.clone(), (), options(10))
+                .await
+                .expect_err("NATS stream subjects are refused");
+            assert!(
+                matches!(&err, ShoveError::Topology(msg) if msg.contains("core-batch-subjects")),
+                "{err:?}"
+            );
+        }
+
+        let mut limited = options(10);
+        limited.max_reconnect_attempts = Some(3);
+        let err = consumer
+            .run_batch::<Plain, _>(handler, (), limited)
+            .await
+            .expect_err("an explicit reconnect limit is refused");
+        assert!(
+            matches!(&err, ShoveError::Topology(msg) if msg.contains("with_max_reconnect_attempts")),
+            "{err:?}"
+        );
+    }
+
+    #[cfg(feature = "metrics")]
+    #[tokio::test]
+    async fn batch_reject_on_a_closed_client_counts_every_message_once() {
+        use crate::backends::nats_core::test_support::totals::{discarded, install};
+        use crate::backends::nats_core::test_support::wait_until_publish_fails;
+        use crate::broker::Broker;
+
+        const BATCH: usize = 5;
+        let totals = install();
+        let server = start_server().await;
+        let client = connect(&server.url).await;
+        let (raw, _) = subscribe(&server.url, "unused").await;
+        let handler = Gated::new(Outcome::Reject);
+        let consumer = Broker::<NatsCore>::from_client(client.clone()).batch_consumer();
+        let opts = BatchConsumerOptions::<NatsCore>::new()
+            .with_max_batch_size(BATCH)
+            .with_max_batch_age(AGE);
+        let run = tokio::spawn({
+            let handler = handler.clone();
+            async move { consumer.run::<WithDlq, _>(handler, (), opts).await }
+        });
+
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        while !handler.ready.load(Ordering::Acquire) {
+            assert!(tokio::time::Instant::now() < deadline, "never subscribed");
+            raw.publish("core-batch-closed", PROBE.to_vec().into())
+                .await
+                .unwrap();
+            raw.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(AGE + QUIET).await;
+
+        for i in 0..BATCH {
+            raw.publish("core-batch-closed", format!("m{i}").into())
+                .await
+                .unwrap();
+        }
+        raw.flush().await.unwrap();
+        wait_until("the handler holds the batch", || {
+            !handler.batches.lock().unwrap().is_empty()
+        })
+        .await;
+        assert_eq!(handler.batches.lock().unwrap()[0].len(), BATCH);
+
+        client.shutdown().await;
+        wait_until_publish_fails(&client).await;
+        handler.gate.add_permits(1);
+
+        tokio::time::timeout(TIMEOUT, run)
+            .await
+            .expect("the consumer ends with its client")
+            .expect("the consumer task does not panic")
+            .expect("a client shutdown ends the consumer cleanly");
+        tokio::time::sleep(QUIET).await;
+        assert_eq!(discarded(&totals, &[]), BATCH as u64);
+        assert_eq!(discarded(&totals, &[("reason", "rejected")]), BATCH as u64);
+        assert_eq!(
+            discarded(&totals, &[("reason", "timeout")]),
+            0,
+            "a dead letter refused by a closed client is not counted again by its guard"
+        );
+    }
+}

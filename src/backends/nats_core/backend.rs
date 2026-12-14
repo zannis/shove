@@ -1,12 +1,13 @@
 //! Binds the `NatsCore` marker to the core NATS implementation types.
 
-use crate::backend::capability::HasBroadcast;
+use crate::backend::capability::{HasBatchConsumption, HasBroadcast};
 use crate::backend::{Backend, sealed};
 use crate::error::Result;
 use crate::markers::NatsCore;
 use crate::topology::QueueTopology;
 
 use super::autoscaler::{NatsCoreAutoscalerBackend, NatsCoreStatsProvider};
+use super::batch::NatsCoreBatchConsumer;
 use super::broadcast::NatsCoreBroadcast;
 use super::client::{NatsCoreClient, NatsCoreConfig};
 use super::consumer::{NatsCoreConsumer, refuse_reconnect_limit};
@@ -71,5 +72,13 @@ impl HasBroadcast for NatsCore {
 
     fn make_broadcast(client: &Self::Client) -> Self::BroadcastImpl {
         NatsCoreBroadcast::new(client.clone())
+    }
+}
+
+impl HasBatchConsumption for NatsCore {
+    type BatchConsumerImpl = NatsCoreBatchConsumer;
+
+    fn make_batch_consumer(client: &Self::Client) -> Self::BatchConsumerImpl {
+        NatsCoreBatchConsumer::new(client.clone())
     }
 }

@@ -147,7 +147,7 @@ async fn deliver<T, H>(
 {
     let queue = T::topology().queue();
     let group = options.consumer_group.as_deref();
-    if let Err(unhandled) = check_size(queue, group, options, msg) {
+    if let Err(unhandled) = check_size(queue, group, options.max_message_size, msg) {
         discard_unhandled(queue, group, &unhandled, guard);
         return;
     }

@@ -296,10 +296,6 @@ mod settle_batch_outcome_tests {
     feature = "nats-core",
     feature = "aws-sns-sqs"
 ))]
-#[cfg_attr(
-    all(feature = "nats-core", not(feature = "nats")),
-    allow(dead_code, unused_imports)
-)]
 pub(crate) mod settling {
     use std::future::Future;
     use std::panic::AssertUnwindSafe;
@@ -418,7 +414,8 @@ pub(crate) mod settling {
         feature = "inmemory",
         feature = "redis-streams",
         feature = "rabbitmq",
-        feature = "nats"
+        feature = "nats",
+        feature = "nats-core"
     ))]
     pub(crate) const PREALLOC_CAP: usize = 4096;
 

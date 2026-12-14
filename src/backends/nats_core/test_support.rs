@@ -148,3 +148,82 @@ pub(super) async fn wait_disconnected(client: &NatsCoreClient) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
+
+/// Waits until `client` refuses a publish: after `shutdown`, the client takes
+/// publishes until its connection task has stopped.
+#[cfg(feature = "metrics")]
+pub(super) async fn wait_until_publish_fails(client: &NatsCoreClient) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while client
+        .inner()
+        .publish("core-closed-probe", "x".into())
+        .await
+        .is_ok()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the client still accepts publishes 5 s after shutdown"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(feature = "metrics")]
+pub(super) mod totals {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    use metrics_util::CompositeKey;
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
+
+    /// Counter totals across reads: the debugging recorder resets a counter
+    /// each time a snapshot reads it.
+    pub(in crate::backends::nats_core) struct Totals {
+        snapshotter: Snapshotter,
+        seen: Mutex<HashMap<CompositeKey, u64>>,
+    }
+
+    /// Installs a debugging recorder as the global one.
+    pub(in crate::backends::nats_core) fn install() -> Totals {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        recorder.install().expect("install debugging recorder");
+        Totals {
+            snapshotter,
+            seen: Mutex::default(),
+        }
+    }
+
+    /// The sum of every `name` counter series whose labels include `labels`.
+    pub(in crate::backends::nats_core) fn counter(
+        totals: &Totals,
+        name: &str,
+        labels: &[(&str, &str)],
+    ) -> u64 {
+        let mut seen = totals.seen.lock().unwrap();
+        for (key, .., value) in totals.snapshotter.snapshot().into_vec() {
+            if let DebugValue::Counter(n) = value {
+                *seen.entry(key).or_default() += n;
+            }
+        }
+        seen.iter()
+            .filter(|(key, _)| {
+                let key = key.key();
+                key.name() == name
+                    && labels
+                        .iter()
+                        .all(|(k, v)| key.labels().any(|l| l.key() == *k && l.value() == *v))
+            })
+            .map(|(_, n)| n)
+            .sum()
+    }
+
+    /// The sum of every `shove_messages_discarded_total` series whose labels
+    /// include `labels`.
+    pub(in crate::backends::nats_core) fn discarded(
+        totals: &Totals,
+        labels: &[(&str, &str)],
+    ) -> u64 {
+        counter(totals, "shove_messages_discarded_total", labels)
+    }
+}
