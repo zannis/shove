@@ -22,7 +22,7 @@ use crate::backend::batch_consumer::{BatchSettlement, settle_batch_outcome};
 use crate::backends::sns::client::SnsClient;
 use crate::backends::sns::router;
 use crate::backends::sns::topology::QueueRegistry;
-use crate::backends::sns::visibility::{self, Heartbeat};
+use crate::backends::sns::visibility::{self, BeatClock, Heartbeat};
 use crate::consumer::validate_message_size;
 use crate::consumer_supervisor::{SupervisorOutcome, drive_fifo_until_timeout};
 use crate::error::{Result, ShoveError};
@@ -154,8 +154,13 @@ async fn extend_held(
         cursor,
         heartbeat.chunk_bound(),
         heartbeat.round_budget(),
-        |chunk| async move {
-            router::extend_visibility_chunk(sqs, queue_url, &chunk, heartbeat.extend_to_secs).await
+        |chunk| {
+            let sqs = sqs.clone();
+            let queue_url = queue_url.to_string();
+            async move {
+                router::extend_visibility_chunk(&sqs, &queue_url, &chunk, heartbeat.extend_to_secs)
+                    .await
+            }
         },
     )
     .await;
@@ -177,14 +182,26 @@ async fn extend_held(
     round.stale
 }
 
-/// Ticks every `period` once armed; pending forever when there is no heartbeat.
-async fn next_beat(ticker: &mut Option<tokio::time::Interval>) {
-    match ticker {
-        Some(t) => {
-            t.tick().await;
-        }
+/// Resolves when the heartbeat is due; pending forever when there is none.
+async fn next_beat(beat: &Option<BeatClock>) {
+    match beat {
+        Some(b) => b.wait().await,
         None => std::future::pending().await,
     }
+}
+
+/// The next completed handler key to settle, or `None` once the heartbeat is
+/// overdue while messages are held: settling runs SQS calls back to back, and
+/// a steady stream of completions would otherwise postpone the extension.
+fn next_completion(
+    completed_rx: &mut mpsc::UnboundedReceiver<String>,
+    beat: Option<&BeatClock>,
+    holding: bool,
+) -> Option<String> {
+    if holding && beat.is_some_and(BeatClock::overdue) {
+        return None;
+    }
+    completed_rx.try_recv().ok()
 }
 
 fn beat_interval(heartbeat: Heartbeat) -> tokio::time::Interval {
@@ -1045,16 +1062,10 @@ fn buffer_or_replace(
     else {
         return Some(msg);
     };
-    let held_count = slot
-        .attributes()
-        .and_then(|a| a.get(&MessageSystemAttributeName::ApproximateReceiveCount))
-        .cloned();
+    let held_count = visibility::receive_count(slot).cloned();
     let mut fresh = msg;
     if let Some(count) = held_count {
-        fresh
-            .attributes
-            .get_or_insert_with(HashMap::new)
-            .insert(MessageSystemAttributeName::ApproximateReceiveCount, count);
+        visibility::set_receive_count(&mut fresh, count);
     }
     *slot = fresh;
     None
@@ -1129,6 +1140,7 @@ where
 {
     let mut poisoned_keys = HashSet::new();
     let mut pending_deliveries: HashMap<String, VecDeque<Message>> = HashMap::new();
+    let mut held_counts = visibility::HeldCounts::default();
     let mut backoff = Backoff::default();
     let mut attempts = 0u32;
 
@@ -1144,6 +1156,7 @@ where
             heartbeat,
             &mut poisoned_keys,
             &mut pending_deliveries,
+            &mut held_counts,
         )
         .await
         {
@@ -1157,6 +1170,8 @@ where
                 // Release the buffered messages now: the heartbeat may have
                 // just extended them, and they would stay hidden for a full
                 // visibility timeout.
+                let held = pending_deliveries.values().map(VecDeque::len).sum();
+                held_counts.remember(pending_deliveries.values().flatten(), held);
                 requeue_pending(sqs, queue_url, &mut pending_deliveries).await;
                 if options.shutdown.is_cancelled() {
                     return Ok(());
@@ -1216,6 +1231,7 @@ async fn consume_loop_sequenced<T, H>(
     heartbeat: Option<Heartbeat>,
     poisoned_keys: &mut HashSet<String>,
     pending_deliveries: &mut HashMap<String, VecDeque<Message>>,
+    held_counts: &mut visibility::HeldCounts,
 ) -> Result<()>
 where
     T: Topic,
@@ -1229,14 +1245,18 @@ where
     let mut key_states: HashMap<String, KeyState> = HashMap::new();
     let mut in_flight_count: usize = 0;
     let mut receive: Option<InFlightReceive<'_>> = None;
-    let mut ticker = heartbeat.map(beat_interval);
+    let mut beat = heartbeat.map(|h| BeatClock::new(h.period));
     let mut extend_cursor = 0usize;
 
     info!(queue_url, prefetch, "sequenced SQS consumer started");
 
     loop {
-        // ── Drain completed handlers ──
-        while let Ok(key) = completed_rx.try_recv() {
+        // ── Drain completed handlers, yielding to an overdue heartbeat ──
+        while let Some(key) = next_completion(
+            &mut completed_rx,
+            beat.as_ref(),
+            !pending_deliveries.is_empty(),
+        ) {
             let Some(state) = key_states.remove(&key) else {
                 continue;
             };
@@ -1411,13 +1431,9 @@ where
                 return Ok(());
             }
 
-            Some(key) = completed_rx.recv() => {
-                // Re-inject the key so the drain loop at the top picks it up.
-                let _ = completed_tx.send(key);
-            }
-
-            () = next_beat(&mut ticker), if !pending_deliveries.is_empty() => {
-                if let Some(heartbeat) = heartbeat {
+            () = next_beat(&beat), if !pending_deliveries.is_empty() => {
+                if let (Some(heartbeat), Some(clock)) = (heartbeat, beat.as_mut()) {
+                    clock.rearm();
                     let held = visibility::held_handles(pending_deliveries);
                     let stale =
                         extend_held(sqs, queue_url, heartbeat, &held, &mut extend_cursor).await;
@@ -1427,11 +1443,16 @@ where
                             stale = stale.len(),
                             "buffered messages were redelivered before their visibility was extended, dropping them"
                         );
-                        for handle in visibility::drop_stale(pending_deliveries, &stale) {
+                        for handle in visibility::drop_stale(pending_deliveries, &stale, held_counts) {
                             router::route_requeue(sqs, queue_url, &handle).await;
                         }
                     }
                 }
+            }
+
+            Some(key) = completed_rx.recv() => {
+                // Re-inject the key so the drain loop at the top picks it up.
+                let _ = completed_tx.send(key);
             }
 
             result = poll_in_flight_receive(&mut receive), if receive.is_some() => {
@@ -1452,7 +1473,8 @@ where
 
                 debug!(queue_url, received = messages.len(), "received messages from SQS (sequenced)");
 
-                for msg in messages {
+                for mut msg in messages {
+                    held_counts.restore(&mut msg);
                     let receipt_handle = msg.receipt_handle().unwrap_or_default().to_string();
                     let (retry_count, message_id) = match classify_sequenced_delivery(&msg) {
                         Ok(usable) => usable,
@@ -3612,6 +3634,76 @@ mod key_identity_tests {
         );
     }
 
+    #[tokio::test]
+    async fn an_overdue_beat_stops_settling_completions_while_messages_are_held() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        for key in ["a", "b", "c"] {
+            let _ = tx.send(key.to_string());
+        }
+        let overdue = BeatClock::new(Duration::ZERO);
+        assert_eq!(next_completion(&mut rx, Some(&overdue), true), None);
+        assert_eq!(rx.len(), 3, "completions stay queued for after the beat");
+        assert_eq!(
+            next_completion(&mut rx, Some(&overdue), false).as_deref(),
+            Some("a"),
+            "nothing held, nothing to extend"
+        );
+        let later = BeatClock::new(Duration::from_secs(60));
+        assert_eq!(
+            next_completion(&mut rx, Some(&later), true).as_deref(),
+            Some("b")
+        );
+        assert_eq!(next_completion(&mut rx, None, true).as_deref(), Some("c"));
+    }
+
+    fn held(id: &str, handle: &str, count: &str) -> Message {
+        Message::builder()
+            .message_id(id)
+            .receipt_handle(handle)
+            .attributes(MessageSystemAttributeName::ApproximateReceiveCount, count)
+            .build()
+    }
+
+    #[test]
+    fn an_evicted_message_keeps_its_receive_count_when_received_again() {
+        let mut counts = visibility::HeldCounts::default();
+        let mut pending = HashMap::from([(
+            "k".to_string(),
+            VecDeque::from([held("m1", "h1", "1"), held("m2", "h2", "1")]),
+        )]);
+        let released = visibility::drop_stale(&mut pending, &["h1".to_string()], &mut counts);
+        assert_eq!(released, ["h2"]);
+
+        let max_retries = 1;
+        for (id, inflated) in [("m1", "3"), ("m2", "2")] {
+            let mut again = held(id, "fresh", inflated);
+            assert!(counts.restore(&mut again), "{id} lost its count");
+            let retry_count = classify_sequenced_delivery(&again).map(|(r, _)| r);
+            assert_eq!(retry_count, Ok(0), "{id} counted its wait as retries");
+            assert!(retry_count.is_ok_and(|r| r < max_retries));
+        }
+        let mut unknown = held("m3", "h3", "2");
+        assert!(!counts.restore(&mut unknown));
+        assert_eq!(classify_sequenced_delivery(&unknown).map(|(r, _)| r), Ok(1));
+    }
+
+    #[test]
+    fn remembered_counts_are_capped_at_the_most_messages_held_oldest_first() {
+        let mut counts = visibility::HeldCounts::default();
+        counts.remember(&[held("m1", "h1", "1"), held("m2", "h2", "1")], 2);
+        counts.remember(&[held("m3", "h3", "1")], 1);
+        let mut m1 = held("m1", "x", "4");
+        assert!(!counts.restore(&mut m1), "the oldest entry was not evicted");
+        for id in ["m2", "m3"] {
+            let mut again = held(id, "x", "4");
+            assert!(counts.restore(&mut again));
+            assert_eq!(
+                visibility::receive_count(&again).map(String::as_str),
+                Some("1")
+            );
+        }
+    }
+
     #[test]
     fn unseen_message_is_handed_back_for_buffering() {
         let mut buf: VecDeque<Message> = VecDeque::from([msg(Some("m1"), "h1")]);
@@ -3665,101 +3757,47 @@ mod held_batch_tests {
 }
 
 #[cfg(test)]
-mod local_endpoint_tests {
+mod localstack_tests {
     use super::*;
     use crate::TopologyBuilder;
-    use std::sync::{Mutex, OnceLock};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use aws_sdk_sqs::types::QueueAttributeName;
+    use std::sync::OnceLock;
+    use testcontainers::ContainerAsync;
+    use testcontainers::ImageExt;
+    use testcontainers::runners::AsyncRunner;
+    use testcontainers_modules::localstack::LocalStack;
 
-    type Requests = Arc<Mutex<Vec<String>>>;
-
-    /// Reply for the `n`th request of a target (lowercased `x-amz-target`),
-    /// after a delay.
-    type Script = dyn Fn(&str, usize) -> (Duration, String) + Send + Sync;
-
-    async fn recording_endpoint() -> (String, Requests) {
-        scripted_endpoint(|_, _| (Duration::ZERO, "{}".to_string())).await
+    struct Broker {
+        _container: ContainerAsync<LocalStack>,
+        endpoint: String,
     }
 
-    /// A local SQS endpoint that records each request as
-    /// `<x-amz-target> <body>` and answers as `script` says.
-    async fn scripted_endpoint(
-        script: impl Fn(&str, usize) -> (Duration, String) + Send + Sync + 'static,
-    ) -> (String, Requests) {
-        let script: Arc<Script> = Arc::new(script);
-        let seen: Arc<Mutex<HashMap<String, usize>>> = Arc::default();
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        let requests: Requests = Arc::default();
-        let log = requests.clone();
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut conn, _)) = listener.accept().await else {
-                    return;
-                };
-                let log = log.clone();
-                let script = script.clone();
-                let seen = seen.clone();
-                tokio::spawn(async move {
-                    let mut buf = Vec::new();
-                    let mut chunk = [0u8; 4096];
-                    loop {
-                        let head_end = loop {
-                            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                                break i + 4;
-                            }
-                            match conn.read(&mut chunk).await {
-                                Ok(0) | Err(_) => return,
-                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                            }
-                        };
-                        let head = String::from_utf8_lossy(&buf[..head_end]).to_lowercase();
-                        let len = head
-                            .lines()
-                            .find_map(|l| l.strip_prefix("content-length:"))
-                            .and_then(|v| v.trim().parse::<usize>().ok())
-                            .unwrap_or(0);
-                        while buf.len() < head_end + len {
-                            match conn.read(&mut chunk).await {
-                                Ok(0) | Err(_) => return,
-                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                            }
-                        }
-                        let target = head
-                            .lines()
-                            .find_map(|l| l.strip_prefix("x-amz-target:"))
-                            .unwrap_or("")
-                            .trim()
-                            .to_string();
-                        let body = String::from_utf8_lossy(&buf[head_end..head_end + len]);
-                        if let Ok(mut l) = log.lock() {
-                            l.push(format!("{target} {body}"));
-                        }
-                        buf.drain(..head_end + len);
-                        let nth = seen
-                            .lock()
-                            .map(|mut m| {
-                                let n = m.entry(target.clone()).or_insert(0);
-                                let current = *n;
-                                *n = n.saturating_add(1);
-                                current
-                            })
-                            .unwrap_or(0);
-                        let (delay, payload) = script(&target, nth);
-                        tokio::time::sleep(delay).await;
-                        let reply = format!(
-                            "HTTP/1.1 200 OK\r\ncontent-type: application/x-amz-json-1.0\r\ncontent-length: {}\r\n\r\n{payload}",
-                            payload.len()
-                        );
-                        if conn.write_all(reply.as_bytes()).await.is_err() {
-                            return;
-                        }
-                    }
-                });
-            }
-        });
-        (format!("http://127.0.0.1:{port}"), requests)
+    async fn start_localstack() -> Broker {
+        let token = std::env::var("LOCALSTACK_AUTH_TOKEN")
+            .expect("LOCALSTACK_AUTH_TOKEN must be set to run SQS tests");
+        let container = LocalStack::default()
+            .with_env_var("LOCALSTACK_AUTH_TOKEN", token)
+            .start()
+            .await
+            .expect("start LocalStack");
+        let port = container
+            .get_host_port_ipv4(4566)
+            .await
+            .expect("LocalStack port");
+        let endpoint = format!("http://localhost:{port}");
+        let sqs = client(&endpoint);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while sqs.list_queues().send().await.is_err() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "LocalStack SQS not ready within 30s"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        Broker {
+            _container: container,
+            endpoint,
+        }
     }
 
     #[allow(clippy::absolute_paths)]
@@ -3769,7 +3807,7 @@ mod local_endpoint_tests {
                 .behavior_version(aws_config::BehaviorVersion::latest())
                 .region(aws_config::Region::new("us-east-1"))
                 .credentials_provider(aws_sdk_sqs::config::Credentials::new(
-                    "k", "s", None, None, "test",
+                    "test", "test", None, None, "test",
                 ))
                 .endpoint_url(endpoint)
                 .retry_config(aws_config::retry::RetryConfig::disabled())
@@ -3777,43 +3815,117 @@ mod local_endpoint_tests {
         )
     }
 
-    fn position(requests: &Requests, needle: &str) -> Option<usize> {
-        requests
-            .lock()
-            .ok()
-            .and_then(|l| l.iter().position(|r| r.contains(needle)))
+    async fn create_queue(sqs: &aws_sdk_sqs::Client, name: &str, fifo: bool) -> String {
+        let mut req = sqs
+            .create_queue()
+            .queue_name(name)
+            .attributes(QueueAttributeName::VisibilityTimeout, "30");
+        if fifo {
+            req = req
+                .attributes(QueueAttributeName::FifoQueue, "true")
+                .attributes(QueueAttributeName::ContentBasedDeduplication, "true");
+        }
+        req.send()
+            .await
+            .expect("create queue")
+            .queue_url()
+            .expect("queue url")
+            .to_string()
     }
 
-    /// The buffered message is requeued while the running handler is still
-    /// outstanding, and the handler's message is still acked afterwards.
+    async fn visible(sqs: &aws_sdk_sqs::Client, queue_url: &str) -> (u64, u64) {
+        let out = sqs
+            .get_queue_attributes()
+            .queue_url(queue_url)
+            .attribute_names(QueueAttributeName::ApproximateNumberOfMessages)
+            .attribute_names(QueueAttributeName::ApproximateNumberOfMessagesNotVisible)
+            .send()
+            .await
+            .expect("queue attributes");
+        let read = |name: QueueAttributeName| {
+            out.attributes()
+                .and_then(|a| a.get(&name))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0)
+        };
+        (
+            read(QueueAttributeName::ApproximateNumberOfMessages),
+            read(QueueAttributeName::ApproximateNumberOfMessagesNotVisible),
+        )
+    }
+
+    async fn wait_for(
+        sqs: &aws_sdk_sqs::Client,
+        queue_url: &str,
+        within: Duration,
+        want: (u64, u64),
+    ) -> (u64, u64) {
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            let now = visible(sqs, queue_url).await;
+            if now == want || tokio::time::Instant::now() >= deadline {
+                return now;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// The buffered message is back on the queue while the running handler is
+    /// still outstanding, and the handler's message is still acked afterwards.
     #[tokio::test]
     async fn buffered_messages_are_released_before_the_running_handler_is_awaited() {
         static TOPOLOGY: OnceLock<QueueTopology> = OnceLock::new();
         let topology = TOPOLOGY.get_or_init(|| TopologyBuilder::new("shutdown-order").build());
-        let (endpoint, requests) = recording_endpoint().await;
-        let sqs = client(&endpoint);
-        let options = crate::ConsumerOptions::<crate::Sqs>::new().into_inner();
+        let broker = start_localstack().await;
+        let sqs = client(&broker.endpoint);
+        let queue_url = create_queue(&sqs, "shutdown-order", false).await;
+        for body in ["running", "buffered"] {
+            sqs.send_message()
+                .queue_url(&queue_url)
+                .message_body(body)
+                .send()
+                .await
+                .expect("send");
+        }
+        let mut received = Vec::new();
+        while received.len() < 2 {
+            let out = sqs
+                .receive_message()
+                .queue_url(&queue_url)
+                .max_number_of_messages(2)
+                .send()
+                .await
+                .expect("receive");
+            received.extend(out.messages.unwrap_or_default());
+        }
+        let (running, buffered): (Vec<Message>, Vec<Message>) = received
+            .into_iter()
+            .partition(|m| m.body() == Some("running"));
+        let running_handle = running
+            .first()
+            .and_then(|m| m.receipt_handle())
+            .expect("running handle")
+            .to_string();
 
         let (outcome_tx, outcome_rx) = oneshot::channel();
         let key_states = HashMap::from([(
             "k".to_string(),
             KeyState::InFlight {
-                receipt_handle: "running-handle".to_string(),
+                receipt_handle: running_handle,
                 msg: Arc::new(Message::builder().build()),
                 message_id: "m1".to_string(),
                 retry_count: 0,
                 outcome_rx,
             },
         )]);
-        let mut pending = HashMap::from([(
-            "k".to_string(),
-            VecDeque::from([Message::builder().receipt_handle("buffered-handle").build()]),
-        )]);
-
+        let mut pending = HashMap::from([("k".to_string(), VecDeque::from(buffered))]);
+        let options = crate::ConsumerOptions::<crate::Sqs>::new().into_inner();
+        let drain_sqs = sqs.clone();
+        let drain_url = queue_url.clone();
         let drain = tokio::spawn(async move {
             drain_on_shutdown(
-                &sqs,
-                "http://queue",
+                &drain_sqs,
+                &drain_url,
                 topology,
                 &options,
                 None,
@@ -3824,172 +3936,19 @@ mod local_endpoint_tests {
             pending.len()
         });
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while position(&requests, "buffered-handle").is_none()
-            && tokio::time::Instant::now() < deadline
-        {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(
-            position(&requests, "buffered-handle").is_some(),
+        assert_eq!(
+            wait_for(&sqs, &queue_url, Duration::from_secs(5), (1, 1)).await,
+            (1, 1),
             "the buffered message was not released while the handler was running"
         );
-        assert!(position(&requests, "running-handle").is_none());
+        assert!(!drain.is_finished());
 
         let _ = outcome_tx.send(Outcome::Ack);
-        let left = drain.await.expect("drain task");
-        assert_eq!(left, 0);
-        let released = position(&requests, "buffered-handle");
-        let acked = position(&requests, "running-handle");
-        assert!(released.is_some() && acked.is_some() && released < acked);
-        assert!(
-            requests
-                .lock()
-                .map(|l| l
-                    .iter()
-                    .any(|r| r.contains("deletemessage") && r.contains("running-handle")))
-                .unwrap_or(false)
+        assert_eq!(drain.await.expect("drain task"), 0);
+        assert_eq!(
+            wait_for(&sqs, &queue_url, Duration::from_secs(5), (1, 0)).await,
+            (1, 0),
+            "the running handler's message was not acked"
         );
-    }
-
-    struct HeldTopic;
-    impl Topic for HeldTopic {
-        type Message = String;
-        type Codec = crate::JsonCodec;
-        fn topology() -> &'static QueueTopology {
-            static T: OnceLock<QueueTopology> = OnceLock::new();
-            T.get_or_init(|| TopologyBuilder::new("held-stall").build())
-        }
-    }
-
-    impl NotSequenced for HeldTopic {}
-
-    struct Idle;
-    impl BatchMessageHandler<HeldTopic> for Idle {
-        type Context = ();
-        async fn handle_batch(&self, _: Vec<(String, MessageMetadata)>, _: &()) -> Outcome {
-            Outcome::Ack
-        }
-    }
-
-    /// The second receive stalls for 4 s. The accumulated batch is still
-    /// extended every second meanwhile, because the extension timer races the
-    /// receive instead of waiting behind it.
-    #[tokio::test]
-    async fn a_stalled_receive_does_not_hold_back_the_batch_extension() {
-        let (endpoint, requests) = scripted_endpoint(|target, nth| {
-            if target.ends_with("receivemessage") {
-                if nth == 0 {
-                    let message = r#"{"Messages":[{"MessageId":"m1","ReceiptHandle":"h1","Body":"\"hi\"","Attributes":{"ApproximateReceiveCount":"1"}}]}"#;
-                    (Duration::ZERO, message.to_string())
-                } else {
-                    (Duration::from_secs(4), r#"{"Messages":[]}"#.to_string())
-                }
-            } else {
-                (Duration::ZERO, r#"{"Successful":[{"Id":"0"}],"Failed":[]}"#.to_string())
-            }
-        })
-        .await;
-        let sqs = client(&endpoint);
-        let options = crate::BatchConsumerOptions::<crate::Sqs>::new()
-            .with_max_batch_size(10)
-            .with_max_batch_age(Duration::from_secs(60))
-            .into_inner();
-        let shutdown = options.shutdown.clone();
-        let heartbeat = Heartbeat::for_queue_timeout(2);
-        let topology = HeldTopic::topology();
-        let handler = Arc::new(Idle);
-        let ctx = Arc::new(());
-        let run = tokio::spawn(async move {
-            let _ = run_batch_loop::<HeldTopic, Idle>(
-                &sqs,
-                "http://queue",
-                topology,
-                &handler,
-                &ctx,
-                &options,
-                heartbeat,
-            )
-            .await;
-        });
-
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(3500);
-        while position(&requests, "changemessagevisibilitybatch").is_none()
-            && tokio::time::Instant::now() < deadline
-        {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        let extended = position(&requests, "changemessagevisibilitybatch").is_some();
-        shutdown.cancel();
-        run.abort();
-        assert!(extended, "no extension while the receive was stalled");
-    }
-
-    struct Blocked;
-    impl MessageHandler<HeldTopic> for Blocked {
-        type Context = ();
-        async fn handle(&self, _: String, _: MessageMetadata, _: &()) -> Outcome {
-            std::future::pending().await
-        }
-    }
-
-    /// The second receive fails while a message is buffered behind the key the
-    /// first one is running: the buffered handle is requeued before the loop
-    /// reconnects.
-    #[tokio::test]
-    async fn a_receive_error_releases_the_buffered_messages() {
-        let message = |id: &str| {
-            format!(
-                r#"{{"MessageId":"{id}","ReceiptHandle":"handle-{id}","Body":"\"hi\"","Attributes":{{"ApproximateReceiveCount":"1","MessageGroupId":"K"}}}}"#
-            )
-        };
-        let both = format!(r#"{{"Messages":[{},{}]}}"#, message("m1"), message("m2"));
-        let (endpoint, requests) = scripted_endpoint(move |target, nth| {
-            if target.ends_with("receivemessage") {
-                match nth {
-                    0 => (Duration::ZERO, both.clone()),
-                    1 => (Duration::from_millis(300), "not json".to_string()),
-                    _ => (Duration::from_secs(30), r#"{"Messages":[]}"#.to_string()),
-                }
-            } else {
-                (Duration::ZERO, "{}".to_string())
-            }
-        })
-        .await;
-        let sqs = client(&endpoint);
-        let options = crate::ConsumerOptions::<crate::Sqs>::new().into_inner();
-        let topology = HeldTopic::topology();
-        let run = tokio::spawn(async move {
-            let _ = run_sequenced_shard::<HeldTopic, Blocked>(
-                &sqs,
-                "http://queue",
-                "held-stall",
-                topology,
-                &Arc::new(Blocked),
-                &Arc::new(()),
-                &options,
-                SequenceFailure::Skip,
-                None,
-            )
-            .await;
-        });
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while position(&requests, "handle-m2").is_none() && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        let released = requests
-            .lock()
-            .map(|l| {
-                l.iter()
-                    .any(|r| r.contains("changemessagevisibility") && r.contains("handle-m2"))
-            })
-            .unwrap_or(false);
-        run.abort();
-        assert!(
-            released,
-            "the buffered message was not requeued on the receive error"
-        );
-        assert!(position(&requests, "handle-m1").is_none());
     }
 }

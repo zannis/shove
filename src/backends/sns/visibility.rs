@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::time::Duration;
 
-use aws_sdk_sqs::types::{Message, QueueAttributeName};
+use aws_sdk_sqs::types::{Message, MessageSystemAttributeName, QueueAttributeName};
 
 use crate::backends::sns::router::{
     MAX_BATCH_ENTRIES, SQS_MAX_VISIBILITY_TIMEOUT_SECS, VisibilityChange,
@@ -14,6 +14,9 @@ use crate::error::{Result, ShoveError};
 
 /// Upper bound on one extension request, however long the queue's timeout is.
 const MAX_CHUNK_BOUND: Duration = Duration::from_secs(5);
+
+/// Extension requests one round keeps in flight at once.
+pub(crate) const MAX_CONCURRENT_CHUNKS: usize = 8;
 
 /// How held messages are kept hidden: every `period`, each is set to be hidden
 /// for `extend_to_secs` from that moment, so a tick that lands late still
@@ -48,10 +51,45 @@ impl Heartbeat {
     /// is 3/4 of the window it was extended for. A round that runs out of
     /// budget resumes at the first unsent chunk on the next tick; with `n`
     /// requests taking `latency` each, a round covers every handle when
-    /// `n * latency <= period / 2`, so a few thousand held handles fit at the
-    /// default timeout.
+    /// `n * latency <= MAX_CONCURRENT_CHUNKS * period / 2`.
     pub(crate) fn round_budget(&self) -> Duration {
         self.period / 2
+    }
+}
+
+/// When the next extension round is due. Unlike an interval it can be asked
+/// whether it is overdue, so other work in the loop can yield to it.
+#[derive(Debug)]
+pub(crate) struct BeatClock {
+    period: Duration,
+    /// `None` only when the clock cannot represent the next instant.
+    due: Option<tokio::time::Instant>,
+}
+
+impl BeatClock {
+    pub(crate) fn new(period: Duration) -> Self {
+        Self {
+            period,
+            due: tokio::time::Instant::now().checked_add(period),
+        }
+    }
+
+    pub(crate) fn overdue(&self) -> bool {
+        self.due
+            .is_some_and(|due| tokio::time::Instant::now() >= due)
+    }
+
+    /// Resolves once the round is due.
+    pub(crate) async fn wait(&self) {
+        match self.due {
+            Some(due) => tokio::time::sleep_until(due).await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Schedules the next round one period from now.
+    pub(crate) fn rearm(&mut self) {
+        self.due = tokio::time::Instant::now().checked_add(self.period);
     }
 }
 
@@ -59,18 +97,19 @@ impl Heartbeat {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Round {
     pub(crate) stale: Vec<String>,
-    /// Requests that outlasted their bound.
+    /// Requests that outlasted their bound or did not finish.
     pub(crate) timed_out: usize,
     /// The round ran out of budget before every chunk was sent.
     pub(crate) cut_short: bool,
 }
 
-/// Sends every 10-handle chunk of `handles` through `send`, starting at the
-/// chunk `cursor` names so a round cut short by its budget resumes where it
-/// stopped and no chunk is systematically skipped. Each request has its own
-/// bound, so a slow one does not stop the chunks after it. The cursor only
-/// moves forward past what a round attempted, so chunks that keep timing out
-/// cannot keep the later ones from being reached.
+/// Sends every 10-handle chunk of `handles` through `send`, up to
+/// [`MAX_CONCURRENT_CHUNKS`] at a time, starting at the chunk `cursor` names
+/// so a round cut short by its budget resumes where it stopped. Each request
+/// has its own bound and runs alongside the others, so slow chunks do not
+/// hold back the healthy ones. The cursor only moves forward past what a
+/// round attempted, so chunks that keep timing out cannot keep the later ones
+/// from being reached.
 pub(crate) async fn run_round<F, Fut>(
     handles: &[String],
     cursor: &mut usize,
@@ -80,7 +119,7 @@ pub(crate) async fn run_round<F, Fut>(
 ) -> Round
 where
     F: FnMut(Vec<String>) -> Fut,
-    Fut: Future<Output = VisibilityChange>,
+    Fut: Future<Output = VisibilityChange> + Send + 'static,
 {
     let mut round = Round::default();
     let chunks: Vec<&[String]> = handles.chunks(MAX_BATCH_ENTRIES).collect();
@@ -91,28 +130,41 @@ where
     }
     let start = *cursor % count;
     let deadline = tokio::time::Instant::now().checked_add(budget);
-    for step in 0..count {
-        let index = start.saturating_add(step) % count;
-        let remaining = match deadline {
-            Some(d) => d.saturating_duration_since(tokio::time::Instant::now()),
-            None => chunk_bound,
-        };
-        if remaining.is_zero() {
-            // Resume at the first chunk this round did not reach.
-            round.cut_short = true;
-            *cursor = index;
-            return round;
+    let mut in_flight = tokio::task::JoinSet::new();
+    let mut sent = 0usize;
+    loop {
+        while sent < count && in_flight.len() < MAX_CONCURRENT_CHUNKS {
+            let remaining = match deadline {
+                Some(d) => d.saturating_duration_since(tokio::time::Instant::now()),
+                None => chunk_bound,
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            let index = start.saturating_add(sent) % count;
+            sent = sent.saturating_add(1);
+            let Some(chunk) = chunks.get(index) else {
+                continue;
+            };
+            in_flight.spawn(tokio::time::timeout(
+                chunk_bound.min(remaining),
+                send(chunk.to_vec()),
+            ));
         }
-        let Some(chunk) = chunks.get(index) else {
-            continue;
-        };
-        match tokio::time::timeout(chunk_bound.min(remaining), send(chunk.to_vec())).await {
-            Ok(change) => round.stale.extend(change.stale),
-            Err(_) => round.timed_out = round.timed_out.saturating_add(1),
+        match in_flight.join_next().await {
+            None => break,
+            Some(Ok(Ok(change))) => round.stale.extend(change.stale),
+            Some(Ok(Err(_)) | Err(_)) => round.timed_out = round.timed_out.saturating_add(1),
         }
     }
-    // Every chunk was attempted; a timed-out one is retried on the next lap.
-    *cursor = start;
+    if sent < count {
+        // Resume at the first chunk this round did not reach.
+        round.cut_short = true;
+        *cursor = start.saturating_add(sent) % count;
+    } else {
+        // Every chunk was attempted; a timed-out one is retried on the next lap.
+        *cursor = start;
+    }
     round
 }
 
@@ -131,6 +183,67 @@ pub(crate) fn parse_visibility_timeout(
         })
 }
 
+/// The `ApproximateReceiveCount` attribute of `msg`, as SQS sent it.
+pub(crate) fn receive_count(msg: &Message) -> Option<&String> {
+    msg.attributes()
+        .and_then(|a| a.get(&MessageSystemAttributeName::ApproximateReceiveCount))
+}
+
+/// Overwrites the `ApproximateReceiveCount` attribute of `msg`.
+pub(crate) fn set_receive_count(msg: &mut Message, count: String) {
+    msg.attributes
+        .get_or_insert_with(HashMap::new)
+        .insert(MessageSystemAttributeName::ApproximateReceiveCount, count);
+}
+
+/// Receive counts of buffered messages released before they were dispatched,
+/// by `MessageId`, so the receive that brings one back is not read as a retry.
+/// It never holds more entries than the shard has held messages at once, and
+/// drops the oldest first, so an entry for a message another consumer took
+/// cannot leak.
+#[derive(Debug, Default)]
+pub(crate) struct HeldCounts {
+    entries: VecDeque<(String, String)>,
+    capacity: usize,
+}
+
+impl HeldCounts {
+    /// Remembers the counts of `released`; `held` is how many messages the
+    /// shard held just before the release.
+    pub(crate) fn remember<'a>(
+        &mut self,
+        released: impl IntoIterator<Item = &'a Message>,
+        held: usize,
+    ) {
+        self.capacity = self.capacity.max(held);
+        for msg in released {
+            let (Some(id), Some(count)) = (msg.message_id(), receive_count(msg)) else {
+                continue;
+            };
+            self.entries.retain(|(known, _)| known != id);
+            self.entries.push_back((id.to_string(), count.clone()));
+        }
+        while self.entries.len() > self.capacity {
+            self.entries.pop_front();
+        }
+    }
+
+    /// Gives `msg` back the count it was released with. Returns whether it had one.
+    pub(crate) fn restore(&mut self, msg: &mut Message) -> bool {
+        let Some(id) = msg.message_id() else {
+            return false;
+        };
+        let Some(at) = self.entries.iter().position(|(known, _)| known == id) else {
+            return false;
+        };
+        let Some((_, count)) = self.entries.remove(at) else {
+            return false;
+        };
+        set_receive_count(msg, count);
+        true
+    }
+}
+
 /// Every receipt handle in the pending buffers, keys in sorted order so a
 /// round's cursor means the same position on the next tick.
 pub(crate) fn held_handles(pending: &HashMap<String, VecDeque<Message>>) -> Vec<String> {
@@ -146,30 +259,32 @@ pub(crate) fn held_handles(pending: &HashMap<String, VecDeque<Message>>) -> Vec<
 
 /// Removes the entries whose handle is in `stale`, and every entry queued
 /// behind one in its key: the stale message returns to the queue ahead of
-/// them. Returns the handles of the entries removed behind a stale one, which
-/// the caller releases.
+/// them. Their receive counts go into `counts`. Returns the handles of the
+/// entries removed behind a stale one, which the caller releases.
 pub(crate) fn drop_stale(
     pending: &mut HashMap<String, VecDeque<Message>>,
     stale: &[String],
+    counts: &mut HeldCounts,
 ) -> Vec<String> {
-    let mut released = Vec::new();
+    let held = pending.values().map(VecDeque::len).sum();
+    let mut removed = Vec::new();
     for buffer in pending.values_mut() {
         let first_stale = buffer.iter().position(|m| {
             m.receipt_handle()
                 .is_some_and(|h| stale.iter().any(|s| s == h))
         });
-        let Some(at) = first_stale else {
-            continue;
-        };
-        released.extend(
-            buffer
-                .drain(at..)
-                .skip(1)
-                .filter_map(|m| m.receipt_handle().map(str::to_string)),
-        );
+        if let Some(at) = first_stale {
+            removed.extend(buffer.drain(at..));
+        }
     }
     pending.retain(|_, buffer| !buffer.is_empty());
-    released
+    counts.remember(&removed, held);
+    removed
+        .iter()
+        .filter_map(Message::receipt_handle)
+        .filter(|h| !stale.iter().any(|s| s == h))
+        .map(str::to_string)
+        .collect()
 }
 
 #[cfg(test)]
@@ -286,7 +401,11 @@ mod tests {
     #[test]
     fn a_stale_entry_takes_the_entries_behind_it_and_leaves_other_keys() {
         let mut p = pending(&[("a", &["a1", "a2", "a3"]), ("b", &["b1", "b2"])]);
-        let released = drop_stale(&mut p, &["a2".to_string(), "b2".to_string()]);
+        let released = drop_stale(
+            &mut p,
+            &["a2".to_string(), "b2".to_string()],
+            &mut HeldCounts::default(),
+        );
         assert_eq!(handles(&p, "a"), ["a1"]);
         assert_eq!(handles(&p, "b"), ["b1"]);
         let mut released = released;
@@ -297,7 +416,7 @@ mod tests {
     #[test]
     fn a_stale_head_empties_its_key() {
         let mut p = pending(&[("a", &["a1", "a2"]), ("b", &["b1"])]);
-        let released = drop_stale(&mut p, &["a1".to_string()]);
+        let released = drop_stale(&mut p, &["a1".to_string()], &mut HeldCounts::default());
         assert_eq!(released, ["a2"]);
         assert!(!p.contains_key("a"));
         assert_eq!(handles(&p, "b"), ["b1"]);
@@ -306,7 +425,7 @@ mod tests {
     #[test]
     fn no_stale_handles_changes_nothing() {
         let mut p = pending(&[("a", &["a1", "a2"])]);
-        assert!(drop_stale(&mut p, &[]).is_empty());
+        assert!(drop_stale(&mut p, &[], &mut HeldCounts::default()).is_empty());
         assert_eq!(handles(&p, "a"), ["a1", "a2"]);
     }
 
@@ -318,8 +437,9 @@ mod tests {
     /// that chunk's index to answer.
     fn recording_sender(
         seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-        delay_of: impl Fn(usize) -> Duration + Copy + 'static,
-    ) -> impl FnMut(Vec<String>) -> std::pin::Pin<Box<dyn Future<Output = VisibilityChange>>> {
+        delay_of: impl Fn(usize) -> Duration + Copy + Send + 'static,
+    ) -> impl FnMut(Vec<String>) -> std::pin::Pin<Box<dyn Future<Output = VisibilityChange> + Send>>
+    {
         move |chunk: Vec<String>| {
             let seen = seen.clone();
             Box::pin(async move {
@@ -370,10 +490,9 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(
-            seen.lock().map(|s| s.clone()).ok(),
-            Some(numbered(30).into_iter().step_by(10).collect())
-        );
+        let mut sent = seen.lock().map(|s| s.clone()).unwrap_or_default();
+        sent.sort();
+        assert_eq!(sent, ["h0", "h10", "h20"]);
         assert_eq!(round.timed_out, 1);
         assert_eq!(
             cursor, 0,
@@ -402,6 +521,37 @@ mod tests {
             }
         }
         assert_eq!(covered.len(), 5, "every chunk was sent within three rounds");
+    }
+
+    #[tokio::test]
+    async fn two_slow_chunks_do_not_keep_a_healthy_one_from_its_round() {
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let mut cursor = 0;
+        let started = tokio::time::Instant::now();
+        let round = run_round(
+            &numbered(30),
+            &mut cursor,
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+            recording_sender(std::sync::Arc::clone(&seen), |i| {
+                if i < 2 {
+                    Duration::from_secs(30)
+                } else {
+                    Duration::ZERO
+                }
+            }),
+        )
+        .await;
+        let mut sent = seen.lock().map(|s| s.clone()).unwrap_or_default();
+        sent.sort();
+        assert_eq!(sent, ["h0", "h10", "h20"]);
+        assert!(
+            !round.cut_short,
+            "the healthy chunk was left for a later tick"
+        );
+        assert_eq!(round.timed_out, 2);
+        assert_eq!(cursor, 0);
+        assert!(started.elapsed() < Duration::from_millis(100));
     }
 
     #[tokio::test]
