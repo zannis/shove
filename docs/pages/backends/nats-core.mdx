@@ -1,0 +1,140 @@
+# Core NATS
+
+`NatsCore` runs shove against a plain NATS server with JetStream disabled. It is the lightest backend shove has: nothing is stored, nothing is acknowledged by the server, and delivery is **at most once**. Reach for it when a lost message is cheaper than the machinery that would keep it, such as live prices, presence, or cache invalidation. If a message must survive a crash or a slow consumer, use [NATS JetStream](/backends/nats) instead.
+
+## What you need
+
+Any NATS server. JetStream is not used and may stay off:
+
+```sh
+docker run --rm -p 4222:4222 nats:latest
+```
+
+## Install
+
+```sh
+cargo add shove --features nats-core
+```
+
+## Connect
+
+```rust,no_run
+use shove::{Broker, NatsCore};
+use shove::nats_core::NatsCoreConfig;
+
+let broker = Broker::<NatsCore>::new(NatsCoreConfig::new("nats://localhost:4222")).await?;
+```
+
+`NatsCoreConfig` wraps the same connection settings as `NatsConfig` (authentication, TLS, URL schemes) in its `connection` field, and adds `subscription_capacity`. Reconnects are unlimited: the client never gives up on its own.
+
+## Delivery guarantees
+
+Delivery is at most once.
+
+- **A publish with no subscriber returns `Ok` and the message is gone.** That is how core NATS works, not an error.
+- **`publish` returning `Ok` means the message was written to the connection and flushed.** There is no server confirmation and no de-duplication. Every flush is bounded at 10 s.
+- **A reconnect detected mid-publish returns `ShoveError::Connection`**, as unconfirmed: the message may or may not have been delivered.
+- **A batch that fails during preparation** (encoding, or building headers) fails as a whole and is reported as unattempted.
+- **Subscriptions start at the tail.** A subscriber sees only messages published after the server installed its subscription.
+
+## Capabilities
+
+| Entry point | Available |
+|---|---|
+| `consumer_supervisor()` | Yes. One core queue group per topic. |
+| `broadcast_subscriber()` | Yes. Every instance receives every message. |
+| `batch_consumer()` | Yes. Accumulates in process. |
+| `consumer_group()` | No. Core NATS has no coordinated-group primitive. |
+| `autoscaler()`, `queue_stats_provider()`, queue-depth sampler | No. The server keeps no backlog to read, so `NatsCore` does not implement `HasAutoscaling`. |
+
+The unavailable methods are compile errors on `Broker<NatsCore>`.
+
+Sequenced topics, `nats_stream_config`, `nats_subjects`, `external()` and an explicit `with_max_reconnect_attempts` are refused with `ShoveError::Topology`, both at registration and at publish.
+
+## Publish
+
+```rust,no_run
+let publisher = broker.publisher().await?;
+publisher.publish::<Prices>(&price).await?;
+```
+
+A header NATS cannot carry is refused with `ShoveError::Validation` before anything is sent. A payload above the server's `max_payload` is an error from `publish`, and `publish_batch` reports its index as failed and continues.
+
+## Consume
+
+```rust,no_run
+use shove::{ConsumerOptions, NatsCore};
+
+let mut supervisor = broker.consumer_supervisor();
+supervisor.register::<Prices, _>(PriceHandler, ConsumerOptions::<NatsCore>::new())?;
+let outcome = supervisor.run_until_timeout(signal, drain_timeout).await;
+```
+
+Every consumer of a topic joins the topic's queue group, so the server hands each message to one of them. `PREFETCH_COUNT` (`ConsumerOptions::with_prefetch_count`) means the maximum number of concurrent handlers on NatsCore.
+
+Registering a consumer, broadcast subscriber or batch consumer returns once its task is spawned, **not** once the server has installed the subscription. Messages published before then are not delivered to it. An application that needs the first messages should re-sync after startup.
+
+### Slow consumers
+
+Each subscription buffers up to `subscription_capacity` messages (default 65,536). When the buffer is full the client drops new messages, and shove counts each one as `shove_messages_discarded_total{reason="slow_consumer", topic="unknown"}`. The topic label is `unknown` because async-nats 0.52 cannot name the topic of a dropped message. The process keeps running and the consumer does not exit.
+
+Dropping a subscription frees every message still buffered in it, so shutdown cost grows with `subscription_capacity`. The default frees in milliseconds; a much larger capacity trades shutdown time for headroom.
+
+## Retry and Defer
+
+Without a broker to hold a message, `Retry` and `Defer` run in process: the handler slot stays held for the backoff.
+
+- With no hold queues, `Defer` waits 1 s.
+- Both are lost on a crash or shutdown.
+- When every slot is held, unrelated messages can be dropped as slow-consumer drops.
+- In a batch consumer, redelivery is unbounded, and `Retry` and `Defer` behave identically.
+
+See [Retries, Hold Queues & DLQs](/guides/retries) for the model.
+
+## Dead letters
+
+`Reject` publishes the message to the DLQ subject, `QueueTopology::dlq()`. The copy is enqueued and flushed, bounded at 10 s, with no server confirmation. A topic with no DLQ drops the message, counted as discarded at once. For a DLQ copy, the discard counter works like this:
+
+- refused before it was enqueued: counted as discarded;
+- enqueued: not counted, whether or not the flush succeeds.
+
+## Broadcast
+
+`broadcast_subscriber()` gives each process its own subscription, so every instance receives every message, from the tail. `Retry` is discarded, as on every backend. See [Broadcast](/concepts/broadcast).
+
+## Batch consumption
+
+`batch_consumer()` buffers up to `max_batch_size` messages, or until `max_batch_age`, and hands them to the handler in one call. It exists for handler amortisation only. Messages are not stored anywhere else while they accumulate.
+
+## Connection status
+
+```rust,no_run
+let status = broker.connection_status();
+let now = status.borrow().clone();
+println!("connected={} reconnects={}", now.connected, now.reconnects);
+```
+
+`connection_status()` returns a `watch::Receiver<ConnectionStatus>` with these fields:
+
+- `connected`: whether the client is connected now.
+- `reconnects`: how many times it has reconnected.
+- `last_gap: Option<Duration>`: how long the last outage lasted.
+- `disconnected_since: Option<Instant>`: when the current outage began.
+
+Gap values are estimates, accurate to about 1 s. Messages published during a gap are lost to this process, so a consumer that needs them should re-sync after a reconnect. The matching metrics are in [Observability](/guides/observability#nats-core-connection-metrics).
+
+## Audit
+
+The built-in `Audited` wrapper covers NatsCore single-message and broadcast consumers. Audit records are at most once, and a strict-mode failure becomes an in-process retry (supervisor) or a discard (broadcast). See [Audit Logging](/guides/audit).
+
+## Gotchas
+
+- **`messages_discarded_total` is a lower bound.** Slow-consumer drops that async-nats did not report, drops past the shutdown drain budget and the drain race window are not counted.
+- **Shutdown drops are counted** under `reason="timeout"`: every message still buffered, held for a `Retry` or `Defer`, or in a handler when the consumer shuts down or is aborted.
+- **No queue depth.** `shove_queue_backlog` and `shove_queue_inflight` have no NatsCore source.
+
+## See also
+
+- [NATS JetStream](/backends/nats) — the durable NATS backend.
+- [Choosing a backend](/backends/choosing)
+- [Liveness Probes](/guides/liveness) — wire `Broker::ping` into a k8s health endpoint.

@@ -51,6 +51,11 @@ pub trait AuditHandler<T: Topic>: Send + Sync + 'static {
 /// `Ack`. The business handler may therefore run more than once for the same
 /// message. Ensure your handler is idempotent (e.g. upsert by `delivery_id`).
 ///
+/// On NatsCore the wrapper covers single-message and broadcast consumers.
+/// Audit records are at most once, like the messages themselves, and a
+/// strict-mode failure becomes an in-process retry (`run`) or a discard
+/// (broadcast).
+///
 /// Use [`Audited::with_audit_timeout`] to bound how long the audit handler may
 /// block; on timeout the original outcome is preserved and no retry is forced.
 pub struct Audited<H, A> {

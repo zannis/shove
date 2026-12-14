@@ -7,6 +7,7 @@
 - **[RabbitMQ →](/backends/rabbitmq)** — consistent-hash routing, ordering shards via single-active-consumer, optional exactly-once via AMQP transactions.
 - **[AWS SNS + SQS →](/backends/sqs)** — fully managed; SNS fanout, SQS polling. Uses `consumer_supervisor()` since SQS has no coordinated-group primitive.
 - **[NATS JetStream →](/backends/nats)** — subject-based shard routing for per-key ordering, JetStream-backed durability.
+- **[Core NATS →](/backends/nats-core)** — NATS without JetStream. At most once: nothing is stored, so a message with no subscriber, or dropped by a slow one, is gone. For live data where a lost message costs less than the machinery to keep it.
 - **[Apache Kafka →](/backends/kafka)** — partition-key routing, native consumer groups with consumer-lag autoscaling, log retention for replay.
 - **[Redis / Valkey Streams →](/backends/redis)** — stream-based delivery with FNV-1a shard routing; requires Redis 6.2+ or any Valkey release.
 - **[In-process →](/backends/inmemory)** — zero-dependency, in-RAM. For tests and single-process apps; same API as the durable backends.

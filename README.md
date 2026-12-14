@@ -88,9 +88,12 @@ Swap `InMemory` for `RabbitMq`, `Sqs`, `Nats`, `Kafka`, or `Redis` and the topic
 | RabbitMQ             | `rabbitmq`      | `RabbitMq` |
 | AWS SNS+SQS          | `aws-sns-sqs`   | `Sqs`      |
 | NATS JetStream       | `nats`          | `Nats`     |
+| Core NATS            | `nats-core`     | `NatsCore` |
 | Apache Kafka         | `kafka`         | `Kafka`    |
 | Redis/Valkey Streams | `redis-streams` | `Redis`    |
 | In-process           | `inmemory`      | `InMemory` |
+
+Core NATS (`NatsCore`) runs against a NATS server without JetStream and delivers at most once: nothing is stored, so a message published with no subscriber, or dropped by a slow one, is gone.
 
 `cargo add shove --features <flag>`. Need help choosing? [Choosing a backend](https://shove.rs/backends/choosing).
 

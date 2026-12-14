@@ -27,6 +27,8 @@
 //!   the [`HasCoordinatedGroups`] capability trait — they expose
 //!   [`Broker::consumer_group`] for min/max-bounded coordinated groups with
 //!   autoscaling.
+//! - **NatsCore** (core NATS, no JetStream) does not either: its competing
+//!   consumers run through [`ConsumerSupervisor`] as one core queue group.
 //! - **SQS** does **not**. A "group" on SQS is N parallel independent
 //!   pollers on one queue, which maps to [`ConsumerSupervisor`] (the
 //!   backend-agnostic path available on every `Broker<B>`). Calling
@@ -39,6 +41,9 @@
 //!   handler amortisation — buffering up to N messages before one flush.
 //!   Every backend implements it; see that trait for the per-backend caps
 //!   that apply.
+//! - [`HasAutoscaling`] gates [`Broker::queue_stats_provider`], the
+//!   queue-depth sampler and [`Broker::autoscaler`]. Every backend implements
+//!   it except NatsCore, whose server keeps no backlog to read.
 //!
 //! # Feature flags
 //!

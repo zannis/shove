@@ -11,6 +11,12 @@ pub struct Nats;
 
 /// Core NATS backend marker: NATS without JetStream, at most once.
 ///
+/// Registering a consumer, broadcast subscriber or batch consumer returns once
+/// its task is spawned, not once the server has installed the subscription.
+/// Messages published before then are not delivered to it (at-most-once, like
+/// every tail-start subscription), so an application that needs the first
+/// messages should re-sync after startup.
+///
 /// Core NATS has no coordinated-group primitive, so competing consumers run
 /// through `Broker<NatsCore>::consumer_supervisor()` as one core queue
 /// group, and `consumer_group()` does not exist. The server keeps no backlog,

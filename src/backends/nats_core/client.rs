@@ -20,6 +20,13 @@ pub struct NatsCoreConfig {
     pub connection: NatsConfig,
     /// Messages buffered per subscription before the client drops new ones as
     /// slow-consumer discards. Default: `65_536`, the `async-nats` default.
+    ///
+    /// Dropping a subscription frees every message still buffered in it, after
+    /// async-nats closes the channel, so nothing new arrives during cleanup.
+    /// Shutdown cost therefore grows with this value. The default frees in
+    /// milliseconds; a much larger capacity trades shutdown time for headroom.
+    /// `PREFETCH_COUNT` in the env schema means maximum concurrent handlers on
+    /// NatsCore.
     pub subscription_capacity: usize,
 }
 

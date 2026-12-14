@@ -136,6 +136,11 @@ export default defineConfig({
           ],
         },
         {
+          text: 'Core NATS',
+          collapsed: true,
+          items: [{ text: 'Overview', link: '/backends/nats-core' }],
+        },
+        {
           text: 'Apache Kafka',
           collapsed: true,
           items: [

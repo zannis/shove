@@ -131,6 +131,7 @@ jobs:
             pub-aws-sns,metrics \
             pub-aws-sns,aws-sns-sqs,audit,metrics,sbe \
             nats,audit,metrics,sbe,env-config \
+            nats-core \
             kafka,kafka-ssl,kafka-gssapi,kafka-msk-iam,test-support,audit,metrics,sbe,env-config \
             kafka,kafka-schema-registry,protobuf \
             redis-streams,metrics,sbe \
@@ -224,6 +225,18 @@ jobs:
             # nats+inmemory, for the same reason the Kafka bridge is)
             # executable here — see the `kafka` entry below.
             features: nats,audit,metrics,sbe,env-config,inmemory
+          - name: nats-core
+            # `env-config` and `inmemory` as on the `nats` entry: the env-schema
+            # tests and tests/bench_harness_*.rs bridges are gated on them.
+            features: nats-core,audit,metrics,sbe,env-config,inmemory
+          - name: kafka-nats-core
+            # The only entry compiling `nats`, `nats-core` and `kafka` together,
+            # which is what tests/nats_core_cross_backend.rs and the two NATS
+            # topology validators need. `kafka` is in the name so the job
+            # installs the Kafka system libraries. The filter keeps it from
+            # re-running the Kafka suite the `kafka` entry already covers.
+            features: nats,nats-core,kafka
+            filter: -E 'binary(nats_core_cross_backend) + test(/^backends::nats(_core)?::topology::tests::/)'
           - name: kafka
             # kafka-msk-iam + test-support compile and run the MSK IAM tests,
             # including the OAUTHBEARER admin integration test (local Kafka

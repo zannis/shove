@@ -42,8 +42,9 @@ use super::topology::validate_core_topology;
 /// A message over `max_message_size` or one that does not decode never
 /// enters a batch: it is dead-lettered, or dropped when the topic has no DLQ.
 ///
-/// `Ack` retires the batch. `Reject` publishes each message to the DLQ
-/// subject, with no confirmation, or drops them. `Retry` and `Defer` hand the
+/// `Ack` retires the batch. `Reject` enqueues each message's dead-letter copy
+/// on the DLQ subject and flushes it, bounded at 10 s, with no server
+/// confirmation, or drops them when the topic has no DLQ. `Retry` and `Defer` hand the
 /// same batch, metadata unchanged, back to the handler after the batch
 /// redelivery backoff, with no retry budget; the batch is held in memory
 /// meanwhile, while the subscription goes unread.
