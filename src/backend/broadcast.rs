@@ -89,6 +89,7 @@ pub(crate) trait BroadcastImpl: Send + Sync {
 #[cfg(any(
     feature = "inmemory",
     feature = "nats",
+    feature = "nats-core",
     feature = "rabbitmq",
     feature = "redis-streams"
 ))]
@@ -173,6 +174,7 @@ mod tail_only {
 #[cfg(any(
     feature = "inmemory",
     feature = "nats",
+    feature = "nats-core",
     feature = "rabbitmq",
     feature = "redis-streams"
 ))]
@@ -196,6 +198,7 @@ pub(crate) use tail_only::refuse_start_other_than_tail;
     feature = "inmemory",
     feature = "kafka",
     feature = "nats",
+    feature = "nats-core",
     feature = "rabbitmq",
     feature = "redis-streams"
 ))]
@@ -230,9 +233,9 @@ mod settling {
 
     /// Settle a handler outcome on an ephemeral broadcast subscription.
     ///
-    /// Shared by every broadcast loop that settles in-process — Kafka, NATS and
-    /// Redis — so the terminal accounting cannot drift between them, the
-    /// recurring cross-backend defect this crate keeps paying for when each
+    /// Shared by every broadcast loop that settles in-process — Kafka, NATS,
+    /// NatsCore and Redis — so the terminal accounting cannot drift between
+    /// them, the recurring cross-backend defect this crate keeps paying for when each
     /// `route_outcome` restates the same rule. RabbitMQ is the exception, and
     /// only because its terminal arm has to nack a live AMQP delivery: see the
     /// gate above.
@@ -354,9 +357,15 @@ mod settling {
     feature = "inmemory",
     feature = "kafka",
     feature = "nats",
+    feature = "nats-core",
     feature = "rabbitmq",
     feature = "redis-streams"
 ))]
 pub(crate) use settling::BROADCAST_DEFER_DELAY;
-#[cfg(any(feature = "kafka", feature = "nats", feature = "redis-streams"))]
+#[cfg(any(
+    feature = "kafka",
+    feature = "nats",
+    feature = "nats-core",
+    feature = "redis-streams"
+))]
 pub(crate) use settling::{BroadcastAction, settle_broadcast_outcome};

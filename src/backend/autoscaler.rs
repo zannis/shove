@@ -4,7 +4,7 @@ use crate::autoscale_metrics::AutoscaleMetrics;
 use crate::autoscaler::AutoscalerBackend;
 use crate::error::Result;
 
-/// Internal sealing trait for [`crate::backend::Backend::AutoscalerImpl`].
+/// Internal sealing trait for [`crate::backend::capability::HasAutoscaling::AutoscalerImpl`].
 ///
 /// Requiring [`AutoscalerBackend`] as a supertrait ensures every concrete
 /// `AutoscalerImpl` exposes the full public autoscaling interface

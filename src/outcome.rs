@@ -17,6 +17,12 @@ use serde::{Deserialize, Serialize};
 ///   holds the original un-acked and then publishes a copy with the count
 ///   incremented. A `Defer`, and both outcomes on an external stream, nak with
 ///   a 1 s delay. No warning is logged.
+/// - **NatsCore**: in process, after the backoff (1 s for a `Defer` with no
+///   hold queues). The handler slot stays held for the whole wait, so a
+///   process whose slots are all held can drop unrelated messages as
+///   slow-consumer drops. A held message is lost on a crash or shutdown. A
+///   `Defer` is unbounded, and in a batch consumer so is every redelivery,
+///   `Retry` and `Defer` alike. No warning is logged.
 /// - **RabbitMQ**: no delay; the delivery is nacked with requeue. It keeps its
 ///   retry count, so a `Retry` never spends `max_retries`. A warning is logged
 ///   for a `Retry` and for a `Defer`.

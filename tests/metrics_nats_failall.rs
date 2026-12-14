@@ -64,7 +64,7 @@ use shove::SequencedTopic as _;
 use shove::broker::Broker;
 use shove::consumer::ConsumerOptions;
 use shove::handler::MessageHandler;
-use shove::markers::Nats;
+use shove::markers::NatsJetStream;
 use shove::metadata::{DeadMessageMetadata, MessageMetadata};
 use shove::nats::{NatsClient, NatsConfig, NatsConsumer};
 use shove::outcome::Outcome;
@@ -144,8 +144,8 @@ impl TestBroker {
         }
     }
 
-    fn broker(&self) -> Broker<Nats> {
-        Broker::<Nats>::from_client(self.client.clone())
+    fn broker(&self) -> Broker<NatsJetStream> {
+        Broker::<NatsJetStream>::from_client(self.client.clone())
     }
 
     fn client(&self) -> NatsClient {
@@ -327,7 +327,7 @@ async fn failall_cascade_is_counted_once_not_once_per_dead_letter() {
             .run_fifo::<SeqFailAllTopic, _>(
                 handler,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_max_retries(0),
             )

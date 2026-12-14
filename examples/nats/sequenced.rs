@@ -15,7 +15,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use shove::nats::{NatsClient, NatsConfig, NatsConsumer, NatsPublisher, NatsTopologyDeclarer};
 use shove::{
-    ConsumerOptions, MessageHandler, MessageMetadata, Nats, Outcome, SequenceFailure,
+    ConsumerOptions, MessageHandler, MessageMetadata, NatsJetStream, Outcome, SequenceFailure,
     SequencedTopic, Topic, TopologyBuilder,
 };
 use testcontainers::ImageExt;
@@ -95,7 +95,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let consumer = NatsConsumer::new(client.clone());
-    let options = ConsumerOptions::<Nats>::new().with_shutdown(shutdown);
+    let options = ConsumerOptions::<NatsJetStream>::new().with_shutdown(shutdown);
     consumer
         .run_fifo::<UserEventTopic, _>(UserEventHandler, (), options)
         .await?;

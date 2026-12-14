@@ -19,7 +19,8 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::backend::{Backend, QueueStatsProviderImpl};
+use crate::backend::QueueStatsProviderImpl;
+use crate::backend::capability::HasAutoscaling;
 use crate::metrics;
 use crate::topic::Topic;
 
@@ -37,7 +38,7 @@ pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// ```rust,no_run
 /// # use std::time::Duration;
 /// # use tokio_util::sync::CancellationToken;
-/// # async fn example<B: shove::Backend>(broker: &shove::Broker<B>, shutdown: CancellationToken) {
+/// # async fn example<B: shove::HasAutoscaling>(broker: &shove::Broker<B>, shutdown: CancellationToken) {
 /// let sampler = broker
 ///     .queue_depth_sampler()
 ///     .watch("orders")
@@ -69,13 +70,13 @@ pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// [`for_consumer_group`]: crate::topology::TopologyBuilder::for_consumer_group
 ///
 /// [`Broker::queue_depth_sampler`]: crate::broker::Broker::queue_depth_sampler
-pub struct QueueDepthSampler<B: Backend> {
+pub struct QueueDepthSampler<B: HasAutoscaling> {
     provider: B::QueueStatsImpl,
     queues: Vec<String>,
     poll_interval: Duration,
 }
 
-impl<B: Backend> QueueDepthSampler<B> {
+impl<B: HasAutoscaling> QueueDepthSampler<B> {
     pub(crate) fn new(provider: B::QueueStatsImpl) -> Self {
         Self {
             provider,
@@ -215,7 +216,7 @@ mod tests {
     /// live broker.
     fn sampler() -> QueueDepthSampler<InMemory> {
         let client = InMemoryBroker::new();
-        QueueDepthSampler::new(<InMemory as Backend>::make_stats_provider(&client))
+        QueueDepthSampler::new(<InMemory as HasAutoscaling>::make_stats_provider(&client))
     }
 
     #[test]

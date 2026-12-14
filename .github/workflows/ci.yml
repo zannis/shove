@@ -131,6 +131,7 @@ jobs:
             pub-aws-sns,metrics \
             pub-aws-sns,aws-sns-sqs,audit,metrics,sbe \
             nats,audit,metrics,sbe,env-config \
+            nats-core \
             kafka,kafka-ssl,kafka-gssapi,kafka-msk-iam,test-support,audit,metrics,sbe,env-config \
             kafka,kafka-schema-registry,protobuf \
             redis-streams,metrics,sbe \
@@ -228,6 +229,18 @@ jobs:
             # nats+inmemory, for the same reason the Kafka bridge is)
             # executable here — see the `kafka` entry below.
             features: nats,audit,metrics,sbe,env-config,inmemory
+          - name: nats-core
+            # `env-config` and `inmemory` as on the `nats` entry: the env-schema
+            # tests and tests/bench_harness_*.rs bridges are gated on them.
+            features: nats-core,audit,metrics,sbe,env-config,inmemory
+          - name: kafka-nats-core
+            # The only entry compiling `nats`, `nats-core` and `kafka` together,
+            # which is what tests/nats_core_cross_backend.rs and the two NATS
+            # topology validators need. `kafka` is in the name so the job
+            # installs the Kafka system libraries. The filter keeps it from
+            # re-running the Kafka suite the `kafka` entry already covers.
+            features: nats,nats-core,kafka
+            filter: -E 'binary(nats_core_cross_backend) + test(/^backends::nats(_core)?::topology::tests::/)'
           - name: kafka
             # kafka-msk-iam + test-support compile and run the MSK IAM tests,
             # including the OAUTHBEARER admin integration test (local Kafka
@@ -294,8 +307,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@38ae5351029910ad7674ccfad89c37cbd636f3c4 # 1.91 branch
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: cargo install -q cargo-llvm-cov cargo-nextest --locked
-      # `matrix.filter` is unset for every entry but kafka-schema-registry,
-      # where it expands to empty and the full suite runs as before;
+      # `matrix.filter` is set only for kafka-schema-registry and kafka-nats-core
+      # and expands to empty for every other entry, which runs the full suite;
       # `matrix.test-threads` likewise for every entry but kafka.
       - run: >-
           cargo llvm-cov nextest --features ${{ matrix.features }} ${{ matrix.filter }}

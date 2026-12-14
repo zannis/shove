@@ -89,6 +89,7 @@ audit = []
 
 # NATS pubsub
 nats = ["dep:async-nats", "dep:futures-util"]
+nats-core = ["dep:async-nats", "dep:futures-util"]
 
 # Apache Kafka pubsub
 kafka = ["dep:rdkafka", "dep:futures-util"]

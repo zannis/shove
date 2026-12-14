@@ -94,6 +94,10 @@ Because `Err` causes a retry, **handlers wrapped with `Audited` must be idempote
 let handler = OrderHandler.audited(SlowSink).with_audit_timeout(Duration::from_secs(2));
 ```
 
+## NatsCore
+
+On the core NATS backend, built-in `Audited` covers single-message and broadcast consumers only; batch consumers are not audited. Audit records are at most once, like the messages themselves. A strict-mode audit failure becomes an in-process retry on a supervised consumer, or a discard on a broadcast subscriber. See [Core NATS](/backends/nats-core).
+
 ## MessageHandlerExt::audited
 
 The `MessageHandlerExt` trait provides a fluent `.audited(sink)` method on any `MessageHandler`:

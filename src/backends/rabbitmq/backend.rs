@@ -21,7 +21,7 @@ use crate::backend::broadcast::refuse_start_other_than_tail;
 use crate::backend::{
     AutoscalerBackendImpl, Backend, BatchConsumerImpl, BatchConsumerOptionsInner, BroadcastImpl,
     ConsumerImpl, ConsumerOptionsInner, QueueStatsProviderImpl, RegistryImpl, TopologyImpl,
-    capability::{HasBatchConsumption, HasBroadcast, HasCoordinatedGroups},
+    capability::{HasAutoscaling, HasBatchConsumption, HasBroadcast, HasCoordinatedGroups},
     sealed,
 };
 use crate::consumer_supervisor::{ShutdownTally, SupervisorOutcome};
@@ -57,7 +57,7 @@ impl LazyRabbitMqTopologyDeclarer {
 
 // ---------------------------------------------------------------------------
 // RabbitMqStatsBridge — adapts the optional Management API client into the
-// `QueueStatsProviderImpl` shape that `Backend::QueueStatsImpl` requires.
+// `QueueStatsProviderImpl` shape that `HasAutoscaling::QueueStatsImpl` requires.
 //
 // `make_stats_provider` is an infallible factory, so the bridge defers the
 // "management not configured" error to the first `snapshot` call — the
@@ -126,8 +126,6 @@ impl Backend for RabbitMq {
     type PublisherImpl = RabbitMqPublisher;
     type ConsumerImpl = RabbitMqConsumer;
     type TopologyImpl = LazyRabbitMqTopologyDeclarer;
-    type AutoscalerImpl = RabbitMqAutoscalerBackend<RabbitMqStatsBridge>;
-    type QueueStatsImpl = RabbitMqStatsBridge;
 
     async fn connect(config: Self::Config) -> Result<Self::Client> {
         RabbitMqClient::connect(&config).await
@@ -145,6 +143,19 @@ impl Backend for RabbitMq {
         LazyRabbitMqTopologyDeclarer::new(client.clone())
     }
 
+    async fn close(client: &Self::Client) {
+        client.shutdown().await;
+    }
+
+    async fn ping(client: &Self::Client, timeout: std::time::Duration) -> Result<()> {
+        client.ping(timeout).await
+    }
+}
+
+impl HasAutoscaling for RabbitMq {
+    type AutoscalerImpl = RabbitMqAutoscalerBackend<RabbitMqStatsBridge>;
+    type QueueStatsImpl = RabbitMqStatsBridge;
+
     /// Returns an autoscaler backend backed by a [`RabbitMqStatsBridge`].
     ///
     /// If `RabbitMqConfig::with_management(...)` was not set, or the management
@@ -159,14 +170,6 @@ impl Backend for RabbitMq {
 
     fn make_stats_provider(client: &Self::Client) -> Self::QueueStatsImpl {
         RabbitMqStatsBridge::from_config(client.management_config())
-    }
-
-    async fn close(client: &Self::Client) {
-        client.shutdown().await;
-    }
-
-    async fn ping(client: &Self::Client, timeout: std::time::Duration) -> Result<()> {
-        client.ping(timeout).await
     }
 }
 
@@ -185,7 +188,7 @@ impl HasCoordinatedGroups for RabbitMq {
         shutdown: CancellationToken,
     ) -> tokio::task::JoinHandle<()> {
         use crate::autoscaler::{Autoscaler, Stabilized, ThresholdStrategy};
-        // Mirror make_autoscaler (backend.rs:151): build the stats bridge
+        // Mirror `make_autoscaler`: build the stats bridge
         // infallibly. A missing or broken management client defers its error to
         // the first metrics poll — no panic at construction time.
         let stats = RabbitMqStatsBridge::from_config(client.management_config());

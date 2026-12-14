@@ -4,10 +4,14 @@
 //! - [`HasCoordinatedGroups`] gates `ConsumerGroup<B>` / `consumer_group()`.
 //! - [`HasBroadcast`] gates `BroadcastSubscriber<B>` / `broadcast_subscriber()`.
 //! - [`HasBatchConsumption`] gates `BatchConsumer<B>` / `Broker::batch_consumer()`.
+//! - [`HasAutoscaling`] gates `Broker::queue_stats_provider()`,
+//!   `Broker::queue_depth_sampler()` and `Broker::autoscaler()`.
 //!
-//! SQS implements only [`HasBatchConsumption`] (its receive cap is
-//! documented on that trait); the other two entry points are compile
-//! errors on `Broker<Sqs>` rather than runtime surprises.
+//! SQS implements [`HasBatchConsumption`] (its receive cap is documented on
+//! that trait) and [`HasAutoscaling`]; the other two entry points are
+//! compile errors on `Broker<Sqs>` rather than runtime surprises. NatsCore
+//! implements every capability except [`HasCoordinatedGroups`] and
+//! [`HasAutoscaling`].
 
 use std::sync::Arc;
 
@@ -15,18 +19,23 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::autoscaler::AutoscalerConfig;
-use crate::backend::{Backend, BatchConsumerImpl, BroadcastImpl, RegistryImpl};
+use crate::backend::{
+    AutoscalerBackendImpl, Backend, BatchConsumerImpl, BroadcastImpl, QueueStatsProviderImpl,
+    RegistryImpl,
+};
 
 /// Capability: this backend has a broker-level coordinated-group primitive
 /// (Kafka consumer groups, RabbitMQ consistent-hash exchange, NATS
 /// JetStream work queue, InMemory model, Redis Streams consumer groups).
 /// SQS does not implement this trait — its "group" is N parallel
-/// independent pollers, handled by `ConsumerSupervisor`.
+/// independent pollers, handled by `ConsumerSupervisor`. NatsCore does not
+/// either: competing consumers there are a core queue group, run through
+/// `ConsumerSupervisor`.
 ///
 /// Sealed via `Backend`.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` has no coordinated consumer-group primitive; use `broker.consumer_supervisor()` instead.",
-    note = "Kafka, RabbitMQ, NATS, InMemory, and Redis (redis-streams) implement `HasCoordinatedGroups`. SQS runs N parallel independent consumers via the supervisor."
+    note = "Kafka, RabbitMQ, NATS, InMemory, and Redis (redis-streams) implement `HasCoordinatedGroups`. SQS and NatsCore run N parallel independent consumers via the supervisor."
 )]
 #[allow(private_interfaces, private_bounds)]
 pub trait HasCoordinatedGroups: Backend {
@@ -77,6 +86,7 @@ pub trait HasCoordinatedGroups: Backend {
 /// | **InMemory** | **yes** | a per-subscriber buffer |
 /// | **Kafka** | **yes** | groupless `assign()` at the tail by default; honours every [`BroadcastStart`](crate::BroadcastStart) |
 /// | **NATS** | **yes** | ephemeral pull consumer on an `Interest`-retention stream |
+/// | **NatsCore** | **yes** | plain core `subscribe`, no queue group |
 /// | **RabbitMQ** | **yes** | exclusive auto-delete queue on a fanout exchange |
 /// | **Redis** (`redis-streams`) | **yes** | plain `XREAD` from `$`, no `XGROUP` |
 /// | **SQS** | **never** | — |
@@ -87,7 +97,7 @@ pub trait HasCoordinatedGroups: Backend {
 ///
 /// Where a subscription starts is the backend-neutral
 /// [`BroadcastStart`](crate::BroadcastStart) on `ConsumerOptions`, offered
-/// only on these backends. Kafka honours all three variants; the other four
+/// only on these backends. Kafka honours all three variants; the other five
 /// start at the tail only on this version and refuse `Head` and `Timestamp`
 /// at `subscribe()`, through `BroadcastImpl::check_options`, rather than
 /// subscribing at the tail silently.
@@ -106,7 +116,7 @@ pub trait HasCoordinatedGroups: Backend {
 /// Sealed via `Backend`.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` does not implement `HasBroadcast`, so `.broadcast()` topologies cannot be consumed on it.",
-    note = "Every backend except SQS implements `HasBroadcast` on this version: InMemory, Kafka, NATS, RabbitMQ and Redis (redis-streams). SQS is excluded permanently: per-process fan-out there needs a real queue plus an SNS subscription whose lifecycle shove does not manage — publish to an SNS topic each instance subscribes to itself instead."
+    note = "Every backend except SQS implements `HasBroadcast` on this version: InMemory, Kafka, NATS, NatsCore, RabbitMQ and Redis (redis-streams). SQS is excluded permanently: per-process fan-out there needs a real queue plus an SNS subscription whose lifecycle shove does not manage — publish to an SNS topic each instance subscribes to itself instead."
 )]
 #[allow(private_interfaces, private_bounds)]
 pub trait HasBroadcast: Backend {
@@ -133,6 +143,7 @@ pub trait HasBroadcast: Backend {
 /// | **Redis** (`redis-streams`) | **yes** |
 /// | **RabbitMQ** | **yes** — effective batch size is capped at `u16::MAX` (AMQP's prefetch window is `u16`, and a batch is held unacked inside it) |
 /// | **NATS** | **yes** |
+/// | **NatsCore** | **yes** — accumulated in process from a core queue group; `Retry`/`Defer` re-invoke the batch in process |
 /// | **SQS** | **yes** — hard 10-message `ReceiveMessage`/`DeleteMessageBatch`/`ChangeMessageVisibilityBatch` cap; `max_batch_size > 10` (including the crate default of 500) is rejected at consumer startup, not silently clamped |
 ///
 /// Sealed via `Backend`.
@@ -147,4 +158,27 @@ pub trait HasBatchConsumption: Backend {
     type BatchConsumerImpl: BatchConsumerImpl + Clone + Send + Sync + 'static;
 
     fn make_batch_consumer(client: &Self::Client) -> Self::BatchConsumerImpl;
+}
+
+/// Capability: this backend keeps a broker-side backlog to read, so it has
+/// queue stats ([`Broker::queue_stats_provider`](crate::Broker::queue_stats_provider),
+/// [`Broker::queue_depth_sampler`](crate::Broker::queue_depth_sampler)) and an
+/// autoscaler ([`Broker::autoscaler`](crate::Broker::autoscaler)).
+///
+/// Every backend except NatsCore implements it. Core NATS delivers to
+/// whoever is subscribed and keeps nothing for later, so there is no depth to
+/// sample and none to scale on.
+///
+/// Sealed via `Backend`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` keeps no broker-side backlog, so it has no queue stats or autoscaler.",
+    note = "NatsCore (core NATS, no JetStream) is the only backend without `HasAutoscaling`."
+)]
+#[allow(private_interfaces, private_bounds)]
+pub trait HasAutoscaling: Backend {
+    type AutoscalerImpl: AutoscalerBackendImpl + Send + Sync + 'static;
+    type QueueStatsImpl: QueueStatsProviderImpl + Send + Sync + 'static;
+
+    fn make_autoscaler(client: &Self::Client) -> Self::AutoscalerImpl;
+    fn make_stats_provider(client: &Self::Client) -> Self::QueueStatsImpl;
 }

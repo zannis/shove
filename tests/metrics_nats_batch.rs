@@ -38,7 +38,7 @@ use tokio_util::sync::CancellationToken;
 use shove::BatchConsumerOptions;
 use shove::broker::Broker;
 use shove::handler::BatchMessageHandler;
-use shove::markers::Nats;
+use shove::markers::NatsJetStream;
 use shove::metadata::MessageMetadata;
 use shove::nats::{NatsClient, NatsConfig};
 use shove::outcome::Outcome;
@@ -112,8 +112,8 @@ impl TestBroker {
         }
     }
 
-    fn broker(&self) -> Broker<Nats> {
-        Broker::<Nats>::from_client(self.client.clone())
+    fn broker(&self) -> Broker<NatsJetStream> {
+        Broker::<NatsJetStream>::from_client(self.client.clone())
     }
 
     fn client(&self) -> NatsClient {
@@ -121,7 +121,7 @@ impl TestBroker {
     }
 }
 
-async fn publish_seq<T>(broker: &Broker<Nats>, count: u32)
+async fn publish_seq<T>(broker: &Broker<NatsJetStream>, count: u32)
 where
     T: Topic<Message = BatchMessage>,
 {

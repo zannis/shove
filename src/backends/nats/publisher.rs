@@ -1,9 +1,8 @@
 use std::collections::HashMap;
-use std::str::FromStr;
 use std::time::Duration;
 
 use async_nats::HeaderMap;
-use async_nats::header::{HeaderName, HeaderValue, NATS_MESSAGE_ID};
+use async_nats::header::HeaderValue;
 use async_nats::jetstream;
 use async_nats::jetstream::ErrorCode;
 use async_nats::jetstream::context::{PublishError, PublishErrorKind};
@@ -11,39 +10,21 @@ use async_nats::jetstream::publish::PublishAck;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
-use uuid::{Builder, Uuid};
 
+use crate::ShoveError;
 use crate::backend::PublisherImpl;
 use crate::batch::BatchReport;
 use crate::error::Result;
 use crate::metrics;
-use crate::publisher_internal::{shard_for_key, validate_headers};
+use crate::publisher_internal::validate_headers;
 use crate::retry::Backoff;
 use crate::topic::Topic;
-use crate::{QueueTopology, ShoveError};
 
 use super::client::NatsClient;
-use super::constants::{COPY_OF_HEADER, SEQUENCE_KEY_HEADER};
+use super::constants::COPY_OF_HEADER;
+use crate::backends::nats_common::publish::{build_headers, resolve_subject_and_key};
 
 const MAX_PUBLISH_ATTEMPTS: u32 = 3;
-
-/// The `Nats-Msg-Id` of a fresh publish: a version 4 UUID built from random
-/// bytes the thread-local CSPRNG draws.
-///
-/// JetStream de-duplicates on the id, so a party that can publish to the stream
-/// and predict an id could publish it ahead of the message and have the message
-/// dropped as a duplicate. A CSPRNG draw gives away nothing about the next one,
-/// and the generator reseeds from the OS now and then, so a publish makes no
-/// call to the OS of its own. The id is a plain string, so a retry copy's
-/// `-r{n}` and a dead letter's `-dlq` extend it as they extend any id.
-///
-/// `rand`'s `ThreadRng` is not reseeded on `fork`, so a child process forked
-/// from a thread that has drawn ids repeats the ids that thread draws next,
-/// and JetStream drops the later publish of a pair inside its duplicate
-/// window.
-fn new_message_id() -> Uuid {
-    Builder::from_random_bytes(rand::random()).into_uuid()
-}
 
 /// How long the original of a copy waits before it is redelivered when the
 /// copy's publish ended on a duplicate that could not be confirmed. The id
@@ -280,23 +261,6 @@ fn is_same_copy(stored: &StoredMessage<'_>, sent: &SentCopy<'_>) -> bool {
         && stored.payload == sent.payload
 }
 
-/// `value` as a NATS header value, or a `Validation` error naming `header`
-/// when it holds a CR or LF, so invalid header data is refused here rather
-/// than reaching the client.
-pub(super) fn header_value(header: &str, value: &str) -> Result<HeaderValue> {
-    HeaderValue::from_str(value).map_err(|e| {
-        ShoveError::Validation(format!("header {header:?} cannot carry this value: {e}"))
-    })
-}
-
-/// `name` as a NATS header name, or a `Validation` error when it holds a
-/// colon, whitespace, a control or a non-ASCII character, so an invalid name
-/// is refused here rather than reaching the client.
-fn header_name(name: &str) -> Result<HeaderName> {
-    HeaderName::from_str(name)
-        .map_err(|e| ShoveError::Validation(format!("{name:?} cannot be a header name: {e}")))
-}
-
 #[derive(Clone)]
 pub struct NatsPublisher {
     client: NatsClient,
@@ -305,58 +269,6 @@ pub struct NatsPublisher {
 impl NatsPublisher {
     pub async fn new(client: NatsClient) -> Result<Self> {
         Ok(Self { client })
-    }
-
-    /// Resolve the publish subject and, on a sequenced topic, the sequence key.
-    ///
-    /// The key is returned (not just hashed into the subject) because the
-    /// consumer needs it to implement `SequenceFailure::FailAll` — the subject
-    /// only identifies the shard, and a shard holds many keys.
-    fn resolve_subject_and_key<T: Topic>(
-        topology: &'static QueueTopology,
-        message: &T::Message,
-    ) -> (String, Option<String>) {
-        if let Some(seq) = topology.sequencing()
-            && let Some(key_fn) = T::SEQUENCE_KEY_FN
-        {
-            let key = key_fn(message);
-            let shard = shard_for_key(&key, seq.routing_shards());
-            return (format!("{}.shard.{shard}", topology.queue()), Some(key));
-        }
-        (topology.queue().to_string(), None)
-    }
-
-    /// The headers a publish carries. A user header or sequence key NATS
-    /// cannot carry is a `Validation` error, raised before anything is sent.
-    /// A fresh message has no `Shove-Retry-Count`: only a retry copy or a dead
-    /// letter carries one, and a missing count reads as zero.
-    fn build_headers(
-        extra: Option<&HashMap<String, String>>,
-        seq_key: Option<&str>,
-    ) -> Result<HeaderMap> {
-        let mut headers = HeaderMap::new();
-        let id = new_message_id();
-        headers.insert(
-            NATS_MESSAGE_ID,
-            header_value(
-                "Nats-Msg-Id",
-                id.hyphenated().encode_lower(&mut Uuid::encode_buffer()),
-            )?,
-        );
-
-        if let Some(extra) = extra {
-            for (k, v) in extra {
-                headers.insert(header_name(k)?, header_value(k, v)?);
-            }
-        }
-
-        // After the user headers: the sequence key drives FailAll poisoning, so
-        // a caller must not be able to overwrite it.
-        if let Some(key) = seq_key {
-            headers.insert(SEQUENCE_KEY_HEADER, header_value(SEQUENCE_KEY_HEADER, key)?);
-        }
-
-        Ok(headers)
     }
 
     async fn publish_raw(&self, subject: String, headers: HeaderMap, payload: Bytes) -> Result<()> {
@@ -378,8 +290,8 @@ impl NatsPublisher {
     pub async fn publish<T: Topic>(&self, message: &T::Message) -> Result<()> {
         let payload = <T::Codec as crate::Codec<T::Message>>::encode_bytes(message)?;
         let topology = T::topology();
-        let (subject, seq_key) = Self::resolve_subject_and_key::<T>(topology, message);
-        let headers = Self::build_headers(None, seq_key.as_deref())?;
+        let (subject, seq_key) = resolve_subject_and_key::<T>(topology, message);
+        let headers = build_headers(None, seq_key.as_deref())?;
         self.publish_raw(subject, headers, payload).await
     }
 
@@ -391,8 +303,8 @@ impl NatsPublisher {
         validate_headers(&extra_headers, &[])?;
         let payload = <T::Codec as crate::Codec<T::Message>>::encode_bytes(message)?;
         let topology = T::topology();
-        let (subject, seq_key) = Self::resolve_subject_and_key::<T>(topology, message);
-        let headers = Self::build_headers(Some(&extra_headers), seq_key.as_deref())?;
+        let (subject, seq_key) = resolve_subject_and_key::<T>(topology, message);
+        let headers = build_headers(Some(&extra_headers), seq_key.as_deref())?;
         self.publish_raw(subject, headers, payload).await
     }
 
@@ -414,8 +326,8 @@ impl NatsPublisher {
             .iter()
             .map(|msg| {
                 let payload = <T::Codec as crate::Codec<T::Message>>::encode_bytes(msg)?;
-                let (subject, seq_key) = Self::resolve_subject_and_key::<T>(topology, msg);
-                let headers = Self::build_headers(None, seq_key.as_deref())?;
+                let (subject, seq_key) = resolve_subject_and_key::<T>(topology, msg);
+                let headers = build_headers(None, seq_key.as_deref())?;
                 Ok((subject, headers, payload))
             })
             .collect();
@@ -583,10 +495,11 @@ impl PublisherImpl for NatsPublisher {
 
 #[cfg(test)]
 mod tests {
-    use super::super::constants::RETRY_COUNT_HEADER;
+    use super::super::constants::{RETRY_COUNT_HEADER, SEQUENCE_KEY_HEADER};
     use super::*;
+    use async_nats::header::NATS_MESSAGE_ID;
     use jetstream::context::{PublishError, PublishErrorKind as K};
-    use uuid::{Variant, Version};
+    use uuid::{Uuid, Variant, Version};
 
     /// A JetStream error response, as async-nats deserializes one off the wire.
     fn server_error() -> jetstream::Error {
@@ -772,7 +685,7 @@ mod tests {
 
         let mut seen = HashSet::new();
         for _ in 0..50_000 {
-            let headers = NatsPublisher::build_headers(None, None).unwrap();
+            let headers = build_headers(None, None).unwrap();
             assert!(seen.insert(id_of(&headers)), "a publish repeated an id");
         }
 
@@ -780,7 +693,7 @@ mod tests {
             .map(|_| {
                 std::thread::spawn(|| {
                     (0..5_000)
-                        .map(|_| id_of(&NatsPublisher::build_headers(None, None).unwrap()))
+                        .map(|_| id_of(&build_headers(None, None).unwrap()))
                         .collect::<Vec<_>>()
                 })
             })
@@ -796,7 +709,7 @@ mod tests {
     /// a dead letter's `-dlq` extend it as they extend any id.
     #[test]
     fn a_message_id_is_a_version_4_uuid() {
-        let id = id_of(&NatsPublisher::build_headers(None, None).unwrap());
+        let id = id_of(&build_headers(None, None).unwrap());
         let uuid = Uuid::parse_str(&id).unwrap();
         assert_eq!(uuid.get_version(), Some(Version::Random));
         assert_eq!(uuid.get_variant(), Variant::RFC4122);
@@ -812,7 +725,7 @@ mod tests {
 
         let ids: Vec<u128> = (0..256)
             .map(|_| {
-                let id = id_of(&NatsPublisher::build_headers(None, None).unwrap());
+                let id = id_of(&build_headers(None, None).unwrap());
                 Uuid::parse_str(&id).unwrap().as_u128()
             })
             .collect();
@@ -832,12 +745,12 @@ mod tests {
     /// reader of the header takes a missing one for zero.
     #[test]
     fn a_fresh_publish_stamps_no_retry_count() {
-        let headers = NatsPublisher::build_headers(None, None).unwrap();
+        let headers = build_headers(None, None).unwrap();
         assert!(headers.get(RETRY_COUNT_HEADER).is_none());
 
         let mut extra = HashMap::new();
         extra.insert("x-trace-id".to_string(), "t".to_string());
-        let headers = NatsPublisher::build_headers(Some(&extra), Some("key")).unwrap();
+        let headers = build_headers(Some(&extra), Some("key")).unwrap();
         assert!(headers.get(RETRY_COUNT_HEADER).is_none());
         assert_eq!(
             headers.get("x-trace-id").map(HeaderValue::as_str),

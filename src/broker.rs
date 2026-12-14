@@ -3,7 +3,9 @@
 use std::time::Duration;
 
 use crate::backend::Backend;
-use crate::backend::capability::{HasBatchConsumption, HasBroadcast, HasCoordinatedGroups};
+use crate::backend::capability::{
+    HasAutoscaling, HasBatchConsumption, HasBroadcast, HasCoordinatedGroups,
+};
 use crate::batch_consumer::BatchConsumer;
 use crate::broadcast::BroadcastSubscriber;
 use crate::consumer_group::ConsumerGroup;
@@ -92,8 +94,10 @@ impl<B: Backend> Broker<B> {
     pub async fn ping_with_timeout(&self, timeout: Duration) -> Result<()> {
         B::ping(&self.client, timeout).await
     }
+}
 
-    /// Return a [`QueueStatsImpl`](crate::backend::Backend::QueueStatsImpl) for
+impl<B: HasAutoscaling> Broker<B> {
+    /// Return a [`QueueStatsImpl`](crate::backend::capability::HasAutoscaling::QueueStatsImpl) for
     /// reading queue depth from the underlying broker.
     pub fn queue_stats_provider(&self) -> B::QueueStatsImpl {
         B::make_stats_provider(&self.client)
@@ -107,7 +111,7 @@ impl<B: Backend> Broker<B> {
     ///
     /// ```rust,no_run
     /// # use tokio_util::sync::CancellationToken;
-    /// # async fn example<B: shove::Backend>(broker: &shove::Broker<B>, shutdown: CancellationToken) {
+    /// # async fn example<B: shove::HasAutoscaling>(broker: &shove::Broker<B>, shutdown: CancellationToken) {
     /// tokio::spawn(broker.queue_depth_sampler().watch("orders").run(shutdown));
     /// # }
     /// ```
@@ -119,7 +123,7 @@ impl<B: Backend> Broker<B> {
         QueueDepthSampler::new(self.queue_stats_provider())
     }
 
-    /// Return a [`Backend::AutoscalerImpl`](crate::backend::Backend::AutoscalerImpl)
+    /// Return a [`HasAutoscaling::AutoscalerImpl`](crate::backend::capability::HasAutoscaling::AutoscalerImpl)
     /// for driving generic autoscaling through the
     /// [`AutoscalerBackend`](crate::autoscaler::AutoscalerBackend) interface.
     ///
@@ -174,6 +178,20 @@ impl<B: HasBatchConsumption> Broker<B> {
     /// authoritative per-backend list and the caps that apply to each.
     pub fn batch_consumer(&self) -> BatchConsumer<B> {
         BatchConsumer::new(&self.client)
+    }
+}
+
+#[cfg(feature = "nats-core")]
+use crate::backends::nats_core::ConnectionStatus;
+#[cfg(feature = "nats-core")]
+use crate::markers::NatsCore;
+
+#[cfg(feature = "nats-core")]
+impl Broker<NatsCore> {
+    /// The connection's health. See
+    /// [`NatsCoreClient::connection_status`](crate::nats_core::NatsCoreClient::connection_status).
+    pub fn connection_status(&self) -> tokio::sync::watch::Receiver<ConnectionStatus> {
+        self.client.connection_status()
     }
 }
 
