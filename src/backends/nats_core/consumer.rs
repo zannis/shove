@@ -1611,21 +1611,7 @@ mod tests {
 
         #[cfg(feature = "metrics")]
         use crate::backends::nats_core::test_support::totals::{discarded, install};
-        use crate::backends::nats_core::test_support::{next, start_server, subscribe};
-
-        /// Queues enough 4 KiB publishes to fill the client's command
-        /// channel, its write buffer and the socket's.
-        fn fill(client: &NatsCoreClient, n: usize) -> Vec<JoinHandle<()>> {
-            let payload = Bytes::from(vec![b'x'; 4096]);
-            (0..n)
-                .map(|_| {
-                    let (raw, payload) = (client.inner().clone(), payload.clone());
-                    tokio::spawn(async move {
-                        let _ = raw.publish("fill", payload).await;
-                    })
-                })
-                .collect()
-        }
+        use crate::backends::nats_core::test_support::{fill, next, start_server, subscribe};
 
         // Covers a slow enqueue followed by a stalled flush; the paused broker keeps the TCP connection open.
         #[cfg(feature = "metrics")]

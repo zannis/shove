@@ -582,8 +582,7 @@ mod tests {
     #[cfg(feature = "metrics")]
     #[tokio::test]
     async fn rejected_batch_flushes_once_within_one_deadline() {
-        use bytes::Bytes;
-
+        use crate::backends::nats_core::test_support::fill;
         use crate::backends::nats_core::test_support::totals::{discarded, install};
 
         const BATCH: usize = 5;
@@ -630,16 +629,20 @@ mod tests {
         // A paused broker keeps the TCP connection open while the client's
         // command channel, write buffer and socket fill up.
         server.container.pause().await.expect("pause the server");
-        let payload = Bytes::from(vec![b'x'; 4096]);
-        let fillers: Vec<_> = (0..6_000)
-            .map(|_| {
-                let (inner, payload) = (client.inner().clone(), payload.clone());
-                tokio::spawn(async move {
-                    let _ = inner.publish("fill", payload).await;
-                })
-            })
-            .collect();
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        let fillers = fill(&client, 6_000);
+        let full_by = tokio::time::Instant::now() + TIMEOUT;
+        while tokio::time::timeout(
+            Duration::from_millis(200),
+            client.inner().publish("fill", "x".into()),
+        )
+        .await
+        .is_ok()
+        {
+            assert!(
+                tokio::time::Instant::now() < full_by,
+                "the command channel never filled"
+            );
+        }
 
         let start = tokio::time::Instant::now();
         handler.gate.add_permits(1);

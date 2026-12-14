@@ -185,6 +185,20 @@ pub(super) async fn fill_command_channel_during_outage(
     fillers
 }
 
+/// Queues `n` 4 KiB publishes, enough to fill the client's command channel,
+/// its write buffer and the socket's while the server is paused.
+pub(super) fn fill(client: &NatsCoreClient, n: usize) -> Vec<tokio::task::JoinHandle<()>> {
+    let payload = bytes::Bytes::from(vec![b'x'; 4096]);
+    (0..n)
+        .map(|_| {
+            let (raw, payload) = (client.inner().clone(), payload.clone());
+            tokio::spawn(async move {
+                let _ = raw.publish("fill", payload).await;
+            })
+        })
+        .collect()
+}
+
 /// Waits until `client` refuses a publish: after `shutdown`, the client takes
 /// publishes until its connection task has stopped.
 #[cfg(feature = "metrics")]
