@@ -8,7 +8,7 @@
 //! event delays an update by at most one tick and never loses a reconnect.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -31,7 +31,9 @@ const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ConnectionStatus {
-    /// Whether the client holds a server connection.
+    /// Whether the client holds a server connection. `false` for good once
+    /// [`NatsCoreClient::shutdown`](super::NatsCoreClient::shutdown) is
+    /// called: the status is then terminal and no longer tracks the server.
     pub connected: bool,
     /// Reconnects since the client was created. Exact: a reconnect is counted
     /// whether or not its events were delivered, so comparing this against the
@@ -42,7 +44,9 @@ pub struct ConnectionStatus {
     /// disconnect was never observed, or several reconnects happened between
     /// two observations.
     pub last_gap: Option<Duration>,
-    /// The observed start of the current outage; `None` while connected. A
+    /// The observed start of the current outage; `None` while connected. After
+    /// an explicit [`NatsCoreClient::shutdown`](super::NatsCoreClient::shutdown)
+    /// it is the moment the shutdown began. A
     /// reader attaching mid-outage computes its ongoing length as
     /// `now - disconnected_since`. An estimate with the same limits as
     /// `last_gap`.
@@ -191,6 +195,8 @@ pub(crate) struct ConnectionObserver {
     state: Mutex<ObserverState>,
     status: watch::Sender<ConnectionStatus>,
     wake: Notify,
+    // Read and written only under the `state` lock.
+    closed: AtomicBool,
 }
 
 impl ConnectionObserver {
@@ -202,6 +208,7 @@ impl ConnectionObserver {
             state: Mutex::new(state),
             status,
             wake: Notify::new(),
+            closed: AtomicBool::new(false),
         }
     }
 
@@ -230,6 +237,9 @@ impl ConnectionObserver {
     /// Steps against the client's current state.
     pub(crate) fn reconcile(&self, client: &async_nats::Client) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
         let now = Instant::now();
         // state before connects: async-nats bumps connects before publishing Connected
         let state_connected = client.connection_state() == State::Connected;
@@ -251,6 +261,20 @@ impl ConnectionObserver {
             let changed = *status != next.state.status;
             *status = next.state.status;
             changed
+        });
+    }
+
+    /// Publishes the terminal status for an explicit shutdown: disconnected
+    /// since `since`. Later reconcile steps no-op, so it is never reverted.
+    /// Only the first call has an effect.
+    pub(crate) fn close(&self, since: Instant) {
+        let _state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.status.send_modify(|status| {
+            status.connected = false;
+            status.disconnected_since = Some(since);
         });
     }
 

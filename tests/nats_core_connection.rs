@@ -148,3 +148,26 @@ mod metrics {
         assert_eq!(gauge(&snapshotter, OUTAGE), Some(0.0));
     }
 }
+
+#[tokio::test]
+async fn connection_status_reports_disconnected_after_shutdown() {
+    let (_container, url) = start_server().await;
+    let client = connect(&url).await;
+    let mut status = client.connection_status();
+    assert!(status.borrow().connected);
+
+    client.shutdown().await;
+    let terminal = wait_for(
+        &mut status,
+        Duration::from_secs(2),
+        "the terminal status",
+        |s| !s.connected,
+    )
+    .await;
+    assert!(terminal.disconnected_since.is_some());
+
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let later = *status.borrow();
+    assert!(!later.connected, "a reconcile flipped the status back");
+    assert_eq!(later.disconnected_since, terminal.disconnected_since);
+}

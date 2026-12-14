@@ -233,6 +233,8 @@ impl NatsCoreConsumer {
         let group = options.consumer_group.as_deref();
         tracing::info!(dlq, "NATS core DLQ consumer started");
 
+        let drain_timeout = shutdown_drain_timeout(options.handler_timeout);
+        let mut shutdown_deadline: Option<Option<Instant>> = None;
         let result = loop {
             let next = tokio::select! {
                 biased;
@@ -265,19 +267,51 @@ impl NatsCoreConsumer {
             let call = guarded(
                 handler.handle_dead(payload, metadata, &ctx),
                 options.handler_timeout,
-            )
-            .await;
-            match call {
-                Guarded::Done(()) => {}
-                Guarded::Panicked(e) => tracing::warn!(error = %e, dlq, "handle_dead panicked"),
-                Guarded::TimedOut(limit) => {
+            );
+            tokio::pin!(call);
+            let settled = tokio::select! {
+                biased;
+                done = &mut call => Some(done),
+                _ = options.shutdown.cancelled() => None,
+            };
+            let settled = match settled {
+                Some(done) => Some(done),
+                None => {
+                    let limit = Instant::now().checked_add(drain_timeout);
+                    shutdown_deadline = Some(limit);
+                    let done = before(limit, call).await;
+                    if done.is_none() {
+                        tracing::warn!(
+                            dlq,
+                            ?drain_timeout,
+                            "handle_dead still running at the shutdown deadline, dropping it"
+                        );
+                    }
+                    done
+                }
+            };
+            match settled {
+                Some(Guarded::Done(())) | None => {}
+                Some(Guarded::Panicked(e)) => {
+                    tracing::warn!(error = %e, dlq, "handle_dead panicked");
+                }
+                Some(Guarded::TimedOut(limit)) => {
                     tracing::warn!(?limit, dlq, "handle_dead timed out");
                 }
             }
+            if shutdown_deadline.is_some() {
+                break Ok(());
+            }
         };
 
-        if let Err(e) = subscriber.unsubscribe().await {
-            tracing::debug!(error = %e, dlq, "unsubscribe after the DLQ consumer stopped failed");
+        let deadline =
+            shutdown_deadline.unwrap_or_else(|| Instant::now().checked_add(drain_timeout));
+        match before(deadline, subscriber.unsubscribe()).await {
+            Some(Ok(())) => {}
+            Some(Err(e)) => {
+                tracing::debug!(error = %e, dlq, "unsubscribe after the DLQ consumer stopped failed");
+            }
+            None => tracing::warn!(dlq, "unsubscribe after the DLQ consumer stopped timed out"),
         }
         result
     }
@@ -894,7 +928,10 @@ mod tests {
                 self.ready.store(true, Ordering::Release);
                 return;
             }
-            self.dead.lock().unwrap().push((message, metadata));
+            self.dead.lock().unwrap().push((message.clone(), metadata));
+            if matches!((self.script)(&message, 0), Act::Hang) {
+                std::future::pending::<()>().await;
+            }
         }
     }
 
@@ -1380,6 +1417,37 @@ mod tests {
             assert_eq!(metadata.original_queue.as_deref(), Some("core-con-dlq"));
             assert_eq!(metadata.death_count, 1);
         }
+    }
+
+    #[tokio::test]
+    async fn run_dlq_shutdown_is_bounded_while_handle_dead_blocks() {
+        let server = start_server().await;
+        let client = connect(&server.url).await;
+        let (raw, _) = subscribe(&server.url, "unused").await;
+        let handler = Probe::new(|payload, _| {
+            if payload == b"block" {
+                Act::Hang
+            } else {
+                Act::Return(Outcome::Ack)
+            }
+        });
+        let (mut opts, token) = options();
+        opts.handler_timeout = None;
+        let drain = shutdown_drain_timeout(opts.handler_timeout);
+        let run = spawn_run_dlq::<DlqTopic>(&client, handler.clone(), opts);
+        wait_ready(&raw, "core-con-dlq-dlq", &[&handler]).await;
+        publish_raw(&raw, "core-con-dlq-dlq", b"block").await;
+        wait_until("handle_dead is entered", || {
+            handler.dead().iter().any(|(p, _)| p == b"block")
+        })
+        .await;
+
+        token.cancel();
+        tokio::time::timeout(drain + Duration::from_secs(2), run)
+            .await
+            .expect("run_dlq returns within the drain deadline")
+            .expect("the consumer task does not panic")
+            .expect("the consumer stops cleanly");
     }
 
     #[tokio::test]

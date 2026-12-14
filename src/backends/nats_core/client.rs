@@ -169,7 +169,11 @@ impl NatsCoreClient {
         ping_core(&self.core.client, timeout).await
     }
 
+    /// Shuts the client down. Every `connection_status()` receiver then
+    /// observes a terminal status: `connected == false` with
+    /// `disconnected_since` set to the moment the shutdown began.
     pub async fn shutdown(&self) {
+        self.observer.close(std::time::Instant::now());
         self.owner.observer_token.cancel();
         shutdown_core(&self.core).await;
     }
