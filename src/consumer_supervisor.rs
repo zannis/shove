@@ -91,33 +91,6 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// Cancels `exits` on drop unless `shutdown` was cancelled first, so a task
-/// holding it that returns, panics or is dropped while its own shutdown token
-/// is still live reports that it ended before shutdown.
-#[allow(dead_code)] // held only by coordinated-group backends
-pub(crate) struct ExitGuard {
-    shutdown: CancellationToken,
-    exits: CancellationToken,
-}
-
-#[allow(dead_code)]
-impl ExitGuard {
-    pub(crate) fn new(shutdown: &CancellationToken, exits: &CancellationToken) -> Self {
-        Self {
-            shutdown: shutdown.clone(),
-            exits: exits.clone(),
-        }
-    }
-}
-
-impl Drop for ExitGuard {
-    fn drop(&mut self) {
-        if !self.shutdown.is_cancelled() {
-            self.exits.cancel();
-        }
-    }
-}
-
 /// Wraps a consumer group member's task so that its end before `shutdown`
 /// cancels `exits`. Aborting the wrapper aborts the task, and a panic in the
 /// task resurfaces as the wrapper's own.
@@ -127,12 +100,15 @@ pub(crate) fn watch_member(
     shutdown: &CancellationToken,
     exits: &CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
-    let guard = ExitGuard::new(shutdown, exits);
+    let (shutdown, exits) = (shutdown.clone(), exits.clone());
     let abort_guard = AbortOnDrop(handle.abort_handle());
     tokio::spawn(async move {
-        let _guard = guard;
         let _abort_guard = abort_guard;
-        if let Err(e) = handle.await
+        let ended = handle.await;
+        if !shutdown.is_cancelled() {
+            exits.cancel();
+        }
+        if let Err(e) = ended
             && e.is_panic()
         {
             std::panic::resume_unwind(e.into_panic());
