@@ -1114,6 +1114,7 @@ fn spawn_handler_keyed<T, H>(
     key: String,
     topic: Arc<str>,
     group: Option<Arc<str>>,
+    pin: visibility::PinGuard,
 ) -> oneshot::Receiver<Outcome>
 where
     T: Topic,
@@ -1124,6 +1125,8 @@ where
     let c = ctx.clone();
     let completed = completed_tx.clone();
     tokio::spawn(async move {
+        // Released however the task ends, even after the loop that spawned it is gone.
+        let _pin = pin;
         let outcome = invoke_handler(
             async move { h.handle(message, metadata, c.as_ref()).await },
             timeout,
@@ -1269,6 +1272,7 @@ where
     let mut in_flight_count: usize = 0;
     let mut receive: Option<InFlightReceive<'_>> = None;
     let mut beat = heartbeat.map(|h| BeatClock::new(h.period));
+    let pins = held_counts.running_pins();
     let mut extend_cursor = 0usize;
 
     info!(queue_url, prefetch, "sequenced SQS consumer started");
@@ -1340,6 +1344,7 @@ where
                         pending_deliveries,
                         &topic,
                         &group,
+                        &pins,
                     )
                     .await;
                 }
@@ -1379,6 +1384,7 @@ where
                         pending_deliveries,
                         &topic,
                         &group,
+                        &pins,
                     )
                     .await;
                 }
@@ -1485,10 +1491,6 @@ where
 
             result = poll_in_flight_receive(&mut receive), if receive.is_some() => {
                 receive = None;
-                if result.is_err() {
-                    // The handlers still running outlive this loop.
-                    held_counts.pin(key_states.values().map(KeyState::message_id));
-                }
                 let messages = result
                     .map_err(|e| {
                         metrics::record_backend_error(
@@ -1681,6 +1683,7 @@ where
                             pending_deliveries,
                             &topic,
                             &group,
+                            &pins,
                         )
                         .await;
                         continue;
@@ -1770,6 +1773,7 @@ where
                         seq_key.clone(),
                         Arc::clone(&topic),
                         group.clone(),
+                        pins.hold(&message_id),
                     );
 
                     key_states.insert(
@@ -1961,6 +1965,7 @@ async fn drain_pending_for_key<T, H>(
     pending_deliveries: &mut HashMap<String, VecDeque<Message>>,
     topic: &Arc<str>,
     group: &Option<Arc<str>>,
+    pins: &visibility::RunningPins,
 ) where
     T: Topic,
     H: MessageHandler<T>,
@@ -2120,6 +2125,7 @@ async fn drain_pending_for_key<T, H>(
             key.to_string(),
             Arc::clone(topic),
             group.clone(),
+            pins.hold(&message_id),
         );
 
         key_states.insert(

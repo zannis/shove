@@ -1,8 +1,9 @@
 //! The visibility heartbeat for messages a consumer holds un-dispatched: a
 //! sequenced key's pending buffer and an accumulating or running batch.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aws_sdk_sqs::types::{Message, MessageSystemAttributeName, QueueAttributeName};
@@ -206,6 +207,57 @@ enum Tracked {
     Offset(u64),
 }
 
+/// The messages whose handler task is running, counted per `MessageId`: the
+/// task outlives a reconnect of the loop that spawned it, and a message can be
+/// redelivered while an earlier handler for it still runs.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RunningPins(Arc<Mutex<HashMap<String, usize>>>);
+
+impl RunningPins {
+    /// Pins `message_id` until the returned guard is dropped.
+    pub(crate) fn hold(&self, message_id: &str) -> PinGuard {
+        if let Ok(mut pins) = self.0.lock() {
+            let count = pins.entry(message_id.to_string()).or_insert(0);
+            *count = count.saturating_add(1);
+        }
+        PinGuard {
+            pins: self.clone(),
+            message_id: message_id.to_string(),
+        }
+    }
+
+    fn contains(&self, message_id: &str) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|pins| pins.contains_key(message_id))
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.0.lock().is_ok_and(|pins| pins.is_empty())
+    }
+}
+
+/// Releases one pin on its message when dropped, however the handler task ends.
+#[derive(Debug)]
+pub(crate) struct PinGuard {
+    pins: RunningPins,
+    message_id: String,
+}
+
+impl Drop for PinGuard {
+    fn drop(&mut self) {
+        if let Ok(mut pins) = self.pins.0.lock()
+            && let Some(count) = pins.get_mut(&self.message_id)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                pins.remove(&self.message_id);
+            }
+        }
+    }
+}
+
 /// Receive counts of buffered messages, by `MessageId`, so the receives a
 /// message made while it waited undispatched are never read as retries:
 /// not when it comes back after being released, and not on the deliveries
@@ -217,7 +269,7 @@ enum Tracked {
 #[derive(Debug, Default)]
 pub(crate) struct HeldCounts {
     entries: VecDeque<(String, Tracked)>,
-    pinned: HashSet<String>,
+    running: RunningPins,
     capacity: usize,
     headroom: usize,
 }
@@ -283,18 +335,16 @@ impl HeldCounts {
         self.capacity = self.capacity.max(held.saturating_add(self.headroom));
     }
 
-    /// Keeps the entries of `ids` through trims until each message comes back
-    /// or settles, replacing the previous pins: the messages a consumer that
-    /// reconnects leaves running behind it.
-    pub(crate) fn pin<'a>(&mut self, ids: impl IntoIterator<Item = &'a str>) {
-        self.pinned = ids.into_iter().map(str::to_string).collect();
+    /// The pins every handler task this shard spawns holds while it runs.
+    pub(crate) fn running_pins(&self) -> RunningPins {
+        self.running.clone()
     }
 
-    /// Evicts entries over the cap, oldest first, but only among messages
-    /// `is_live` says are no longer held here.
+    /// Evicts entries over the cap, oldest first, but only among messages no
+    /// longer held here: neither `is_live` nor with a handler still running.
     pub(crate) fn trim(&mut self, is_live: impl Fn(&str) -> bool) {
-        let pinned = std::mem::take(&mut self.pinned);
-        let is_live = |id: &str| is_live(id) || pinned.contains(id);
+        let running = self.running.clone();
+        let is_live = |id: &str| is_live(id) || running.contains(id);
         let mut gone = self.entries.iter().filter(|(id, _)| !is_live(id)).count();
         self.entries.retain(|(id, _)| {
             if gone <= self.capacity || is_live(id) {
@@ -303,12 +353,10 @@ impl HeldCounts {
             gone = gone.saturating_sub(1);
             false
         });
-        self.pinned = pinned;
     }
 
     /// Drops what is known about `message_id`, once it is settled for good.
     pub(crate) fn forget(&mut self, message_id: &str) {
-        self.pinned.remove(message_id);
         self.entries.retain(|(known, _)| known != message_id);
     }
 
@@ -328,7 +376,6 @@ impl HeldCounts {
             }
             Tracked::Offset(offset) => service.saturating_sub(offset).max(1),
         };
-        self.pinned.remove(&id);
         set_receive_count(msg, logical.to_string());
         true
     }
@@ -461,22 +508,67 @@ mod tests {
     }
 
     #[test]
-    fn a_reconnect_keeps_the_counts_of_handlers_left_running() {
+    fn a_second_receive_error_keeps_the_first_reconnects_handler_counts_pinned() {
         let mut counts = HeldCounts::default();
-        counts.add_offset("running", 2, 1);
-        for i in 0..5 {
-            counts.remember(&[counted(&format!("gone{i}"), "1")], 1);
+        let pins = counts.running_pins();
+        let first = pins.hold("first");
+        counts.add_offset("first", 2, 1);
+        for attempt in 0..2 {
+            let _later = pins.hold(&format!("later{attempt}"));
+            for i in 0..5 {
+                counts.remember(&[counted(&format!("gone{attempt}-{i}"), "1")], 1);
+            }
+            // The loop reconnected: nothing it tracked is held any more.
+            counts.trim(|_| false);
         }
-        counts.pin(["running"]);
-        counts.trim(|_| false);
-        assert_eq!(logical(&mut counts, "running", "5").as_deref(), Some("3"));
-        counts.pin([]);
+        assert_eq!(
+            logical(&mut counts, "first", "5").as_deref(),
+            Some("3"),
+            "the first attempt's handler is still running"
+        );
+        drop(first);
         counts.trim(|_| false);
         assert_eq!(
-            logical(&mut counts, "running", "5"),
+            logical(&mut counts, "first", "5"),
             None,
-            "an unpinned entry is capped like any other"
+            "its pin went with it"
         );
+    }
+
+    #[tokio::test]
+    async fn pins_are_gone_once_every_handler_has_finished() {
+        let pins = RunningPins::default();
+        let (release, wait) = tokio::sync::watch::channel(false);
+        let mut tasks = tokio::task::JoinSet::new();
+        for id in ["a", "a", "b"] {
+            let guard = pins.hold(id);
+            let mut wait = wait.clone();
+            tasks.spawn(async move {
+                let _guard = guard;
+                let _ = wait.wait_for(|go| *go).await;
+            });
+        }
+        let panicking = pins.hold("c");
+        tasks.spawn(async move {
+            let _guard = panicking;
+            panic!("a handler task that panics still releases its pin");
+        });
+        tokio::task::yield_now().await;
+        assert!(pins.contains("a") && pins.contains("b"), "released early");
+        let _ = release.send(true);
+        while tasks.join_next().await.is_some() {}
+        assert!(pins.is_empty(), "a pin outlived its handler");
+    }
+
+    #[test]
+    fn a_message_handled_twice_stays_pinned_until_both_handlers_end() {
+        let pins = RunningPins::default();
+        let old = pins.hold("m");
+        let new = pins.hold("m");
+        drop(old);
+        assert!(pins.contains("m"));
+        drop(new);
+        assert!(!pins.contains("m"));
     }
 
     #[test]
