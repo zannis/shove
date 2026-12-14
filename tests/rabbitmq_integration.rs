@@ -4164,7 +4164,7 @@ async fn sequenced_retry_at_the_limit_releases_the_key() {
     }
 
     let deadline = Instant::now() + Duration::from_secs(30);
-    while handler.order.lock().unwrap().len() < 3 || handler.dead.load(Ordering::Relaxed) < 1 {
+    while handler.order.lock().unwrap().len() < 4 || handler.dead.load(Ordering::Relaxed) < 1 {
         assert!(
             Instant::now() < deadline,
             "key stayed blocked: handled {:?}, dead {}",
@@ -4173,7 +4173,7 @@ async fn sequenced_retry_at_the_limit_releases_the_key() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(*handler.order.lock().unwrap(), vec![1, 1, 2]);
+    assert_eq!(*handler.order.lock().unwrap(), vec![1, 1, 1, 2]);
     assert_eq!(handler.dead.load(Ordering::Relaxed), 1);
 
     shutdown.cancel();
@@ -7121,6 +7121,40 @@ in_place_topic!(
     [3]
 );
 
+in_place_topic!(
+    InPlaceBudgetOrders,
+    "test-in-place-budget",
+    SequenceFailure::Skip,
+    [1]
+);
+
+define_topic!(
+    BudgetWork,
+    OrderMessage,
+    TopologyBuilder::new("test-budget-work")
+        .dlq()
+        .hold_queue(Duration::from_secs(1))
+        .build()
+);
+
+define_topic!(
+    BudgetTxWork,
+    OrderMessage,
+    TopologyBuilder::new("test-budget-tx-work")
+        .dlq()
+        .hold_queue(Duration::from_secs(1))
+        .build()
+);
+
+define_topic!(
+    BudgetGroupWork,
+    OrderMessage,
+    TopologyBuilder::new("test-budget-group-work")
+        .dlq()
+        .hold_queue(Duration::from_secs(1))
+        .build()
+);
+
 type Script = Arc<dyn Fn(u32, u32, &MessageMetadata) -> Outcome + Send + Sync>;
 
 #[derive(Clone, Debug)]
@@ -7411,7 +7445,7 @@ async fn sequenced_retry_honours_the_tier_delay_and_reports_the_retry_count() {
     ctx.cleanup().await;
 }
 
-/// A message that always retries is handled exactly `max_retries` times, then
+/// A message that always retries is handled once plus `max_retries` times, then
 /// dead-lettered, and its key is released (or poisoned under `FailAll`).
 async fn exhausted_retries_dead_letter_then_release_the_key<T>(poisons: bool)
 where
@@ -7439,7 +7473,7 @@ where
 
     let expected_dead: Vec<u32> = if poisons { vec![1, 2] } else { vec![1] };
     handler.wait_dead(expected_dead.len(), 30).await;
-    handler.wait_handled(if poisons { 4 } else { 5 }, 30).await;
+    handler.wait_handled(if poisons { 5 } else { 6 }, 30).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     let mut dead = handler.dead();
@@ -7453,8 +7487,8 @@ where
         .collect();
     assert_eq!(
         own,
-        vec![(1, 0), (1, 1), (1, 2)],
-        "exactly max_retries attempts"
+        vec![(1, 0), (1, 1), (1, 2), (1, 3)],
+        "one attempt plus max_retries retries"
     );
     let handled_two = seen.iter().any(|s| s.seq == 2);
     assert_eq!(
@@ -7504,14 +7538,14 @@ async fn sequenced_defer_waits_in_place_and_spends_retry_budget() {
     publish_order::<InPlaceLadderOrders>(&publisher, "ACC-DEFER", 1).await;
     publish_order::<InPlaceLadderOrders>(&publisher, "ACC-DEFER", 2).await;
     handler.wait_dead(1, 40).await;
-    handler.wait_handled(4, 40).await;
+    handler.wait_handled(5, 40).await;
 
     let seen = handler.seen();
     assert_eq!(
         seen.iter()
             .map(|s| (s.seq, s.retry_count))
             .collect::<Vec<_>>(),
-        vec![(1, 0), (1, 1), (1, 2), (2, 0)]
+        vec![(1, 0), (1, 1), (1, 2), (1, 3), (2, 0)]
     );
     let first_gap = seen[1].at.duration_since(seen[0].at);
     assert!(
@@ -7734,6 +7768,144 @@ async fn sequenced_forced_shutdown_during_a_wait_hands_the_waiting_message_to_a_
     ctx.cleanup().await;
 }
 
+/// `max_retries = 2` is one initial attempt plus two retries on every backend:
+/// the handler runs exactly three times, with counts 0, 1 and 2, and the
+/// message is then dead-lettered once.
+async fn assert_budget_spent(handler: &InPlaceHandler) {
+    handler.wait_dead(1, 40).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        handler
+            .seen()
+            .iter()
+            .map(|s| s.retry_count)
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2],
+        "one initial attempt plus max_retries retries"
+    );
+    assert_eq!(handler.dead(), vec![1]);
+}
+
+fn always_retry() -> InPlaceHandler {
+    InPlaceHandler::new(|_, _, _| Outcome::Retry)
+}
+
+#[tokio::test]
+async fn retry_budget_is_one_attempt_plus_max_retries_on_a_plain_consumer() {
+    let ctx = TestContext::new().await;
+    let client = RabbitMqClient::connect(&ctx.rmq_config()).await.unwrap();
+    let b = ctx.broker_from(client.clone());
+    b.topology().declare::<BudgetWork>().await.unwrap();
+    let publisher = b.publisher().await.unwrap();
+    let handler = always_retry();
+
+    let dlq = spawn_in_place_dlq::<BudgetWork>(&client, &handler);
+    let shutdown = CancellationToken::new();
+    let consumer = {
+        let consumer = RabbitMqConsumer::new(client.clone());
+        let (h, s) = (handler.clone(), shutdown.clone());
+        tokio::spawn(async move {
+            let opts = ConsumerOptions::<RabbitMqMarker>::new()
+                .with_shutdown(s)
+                .with_max_retries(2);
+            consumer.run::<BudgetWork, _>(h, (), opts).await
+        })
+    };
+    publish_order::<BudgetWork>(&publisher, "ACC-BUDGET", 1).await;
+    assert_budget_spent(&handler).await;
+
+    shutdown.cancel();
+    consumer.await.unwrap().unwrap();
+    dlq.abort();
+    client.shutdown().await;
+    ctx.cleanup().await;
+}
+
+#[tokio::test]
+async fn retry_budget_is_one_attempt_plus_max_retries_on_an_exactly_once_consumer() {
+    let ctx = TestContext::new().await;
+    let client = RabbitMqClient::connect(&ctx.rmq_config()).await.unwrap();
+    let b = ctx.broker_from(client.clone());
+    b.topology().declare::<BudgetTxWork>().await.unwrap();
+    let publisher = b.publisher().await.unwrap();
+    let handler = always_retry();
+
+    let dlq = spawn_in_place_dlq::<BudgetTxWork>(&client, &handler);
+    let shutdown = CancellationToken::new();
+    let consumer = {
+        let consumer = RabbitMqConsumer::new(client.clone());
+        let (h, s) = (handler.clone(), shutdown.clone());
+        tokio::spawn(async move {
+            let opts = ConsumerOptions::<RabbitMqMarker>::new()
+                .with_shutdown(s)
+                .with_max_retries(2)
+                .with_exactly_once();
+            consumer.run::<BudgetTxWork, _>(h, (), opts).await
+        })
+    };
+    publish_order::<BudgetTxWork>(&publisher, "ACC-BUDGET", 1).await;
+    assert_budget_spent(&handler).await;
+
+    shutdown.cancel();
+    consumer.await.unwrap().unwrap();
+    dlq.abort();
+    client.shutdown().await;
+    ctx.cleanup().await;
+}
+
+#[tokio::test]
+async fn retry_budget_is_one_attempt_plus_max_retries_in_a_consumer_group() {
+    let ctx = TestContext::new().await;
+    let client = RabbitMqClient::connect(&ctx.rmq_config()).await.unwrap();
+    let b = ctx.broker_from(client.clone());
+    let publisher = b.publisher().await.unwrap();
+    let handler = always_retry();
+
+    let mut registry = ConsumerGroupRegistry::new(client.clone());
+    let h = handler.clone();
+    registry
+        .register::<BudgetGroupWork, _>(
+            RabbitMqConsumerGroupConfig::new(1..=1).with_max_retries(2),
+            move || h.clone(),
+            (),
+        )
+        .await
+        .unwrap();
+    registry.start_all();
+    let dlq = spawn_in_place_dlq::<BudgetGroupWork>(&client, &handler);
+
+    publish_order::<BudgetGroupWork>(&publisher, "ACC-BUDGET", 1).await;
+    assert_budget_spent(&handler).await;
+
+    registry.shutdown_all().await;
+    dlq.abort();
+    client.shutdown().await;
+    ctx.cleanup().await;
+}
+
+#[tokio::test]
+async fn retry_budget_is_one_attempt_plus_max_retries_on_a_sequenced_consumer() {
+    let ctx = TestContext::new().await;
+    let client = RabbitMqClient::connect(&ctx.rmq_config()).await.unwrap();
+    let b = ctx.broker_from(client.clone());
+    b.topology().declare::<InPlaceBudgetOrders>().await.unwrap();
+    let publisher = b.publisher().await.unwrap();
+    let handler = always_retry();
+
+    let dlq = spawn_in_place_dlq::<InPlaceBudgetOrders>(&client, &handler);
+    let shutdown = CancellationToken::new();
+    let consumer =
+        spawn_in_place_consumer::<InPlaceBudgetOrders>(&client, &handler, shutdown.clone(), 2);
+    publish_order::<InPlaceBudgetOrders>(&publisher, "ACC-BUDGET", 1).await;
+    assert_budget_spent(&handler).await;
+
+    shutdown.cancel();
+    consumer.await.unwrap().unwrap();
+    dlq.abort();
+    client.shutdown().await;
+    ctx.cleanup().await;
+}
+
 /// A copy parked in a shard hold queue by the released version carries only the
 /// retry count and message id. It returns with the shard queue's name as routing
 /// key, is handled under the key its payload yields, and any further retry waits
@@ -7930,7 +8102,8 @@ async fn sequenced_connection_loss_during_a_wait_redelivers_in_order_without_ove
 
 /// Messages a foreign publisher writes straight to the shard queue, carrying
 /// the internal headers and a forged retry count, only queue behind the
-/// waiting key.
+/// waiting key. A spent budget in the header still earns one attempt, after
+/// which a `Retry` would dead-letter it.
 #[tokio::test]
 async fn sequenced_forged_internal_headers_do_not_release_a_waiting_key() {
     let ctx = TestContext::new().await;
@@ -7989,14 +8162,14 @@ async fn sequenced_forged_internal_headers_do_not_release_a_waiting_key() {
     spent_budget.insert("x-retry-count".into(), AMQPValue::LongUInt(99));
     raw_publish(br#"{"account":"ACC-FORGED","seq":51}"#, spent_budget).await;
 
-    handler.wait_handled(3, 30).await;
-    handler.wait_dead(1, 30).await;
+    handler.wait_handled(4, 30).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(
         handler.order(),
-        vec![1, 1, 50],
+        vec![1, 1, 50, 51],
         "the forged messages wait behind the key's own retry"
     );
-    assert_eq!(handler.dead(), vec![51]);
+    assert!(handler.dead().is_empty());
 
     shutdown.cancel();
     consumer.await.unwrap().unwrap();

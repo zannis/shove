@@ -40,8 +40,8 @@ use crate::metrics;
 use crate::outcome::Outcome;
 use crate::retry::Backoff;
 use crate::routing::{
-    drain_timeout_outcome, handler_timeout_outcome, hold_delay, retries_exhausted,
-    shutdown_drain_timeout,
+    RetryDecision, decide_retry, drain_timeout_outcome, handler_timeout_outcome, hold_delay,
+    retries_exhausted, shutdown_drain_timeout,
 };
 use crate::topic::{NotSequenced, SequencedTopic, Topic};
 use crate::topology::{HoldQueue, SequenceFailure};
@@ -124,12 +124,6 @@ enum Attachment<'a> {
     /// There is no retry chain to apply — `.broadcast()` rejects a DLQ, hold
     /// queues and sequencing at build time.
     Broadcast { exchange: &'a str },
-}
-
-impl Attachment<'_> {
-    fn is_broadcast(&self) -> bool {
-        matches!(self, Self::Broadcast { .. })
-    }
 }
 
 /// Open a consumer for `attachment`, returning the channel, the delivery
@@ -361,22 +355,20 @@ enum InPlaceRetry {
 
 /// Decides a `Retry` of a delivery handled with `retry_count`.
 ///
-/// The boundary is the arrival gate's: a delivery whose count has reached
-/// `max_retries` is dead-lettered without another handler call, so a message
-/// that always retries is handled `max_retries` times. The delay is the hold
-/// tier for `retry_count`, 1 s without hold queues.
+/// The boundary is [`retries_exhausted`] on the count the handler ran with, as
+/// in `decide_retry`: one initial attempt plus `max_retries` retries. The delay
+/// is the hold tier for `retry_count`, 1 s without hold queues.
 fn next_in_place_retry(
     retry_count: u32,
     max_retries: u32,
     hold_queues: &[HoldQueue],
 ) -> InPlaceRetry {
-    let next = retry_count.saturating_add(1);
-    if retries_exhausted(next, max_retries) {
+    if retries_exhausted(retry_count, max_retries) {
         InPlaceRetry::Exhausted
     } else {
         InPlaceRetry::Wait {
             delay: hold_delay(hold_queues, retry_count),
-            retry_count: next,
+            retry_count: retry_count.saturating_add(1),
         }
     }
 }
@@ -1012,53 +1004,6 @@ impl RabbitMqConsumer {
                         continue;
                     }
 
-                    // ── Max retries check ──
-                    if retries_exhausted(retry_count, options.max_retries) {
-                        warn!(
-                            queue = %queue,
-                            retry_count,
-                            max_retries = options.max_retries,
-                            "message exceeded max retries, sending to DLQ"
-                        );
-                        if on_failure == SequenceFailure::FailAll {
-                            info!(
-                                sequence_key = %seq_key,
-                                queue = %queue,
-                                "poisoning sequence key (FailAll)"
-                            );
-                            poisoned_keys.insert(seq_key.clone());
-                            // Also reject all pending deliveries for this key.
-                            // Cascade: intentionally not counted — see `metrics::FailReason`.
-                            if let Some(pending) = pending_deliveries.remove(&seq_key) {
-                                for pd in pending {
-                                    router::route_reject_cascade(&pd.delivery, topology, &publisher, group.as_deref(), metrics::FailReason::MaxRetriesExceeded)
-                                        .await?;
-                                }
-                            }
-                        }
-                        router::route_reject(delivery, topology, &publisher, group.as_deref(), metrics::FailReason::MaxRetriesExceeded).await?;
-                        ensure_channel_open(&publisher, queue)?;
-                        self.release_key::<T, H>(
-                            &seq_key,
-                            &handler,
-                            &ctx,
-                            options,
-                            on_failure,
-                            poisoned_keys,
-                            &completed_tx,
-                            &mut key_states,
-                            &mut in_flight_count,
-                            pending_deliveries,
-                            queue,
-                            topology,
-                            &publisher,
-                            &topic,
-                            &group,
-                        )
-                        .await;
-                        continue;
-                    }
-
                     // ── Spawn handler for this key ──
                     let metadata = extract_message_metadata(&received.delivery);
                     match try_deserialize_or_reject::<T>(
@@ -1231,53 +1176,6 @@ impl RabbitMqConsumer {
             }
             let retry_count = get_retry_count(&received.delivery);
 
-            // Max retries check on buffered delivery.
-            if retries_exhausted(retry_count, options.max_retries) {
-                warn!(
-                    queue = %queue,
-                    sequence_key = %key,
-                    retry_count,
-                    "buffered message exceeded max retries, sending to DLQ"
-                );
-                if on_failure == SequenceFailure::FailAll {
-                    poisoned_keys.insert(key.to_string());
-                    // Reject remaining pending for this key too.
-                    router::route_reject(
-                        &received.delivery,
-                        topology,
-                        publisher,
-                        group.as_deref(),
-                        metrics::FailReason::MaxRetriesExceeded,
-                    )
-                    .await
-                    .ok();
-                    // Cascade: intentionally not counted — see `metrics::FailReason`.
-                    while let Some(pd) = pending.pop_front() {
-                        router::route_reject_cascade(
-                            &pd.delivery,
-                            topology,
-                            publisher,
-                            group.as_deref(),
-                            metrics::FailReason::MaxRetriesExceeded,
-                        )
-                        .await
-                        .ok();
-                    }
-                    pending_deliveries.remove(key);
-                    return;
-                }
-                router::route_reject(
-                    &received.delivery,
-                    topology,
-                    publisher,
-                    group.as_deref(),
-                    metrics::FailReason::MaxRetriesExceeded,
-                )
-                .await
-                .ok();
-                continue;
-            }
-
             let metadata = extract_message_metadata(&received.delivery);
             match try_deserialize_or_reject::<T>(
                 &received,
@@ -1445,6 +1343,7 @@ impl RabbitMqConsumer {
                             topology,
                             &publisher,
                             retry_count,
+                            options.max_retries,
                             group.as_deref(),
                             &options.shutdown,
                         )
@@ -1463,6 +1362,7 @@ impl RabbitMqConsumer {
                             topology,
                             &publisher,
                             retry_count,
+                            options.max_retries,
                             group.as_deref(),
                             &options.shutdown,
                         )
@@ -1514,6 +1414,7 @@ impl RabbitMqConsumer {
                             topology,
                             &publisher,
                             retry_count,
+                            options.max_retries,
                             group.as_deref(),
                             &options.shutdown,
                         )
@@ -1530,28 +1431,6 @@ impl RabbitMqConsumer {
 
                 item = stream.next(), if can_accept => {
                     let received = ReceivedDelivery::new(unwrap_delivery(item, queue)?);
-                    let retry_count = get_retry_count(&received.delivery);
-
-                    // The budget gate belongs to the retry chain, and a
-                    // broadcast subscription has none. `BroadcastSubscriber`
-                    // pins `max_retries` to 0, and `retries_exhausted(0, 0)` is
-                    // true — so running this gate would dead-letter every
-                    // message before its handler ever saw it. There is nothing
-                    // to exhaust either: no path republishes a broadcast
-                    // delivery with an incremented count, so `retry_count`
-                    // stays 0 for the life of the subscription. Skipped
-                    // outright rather than tuned.
-                    if !attachment.is_broadcast()
-                        && retries_exhausted(retry_count, options.max_retries)
-                    {
-                        warn!(
-                            "message on {queue} exceeded max retries ({}/{}), sending to DLQ",
-                            retry_count, options.max_retries
-                        );
-                        router::route_reject(&received.delivery, topology, &publisher, group.as_deref(), metrics::FailReason::MaxRetriesExceeded).await?;
-                        continue;
-                    }
-
                     let metadata = extract_message_metadata(&received.delivery);
 
                     if let Some(message) = try_deserialize_or_reject::<T>(
@@ -1676,14 +1555,25 @@ async fn route_outcome(
     topology: &'static QueueTopology,
     publisher: &ChannelPublisher,
     retry_count: u32,
+    max_retries: u32,
     // Consumer-group label propagated to the terminal metric that
     // `router::route_reject` records — matches Kafka/NATS/Redis `route_outcome`.
     group: Option<&str>,
 ) -> Result<()> {
     let delivery = &received.delivery;
-    match outcome {
-        Outcome::Ack => router::route_ack(delivery, publisher).await,
-        Outcome::Retry => {
+    match decide_retry(&outcome, retry_count, max_retries) {
+        RetryDecision::Ack => router::route_ack(delivery, publisher).await,
+        RetryDecision::Dlq { reason } => {
+            let reason = dlq_fail_reason(reason);
+            if matches!(reason, metrics::FailReason::MaxRetriesExceeded) {
+                warn!(
+                    queue = topology.queue(),
+                    retry_count, max_retries, "message exceeded max retries, sending to DLQ"
+                );
+            }
+            router::route_reject(delivery, topology, publisher, group, reason).await
+        }
+        RetryDecision::Hold { increment: true } => {
             router::route_retry(
                 delivery,
                 &received.payload,
@@ -1693,19 +1583,18 @@ async fn route_outcome(
             )
             .await
         }
-        Outcome::Reject => {
-            router::route_reject(
-                delivery,
-                topology,
-                publisher,
-                group,
-                metrics::FailReason::Rejected,
-            )
-            .await
-        }
-        Outcome::Defer => {
+        RetryDecision::Hold { increment: false } => {
             router::route_defer(delivery, &received.payload, topology, publisher).await
         }
+    }
+}
+
+/// The failure a dead letter is counted under, from the reason
+/// [`decide_retry`] gave it.
+fn dlq_fail_reason(reason: &str) -> metrics::FailReason {
+    match reason {
+        "rejected" => metrics::FailReason::Rejected,
+        _ => metrics::FailReason::MaxRetriesExceeded,
     }
 }
 
@@ -1722,12 +1611,22 @@ async fn route_outcome_for(
     topology: &'static QueueTopology,
     publisher: &ChannelPublisher,
     retry_count: u32,
+    max_retries: u32,
     group: Option<&str>,
     shutdown: &CancellationToken,
 ) -> Result<()> {
     match attachment {
         Attachment::Shared(_) => {
-            route_outcome(received, outcome, topology, publisher, retry_count, group).await
+            route_outcome(
+                received,
+                outcome,
+                topology,
+                publisher,
+                retry_count,
+                max_retries,
+                group,
+            )
+            .await
         }
         Attachment::Broadcast { .. } => {
             route_broadcast_outcome(received, outcome, topology, publisher, group, shutdown).await
@@ -3081,13 +2980,15 @@ mod tests {
     }
 
     #[test]
-    fn a_retry_that_would_reach_max_retries_is_exhausted() {
+    fn a_retry_of_the_last_permitted_attempt_is_exhausted() {
         let holds = ladder(&[1]);
-        assert!(matches!(
-            next_in_place_retry(1, 3, &holds),
-            InPlaceRetry::Wait { .. }
-        ));
-        assert_eq!(next_in_place_retry(2, 3, &holds), InPlaceRetry::Exhausted);
+        assert_eq!(
+            next_in_place_retry(2, 3, &holds),
+            InPlaceRetry::Wait {
+                delay: Duration::from_secs(1),
+                retry_count: 3
+            }
+        );
         assert_eq!(next_in_place_retry(3, 3, &holds), InPlaceRetry::Exhausted);
         assert_eq!(
             next_in_place_retry(u32::MAX, u32::MAX, &holds),
@@ -3101,7 +3002,10 @@ mod tests {
         let holds = ladder(&[1, 5]);
         assert_eq!(
             next_in_place_retry(u32::MAX - 1, u32::MAX, &holds),
-            InPlaceRetry::Exhausted
+            InPlaceRetry::Wait {
+                delay: Duration::from_secs(5),
+                retry_count: u32::MAX
+            }
         );
         assert_eq!(
             next_in_place_retry(1_000, u32::MAX, &holds),

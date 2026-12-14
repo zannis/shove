@@ -399,12 +399,12 @@ async fn sequenced_discards_are_counted_but_failall_cascades_are_not() {
     let handler_ctx = counters.clone();
     let s = shutdown.clone();
     let consume_handle = tokio::spawn(async move {
-        // With `max_retries(1)` the retry-key message's first `Retry` takes its
-        // count to the limit, so it is dead-lettered with no second handler call.
+        // With `max_retries(0)` the retry-key message gets its one initial
+        // attempt and no retries, so its first `Retry` dead-letters it.
         let opts = ConsumerOptions::<RabbitMqMarker>::new()
             .with_shutdown(s)
             .with_prefetch_count(10)
-            .with_max_retries(1)
+            .with_max_retries(0)
             .with_consumer_group(FIFO_GROUP);
         consumer
             .run_fifo::<Ledger, _>(Handler, handler_ctx, opts)
