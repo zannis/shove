@@ -48,11 +48,11 @@ use super::constants::{
     RETRY_COUNT_HEADER, SEQUENCE_KEY_HEADER, UNBOUNDED_ACK_PENDING,
 };
 use super::publisher::{PublishFailure, PublishResult, publish_with_retry};
+use crate::backend::invoke::{Guarded, guarded, invoke_handler};
+use crate::backend::shutdown::cancelled_by_either;
 use crate::backends::nats_common::headers::{
     extract_string_headers, get_retry_count, header_value,
 };
-use crate::backends::nats_common::invoke::{Guarded, guarded, invoke_handler};
-use crate::backends::nats_common::shutdown::cancelled_by_either;
 
 // ---------------------------------------------------------------------------
 // ack_wait derivation
@@ -4323,50 +4323,6 @@ mod dlq_pull_tests {
             i64::try_from(expires.as_nanos()).is_ok(),
             "the request carries the expiry as an i64 of nanoseconds"
         );
-    }
-}
-
-/// [`cancelled_by_either`]: the token the DLQ drain stops on.
-#[cfg(test)]
-mod either_token_tests {
-    use super::*;
-
-    async fn fires(token: &CancellationToken) -> bool {
-        tokio::time::timeout(Duration::from_secs(1), token.cancelled())
-            .await
-            .is_ok()
-    }
-
-    /// The first token reaches the merged one in the same step, so a stop
-    /// requested through it takes effect before anything else runs.
-    #[tokio::test(start_paused = true)]
-    async fn the_first_token_fires_it_at_once() {
-        let (first, second) = (CancellationToken::new(), CancellationToken::new());
-        let (merged, _guard) = cancelled_by_either(&first, &second);
-        assert!(!fires(&merged).await, "nothing has fired yet");
-        first.cancel();
-        assert!(merged.is_cancelled());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn the_second_token_fires_it_through_the_forwarder() {
-        let (first, second) = (CancellationToken::new(), CancellationToken::new());
-        let (merged, _guard) = cancelled_by_either(&first, &second);
-        second.cancel();
-        assert!(fires(&merged).await);
-        assert!(!first.is_cancelled(), "the first token is left alone");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_dropped_guard_ends_only_the_forwarding() {
-        let (first, second) = (CancellationToken::new(), CancellationToken::new());
-        let (merged, guard) = cancelled_by_either(&first, &second);
-        drop(guard);
-        tokio::task::yield_now().await;
-        second.cancel();
-        assert!(!fires(&merged).await, "no task is left to forward it");
-        first.cancel();
-        assert!(merged.is_cancelled(), "the first token needs no task");
     }
 }
 

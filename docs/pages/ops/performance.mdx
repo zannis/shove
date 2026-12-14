@@ -21,6 +21,13 @@ smaller corpus than the other backends; the rows and the charts record both
 on the same host: the harness refuses to merge runs from different hosts into
 one document.
 
+**NatsCore** (core NATS, no JetStream) is supported by the harness
+(`scripts/bench.sh nats-core`) but is not yet in the published results
+document, so no chart below carries a NatsCore number. Core NATS keeps nothing
+for a consumer that is not yet listening, so its consume flows are measured on
+the offered-load ladder only: once measured, it appears in the dispatch-latency
+chart and is captioned, not plotted, on the throughput charts.
+
 ### Throughput vs consumer count
 
 How drain rate scales with consumer count, per backend.
@@ -177,7 +184,7 @@ reproduced by invoking the script per backend, not by assembling the flags by
 hand:
 
 ```sh
-scripts/bench.sh inmemory --fresh   # then kafka, nats, rabbitmq, redis
+scripts/bench.sh inmemory --fresh   # then kafka, nats, nats-core, rabbitmq, redis
 dotenvx run -- scripts/bench.sh sqs
 ```
 

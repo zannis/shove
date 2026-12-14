@@ -7,8 +7,8 @@ use async_nats::Message;
 use crate::backend::broadcast::{
     BROADCAST_DEFER_DELAY, BroadcastAction, refuse_start_other_than_tail, settle_broadcast_outcome,
 };
+use crate::backend::invoke::invoke_handler;
 use crate::backend::{BroadcastImpl, ConsumerOptionsInner};
-use crate::backends::nats_common::invoke::invoke_handler;
 use crate::error::Result;
 use crate::handler::MessageHandler;
 use crate::metrics;

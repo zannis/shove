@@ -13,7 +13,6 @@ use crate::metrics::{self, FailReason};
 use super::observer::{ConnectionObserver, ConnectionStatus};
 
 const DEFAULT_SUBSCRIPTION_CAPACITY: usize = 65_536;
-const CLIENT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[must_use]
 #[derive(Debug)]
@@ -178,7 +177,7 @@ impl NatsCoreClient {
     pub async fn shutdown(&self) {
         self.observer.close(&self.core.client);
         self.owner.observer_token.cancel();
-        if !shutdown_core(&self.core, Some(CLIENT_DRAIN_TIMEOUT)).await {
+        if !shutdown_core(&self.core).await {
             tracing::warn!(
                 "nats core client drain incomplete: the client could not hand over its drain command in time"
             );
@@ -189,6 +188,7 @@ impl NatsCoreClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backends::nats_common::connection::CLIENT_DRAIN_TIMEOUT;
 
     fn above_max() -> usize {
         Semaphore::MAX_PERMITS

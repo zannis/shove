@@ -6,18 +6,21 @@ use tracing::{debug, error, warn};
 
 use uuid::Uuid;
 
-use crate::backends::rabbitmq::headers::{
-    MESSAGE_ID_KEY, RETRY_COUNT_KEY, RETRY_TOKEN_KEY, SEQUENCE_KEY_HEADER,
-};
+use crate::backends::rabbitmq::headers::{MESSAGE_ID_KEY, RETRY_COUNT_KEY};
 use crate::backends::rabbitmq::publisher::ChannelPublisher;
 use crate::error::{Result, ShoveError};
 use crate::metrics;
 use crate::routing::hold_index;
 use crate::topology::QueueTopology;
 
+/// Acks `delivery`. A frame that was not sent is a connection error, so the
+/// caller reconnects and the broker redelivers the delivery.
 pub(crate) async fn route_ack(delivery: &Delivery, publisher: &ChannelPublisher) -> Result<()> {
-    if let Err(e) = delivery.ack(BasicAckOptions::default()).await {
+    if let Err(e) = ack_sent(delivery).await {
         error!("failed to ack delivery: {e}");
+        return Err(ShoveError::Connection(format!(
+            "failed to ack delivery: {e}"
+        )));
     }
     if let Err(e) = publisher.commit_if_tx().await {
         error!("tx_commit failed after ack: {e}");
@@ -141,8 +144,8 @@ pub(crate) async fn route_defer(
 /// the queue's dead-letter exchange — or, with no DLX bound, drops it.
 ///
 /// The terminal metric is recorded here rather than at the call sites. This
-/// consumer hand-rolls its retry-budget checks at a dozen-odd places (standard,
-/// sharded, concurrent-sequenced, buffered-pending, AwaitingRetry timeout,
+/// consumer gives up on deliveries at a dozen-odd places (standard,
+/// sharded, concurrent-sequenced, buffered-pending,
 /// FailAll cascade, pre-handler rejects), and instrumenting them individually
 /// is how the discard counter came to miss half of them. Every path that gives
 /// up on a delivery ends here, so `reason` is a required argument: a new
@@ -153,7 +156,8 @@ pub(crate) async fn route_defer(
 /// durable. A nack that fails on a closing channel leaves the delivery
 /// unacknowledged, so the broker requeues it on close and the message is very
 /// much still alive; counting a discard there would report data loss during
-/// precisely the connection failure an operator is trying to diagnose.
+/// precisely the connection failure an operator is trying to diagnose. Such a
+/// nack is a connection error, so the caller reconnects instead of moving on.
 pub(crate) async fn route_reject(
     delivery: &Delivery,
     topology: &QueueTopology,
@@ -205,17 +209,13 @@ async fn reject_with(
             "rejecting message on queue with no DLQ configured — message will be discarded"
         );
     }
-    if let Err(e) = delivery
-        .nack(BasicNackOptions {
-            requeue: false,
-            ..BasicNackOptions::default()
-        })
-        .await
-    {
+    if let Err(e) = nack_discard(delivery).await {
         error!("failed to nack-reject delivery: {e}");
         // Unacknowledged: the broker requeues it when the channel closes.
         pending.survived();
-        return Ok(());
+        return Err(ShoveError::Connection(format!(
+            "failed to nack-reject delivery: {e}"
+        )));
     }
     if let Err(e) = publisher.commit_if_tx().await {
         error!("tx_commit failed after reject: {e}");
@@ -228,6 +228,32 @@ async fn reject_with(
     }
     pending.confirm();
     Ok(())
+}
+
+/// Sends `basic.ack`. Only `Ok(true)` is a sent frame; see [`nack_discard`].
+async fn ack_sent(delivery: &Delivery) -> std::result::Result<(), String> {
+    match delivery.ack(BasicAckOptions::default()).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("no frame sent: the acker is spent or its channel is closed".into()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Sends `basic.nack` without requeue. lapin answers `Ok(false)` and sends
+/// nothing when the acker is spent or its channel is closed, so only
+/// `Ok(true)` is a sent frame.
+async fn nack_discard(delivery: &Delivery) -> std::result::Result<(), String> {
+    match delivery
+        .nack(BasicNackOptions {
+            requeue: false,
+            ..BasicNackOptions::default()
+        })
+        .await
+    {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("no frame sent: the acker is spent or its channel is closed".into()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -459,23 +485,6 @@ pub(crate) fn clone_headers(delivery: &Delivery) -> FieldTable {
     table
 }
 
-/// Stamp a hold-queue copy with the sequence key it belongs to and a fresh
-/// consumer-minted token, and return the token. Copies are built from
-/// [`copy_preserved_headers`], which carries neither forward, so the key is
-/// restated on every hop and each hop gets its own token.
-pub(crate) fn stamp_hold_headers(table: &mut FieldTable, sequence_key: &str) -> String {
-    let token = Uuid::new_v4().to_string();
-    table.insert(
-        RETRY_TOKEN_KEY.into(),
-        AMQPValue::LongString(token.clone().into()),
-    );
-    table.insert(
-        SEQUENCE_KEY_HEADER.into(),
-        AMQPValue::LongString(sequence_key.into()),
-    );
-    token
-}
-
 /// Insert a fresh `x-message-id` if one is not already present.
 ///
 /// Called when routing a message to a hold queue so that the hold-queue copy
@@ -527,7 +536,7 @@ fn copy_preserved_headers(delivery: &Delivery) -> FieldTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backends::rabbitmq::headers::delivery_sequence_key;
+    use crate::backends::rabbitmq::headers::{RETRY_TOKEN_KEY, SEQUENCE_KEY_HEADER};
     use lapin::BasicProperties;
     use lapin::message::Delivery;
     use lapin::types::{AMQPValue, FieldTable, ShortString};
@@ -544,6 +553,22 @@ mod tests {
             delivery.properties = BasicProperties::default().with_headers(h);
         }
         delivery
+    }
+
+    #[tokio::test]
+    async fn an_ack_that_sends_no_frame_is_not_settled() {
+        let delivery = make_delivery(None);
+        assert!(ack_sent(&delivery).await.is_ok());
+        assert!(ack_sent(&delivery).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_discard_nack_that_sends_no_frame_is_not_settled() {
+        let delivery = make_delivery(None);
+        assert!(nack_discard(&delivery).await.is_ok());
+        // The acker is spent, as it is on a closed channel: lapin returns
+        // `Ok(false)` and sends nothing.
+        assert!(nack_discard(&delivery).await.is_err());
     }
 
     #[test]
@@ -569,40 +594,20 @@ mod tests {
     }
 
     #[test]
-    fn stale_retry_token_does_not_survive_a_hop() {
+    fn internal_sequence_headers_do_not_survive_a_hop() {
         let mut table = FieldTable::default();
         table.insert(
             ShortString::from(RETRY_TOKEN_KEY),
             AMQPValue::LongString("old".into()),
         );
+        table.insert(
+            ShortString::from(SEQUENCE_KEY_HEADER),
+            AMQPValue::LongString("K".into()),
+        );
         let delivery = make_delivery(Some(table));
-        let mut copy = clone_headers_with_retry(&delivery, 2);
+        let copy = clone_headers_with_retry(&delivery, 2);
         assert!(!copy.inner().contains_key(RETRY_TOKEN_KEY));
-        let first = stamp_hold_headers(&mut copy, "K");
-        let second = stamp_hold_headers(&mut copy, "K");
-        assert_ne!(first, "old");
-        assert_ne!(first, second);
-        assert_eq!(
-            copy.inner().get(RETRY_TOKEN_KEY),
-            Some(&AMQPValue::LongString(second.into()))
-        );
-    }
-
-    #[test]
-    fn sequence_key_survives_a_second_hop_while_the_token_is_replaced() {
-        let mut first_hop = FieldTable::default();
-        let first_token = stamp_hold_headers(&mut first_hop, "K");
-        let mut returned = make_delivery(Some(first_hop));
-        returned.exchange = ShortString::from("");
-        returned.routing_key = ShortString::from("queue-seq-0");
-        let key = delivery_sequence_key(&returned, "queue-seq-0");
-        let mut second_hop = clone_headers_with_retry(&returned, 2);
-        let second_token = stamp_hold_headers(&mut second_hop, &key);
-        assert_eq!(
-            second_hop.inner().get(SEQUENCE_KEY_HEADER),
-            Some(&AMQPValue::LongString("K".into()))
-        );
-        assert_ne!(first_token, second_token);
+        assert!(!copy.inner().contains_key(SEQUENCE_KEY_HEADER));
     }
 
     #[test]
