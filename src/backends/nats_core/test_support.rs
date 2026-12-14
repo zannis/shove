@@ -113,9 +113,24 @@ pub(super) async fn subscribe(
     url: &str,
     subject: &str,
 ) -> (async_nats::Client, async_nats::Subscriber) {
-    let raw = async_nats::connect(url).await.expect("raw connect");
+    let raw = raw_connect(url).await;
     let sub = sub_on(&raw, subject).await;
     (raw, sub)
+}
+
+/// A raw client, retried while a freshly started container's port comes up.
+pub(super) async fn raw_connect(url: &str) -> async_nats::Client {
+    let mut attempt = 0u32;
+    loop {
+        match async_nats::connect(url).await {
+            Ok(raw) => return raw,
+            Err(_) if attempt < 20 => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Err(e) => panic!("raw connect: {e:?}"),
+        }
+    }
 }
 
 pub(super) async fn sub_on(raw: &async_nats::Client, subject: &str) -> async_nats::Subscriber {

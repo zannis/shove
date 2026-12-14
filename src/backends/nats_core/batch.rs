@@ -334,7 +334,7 @@ mod tests {
     use crate::ShoveError;
     #[cfg(feature = "metrics")]
     use crate::backends::nats_core::test_support::{QUIET, TIMEOUT, subscribe};
-    use crate::backends::nats_core::test_support::{connect, start_server};
+    use crate::backends::nats_core::test_support::{connect, raw_connect, start_server};
     use crate::batch_consumer::BatchConsumerOptions;
     use crate::codec::RawBytesCodec;
     use crate::outcome::Outcome;
@@ -574,7 +574,7 @@ mod tests {
         let totals = install();
         let server = start_server().await;
         let client = connect(&server.url).await;
-        let raw = async_nats::connect(&server.url).await.expect("raw connect");
+        let raw = raw_connect(&server.url).await;
         let handler = Gated::new(Outcome::Retry);
         handler.gate.add_permits(10_000);
         let options = options(3);

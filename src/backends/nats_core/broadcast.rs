@@ -187,7 +187,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::*;
-    use crate::backends::nats_core::test_support::{TIMEOUT, connect, start_server};
+    use crate::backends::nats_core::test_support::{TIMEOUT, connect, raw_connect, start_server};
     use crate::codec::RawBytesCodec;
     use crate::metadata::MessageMetadata;
     use crate::outcome::Outcome;
@@ -274,7 +274,7 @@ mod tests {
         let totals = install();
         let server = start_server().await;
         let client = connect(&server.url).await;
-        let raw = async_nats::connect(&server.url).await.expect("raw connect");
+        let raw = raw_connect(&server.url).await;
         let handler = AlwaysDefer::default();
         let options = ConsumerOptionsInner::defaults_with_shutdown(CancellationToken::new());
         let drain = shutdown_drain_timeout(options.handler_timeout);
@@ -339,7 +339,7 @@ mod tests {
 
         let server = start_server().await;
         let client = connect(&server.url).await;
-        let raw = async_nats::connect(&server.url).await.expect("raw connect");
+        let raw = raw_connect(&server.url).await;
         let handler = BlockForever::default();
         let options = ConsumerOptionsInner::defaults_with_shutdown(CancellationToken::new());
         let token = options.shutdown.clone();

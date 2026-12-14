@@ -131,6 +131,21 @@ fn free_port() -> u16 {
 }
 
 /// A server without JetStream, on a fixed host port so it can restart.
+/// A raw client, retried while a freshly started container's port comes up.
+async fn raw_connect(url: &str) -> async_nats::Client {
+    let mut attempt = 0u32;
+    loop {
+        match async_nats::connect(url).await {
+            Ok(raw) => return raw,
+            Err(_) if attempt < 20 => {
+                attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            Err(e) => panic!("raw connect: {e:?}"),
+        }
+    }
+}
+
 async fn start_server() -> (ContainerAsync<NatsContainer>, String) {
     let port = free_port();
     let container = NatsContainer::default()
@@ -462,7 +477,7 @@ fn sorted(mut payloads: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
 async fn wildcard_subject_topic_receives_every_matching_subject() {
     let (_server, url) = start_server().await;
     let broker = broker(&url).await;
-    let raw = async_nats::connect(&url).await.expect("raw connect");
+    let raw = raw_connect(&url).await;
     let handler = Recorder::default();
     let mut supervisor = broker.consumer_supervisor();
     supervisor
@@ -497,7 +512,7 @@ async fn wildcard_subject_topic_receives_every_matching_subject() {
 #[tokio::test]
 async fn wildcard_subject_queue_group_splits_and_a_second_queue_gets_a_full_copy() {
     let (_server, url) = start_server().await;
-    let raw = async_nats::connect(&url).await.expect("raw connect");
+    let raw = raw_connect(&url).await;
     let (a1, a2, b) = (
         Recorder::default(),
         Recorder::default(),
@@ -562,7 +577,7 @@ async fn wildcard_subject_dead_letters_go_to_the_queue_dlq() {
     );
     let (_server, url) = start_server().await;
     let broker = broker(&url).await;
-    let raw = async_nats::connect(&url).await.expect("raw connect");
+    let raw = raw_connect(&url).await;
     let mut dlq = raw
         .subscribe("core-sup-wild-dead-dlq")
         .await

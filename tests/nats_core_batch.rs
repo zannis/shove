@@ -57,6 +57,21 @@ define_topic!(
     codec = RawBytesCodec
 );
 
+/// A raw client, retried while a freshly started container's port comes up.
+async fn raw_connect(url: &str) -> async_nats::Client {
+    let mut attempt = 0u32;
+    loop {
+        match async_nats::connect(url).await {
+            Ok(raw) => return raw,
+            Err(_) if attempt < 20 => {
+                attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            Err(e) => panic!("raw connect: {e:?}"),
+        }
+    }
+}
+
 async fn start_server() -> (testcontainers::ContainerAsync<NatsContainer>, String) {
     let container = NatsContainer::default()
         .with_cmd(&NatsServerCmd::default())
@@ -222,7 +237,7 @@ fn payloads<M: Clone>(batch: &Batch<M>) -> Vec<M> {
 async fn batch_is_delivered_when_full() {
     let (_server, url) = start_server().await;
     let broker = broker(&url).await;
-    let raw = async_nats::connect(&url).await.expect("raw connect");
+    let raw = raw_connect(&url).await;
     let handler = Recorder::acking();
     let age = Duration::from_secs(2);
     let (token, run) = spawn_batch::<Full, _>(
@@ -255,7 +270,7 @@ async fn batch_is_delivered_when_full() {
 async fn partial_batch_is_delivered_after_max_age() {
     let (_server, url) = start_server().await;
     let broker = broker(&url).await;
-    let raw = async_nats::connect(&url).await.expect("raw connect");
+    let raw = raw_connect(&url).await;
     let handler = Recorder::acking();
     let age = Duration::from_millis(500);
     let (token, run) = spawn_batch::<Aged, _>(
@@ -287,7 +302,7 @@ async fn partial_batch_is_delivered_after_max_age() {
 async fn redeliver_keeps_metadata_stable_across_retry_and_defer() {
     let (_server, url) = start_server().await;
     let broker = broker(&url).await;
-    let raw = async_nats::connect(&url).await.expect("raw connect");
+    let raw = raw_connect(&url).await;
     let handler = Recorder::answering(vec![Outcome::Retry, Outcome::Defer, Outcome::Ack]);
     let age = Duration::from_millis(200);
     let (token, run) = spawn_batch::<Redelivered, _>(
@@ -330,7 +345,7 @@ async fn redeliver_keeps_metadata_stable_across_retry_and_defer() {
 async fn reject_dead_letters_every_message_in_the_batch() {
     let (_server, url) = start_server().await;
     let broker = broker(&url).await;
-    let raw = async_nats::connect(&url).await.expect("raw connect");
+    let raw = raw_connect(&url).await;
     let mut dlq = raw
         .subscribe("core-batch-reject-dlq")
         .await
@@ -490,7 +505,7 @@ mod metrics {
         let totals = install();
         let (_server, url) = start_server().await;
         let broker = broker(&url).await;
-        let raw = async_nats::connect(&url).await.expect("raw connect");
+        let raw = raw_connect(&url).await;
         let handler = Recorder::acking();
         let age = Duration::from_secs(2);
         let topic = "core-batch-partial";
@@ -529,7 +544,7 @@ mod metrics {
         T: shove::NotSequenced<Message = Item>,
     {
         let broker = broker(url).await;
-        let raw = async_nats::connect(url).await.expect("raw connect");
+        let raw = raw_connect(url).await;
         let dlq_subject = format!("{topic}-dlq");
         let mut dead = raw.subscribe(dlq_subject).await.expect("subscribe");
         raw.flush().await.expect("flush");

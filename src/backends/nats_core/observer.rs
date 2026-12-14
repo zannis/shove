@@ -567,10 +567,10 @@ mod tests {
         mod gauge {
             use super::*;
             use crate::backends::nats_core::NatsCoreClient;
-            use crate::backends::nats_core::test_support::connect_with_capacity;
             use crate::backends::nats_core::test_support::totals::{
                 Totals, counter, gauge, install,
             };
+            use crate::backends::nats_core::test_support::{connect_with_capacity, raw_connect};
             use testcontainers::ImageExt;
             use testcontainers::core::ContainerPort;
             use testcontainers::runners::AsyncRunner;
@@ -683,7 +683,7 @@ mod tests {
                     .expect("flush the subscription");
                 let mut status = client.connection_status();
 
-                let flooder = async_nats::connect(&url).await.expect("raw connect");
+                let flooder = raw_connect(&url).await;
                 let flood = tokio::spawn(async move {
                     loop {
                         let _ = flooder

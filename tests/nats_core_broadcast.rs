@@ -86,6 +86,21 @@ define_topic!(
         .build()
 );
 
+/// A raw client, retried while a freshly started container's port comes up.
+async fn raw_connect(url: &str) -> async_nats::Client {
+    let mut attempt = 0u32;
+    loop {
+        match async_nats::connect(url).await {
+            Ok(raw) => return raw,
+            Err(_) if attempt < 20 => {
+                attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            Err(e) => panic!("raw connect: {e:?}"),
+        }
+    }
+}
+
 async fn start_server() -> (testcontainers::ContainerAsync<NatsContainer>, String) {
     let container = NatsContainer::default()
         .with_cmd(&NatsServerCmd::default())
@@ -476,7 +491,7 @@ mod metrics {
         let token = subscriber.cancellation_token();
         let run = tokio::spawn(subscriber.run_until_timeout(std::future::pending(), TIMEOUT));
 
-        let raw = async_nats::connect(&url).await.expect("raw connect");
+        let raw = raw_connect(&url).await;
         let topic = "core-bcast-pre-handler";
         let deadline = Instant::now() + TIMEOUT;
         while seen.lock().unwrap().is_empty() {
@@ -571,7 +586,7 @@ async fn probe_then_publish(
 async fn broadcast_and_batch_honour_the_subject() {
     let (_server, url) = start_server().await;
     let broker = broker(&url).await;
-    let raw = async_nats::connect(&url).await.expect("raw connect");
+    let raw = raw_connect(&url).await;
 
     let broadcast = Counting::default();
     let mut subscriber = broker.broadcast_subscriber();
