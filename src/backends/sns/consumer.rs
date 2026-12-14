@@ -1273,6 +1273,7 @@ where
     let mut receive: Option<InFlightReceive<'_>> = None;
     let mut beat = heartbeat.map(|h| BeatClock::new(h.period));
     let pins = held_counts.running_pins();
+    let queue_window = heartbeat.map_or(Duration::ZERO, |h| h.window());
     let mut extend_cursor = 0usize;
 
     info!(queue_url, prefetch, "sequenced SQS consumer started");
@@ -1389,7 +1390,7 @@ where
                     .await;
                 }
                 Outcome::Retry => {
-                    router::route_retry_fifo(
+                    let delay = router::route_retry_fifo(
                         sqs,
                         queue_url,
                         &receipt_handle,
@@ -1397,6 +1398,7 @@ where
                         retry_count,
                     )
                     .await;
+                    held_counts.await_retry(&message_id, delay.saturating_add(queue_window));
                     in_flight_count = in_flight_count.saturating_sub(1);
                     key_states.insert(key, KeyState::AwaitingRetry { message_id });
                 }
@@ -1406,7 +1408,7 @@ where
                         sequence_key = %key,
                         "Defer is not supported on sequenced (FIFO) consumers, treating as Retry"
                     );
-                    router::route_retry_fifo(
+                    let delay = router::route_retry_fifo(
                         sqs,
                         queue_url,
                         &receipt_handle,
@@ -1414,6 +1416,7 @@ where
                         retry_count,
                     )
                     .await;
+                    held_counts.await_retry(&message_id, delay.saturating_add(queue_window));
                     in_flight_count = in_flight_count.saturating_sub(1);
                     key_states.insert(key, KeyState::AwaitingRetry { message_id });
                 }
@@ -4166,6 +4169,52 @@ mod localstack_tests {
         assert!(
             run.await.is_ok_and(|r| r.is_err()),
             "the loop did not report the receive error"
+        );
+    }
+
+    /// The delay a FIFO retry reports is the one SQS holds the message for:
+    /// hidden right after the retry, visible again once it has passed.
+    #[tokio::test]
+    async fn a_fifo_retry_reports_the_delay_it_set() {
+        static TOPOLOGY: OnceLock<QueueTopology> = OnceLock::new();
+        let topology = TOPOLOGY.get_or_init(|| {
+            TopologyBuilder::new("retry-delay")
+                .hold_queue(Duration::from_secs(3))
+                .build()
+        });
+        let broker = start_localstack().await;
+        let sqs = client(&broker.endpoint);
+        let queue_url = create_queue(&sqs, "retry-delay.fifo", true).await;
+        sqs.send_message()
+            .queue_url(&queue_url)
+            .message_body("\"m\"")
+            .message_group_id("K")
+            .send()
+            .await
+            .expect("send");
+        let handle = sqs
+            .receive_message()
+            .queue_url(&queue_url)
+            .send()
+            .await
+            .expect("receive")
+            .messages
+            .unwrap_or_default()
+            .first()
+            .and_then(|m| m.receipt_handle().map(str::to_string))
+            .expect("one message");
+
+        let delay = router::route_retry_fifo(&sqs, &queue_url, &handle, topology, 0).await;
+        assert_eq!(delay, Duration::from_secs(3));
+        assert_eq!(
+            visible(&sqs, &queue_url).await,
+            (0, 1),
+            "visible before its delay"
+        );
+        assert_eq!(
+            wait_for(&sqs, &queue_url, Duration::from_secs(10), (1, 0)).await,
+            (1, 0),
+            "not back after its delay"
         );
     }
 }

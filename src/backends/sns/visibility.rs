@@ -42,6 +42,11 @@ impl Heartbeat {
         })
     }
 
+    /// The queue's visibility timeout, as far as SQS honours it.
+    pub(crate) fn window(&self) -> Duration {
+        Duration::from_secs(u64::from(self.extend_to_secs.unsigned_abs()))
+    }
+
     /// How long one `ChangeMessageVisibilityBatch` request may take.
     pub(crate) fn chunk_bound(&self) -> Duration {
         (self.period / 4).min(MAX_CHUNK_BOUND)
@@ -270,6 +275,7 @@ impl Drop for PinGuard {
 pub(crate) struct HeldCounts {
     entries: VecDeque<(String, Tracked)>,
     running: RunningPins,
+    awaiting: HashMap<String, tokio::time::Instant>,
     capacity: usize,
     headroom: usize,
 }
@@ -335,6 +341,16 @@ impl HeldCounts {
         self.capacity = self.capacity.max(held.saturating_add(self.headroom));
     }
 
+    /// Keeps `message_id`'s entry through trims while its retry is on its way
+    /// back: until the message is received again, settles, or `window` (the
+    /// retry delay plus the queue's visibility timeout) has passed, after which
+    /// it has been redelivered to some consumer.
+    pub(crate) fn await_retry(&mut self, message_id: &str, window: Duration) {
+        if let Some(until) = tokio::time::Instant::now().checked_add(window) {
+            self.awaiting.insert(message_id.to_string(), until);
+        }
+    }
+
     /// The pins every handler task this shard spawns holds while it runs.
     pub(crate) fn running_pins(&self) -> RunningPins {
         self.running.clone()
@@ -343,8 +359,11 @@ impl HeldCounts {
     /// Evicts entries over the cap, oldest first, but only among messages no
     /// longer held here: neither `is_live` nor with a handler still running.
     pub(crate) fn trim(&mut self, is_live: impl Fn(&str) -> bool) {
+        let now = tokio::time::Instant::now();
+        self.awaiting.retain(|_, until| *until > now);
         let running = self.running.clone();
-        let is_live = |id: &str| is_live(id) || running.contains(id);
+        let awaiting = std::mem::take(&mut self.awaiting);
+        let is_live = |id: &str| is_live(id) || running.contains(id) || awaiting.contains_key(id);
         let mut gone = self.entries.iter().filter(|(id, _)| !is_live(id)).count();
         self.entries.retain(|(id, _)| {
             if gone <= self.capacity || is_live(id) {
@@ -353,10 +372,12 @@ impl HeldCounts {
             gone = gone.saturating_sub(1);
             false
         });
+        self.awaiting = awaiting;
     }
 
     /// Drops what is known about `message_id`, once it is settled for good.
     pub(crate) fn forget(&mut self, message_id: &str) {
+        self.awaiting.remove(message_id);
         self.entries.retain(|(known, _)| known != message_id);
     }
 
@@ -366,6 +387,7 @@ impl HeldCounts {
         let Some(id) = msg.message_id().map(str::to_string) else {
             return false;
         };
+        self.awaiting.remove(&id);
         let (Some(tracked), Some(service)) = (self.get(&id), parsed_count(msg)) else {
             return false;
         };
@@ -505,6 +527,52 @@ mod tests {
             gone_kept, 2,
             "entries no longer held here are capped, oldest first"
         );
+    }
+
+    fn churn(counts: &mut HeldCounts, tag: &str) {
+        for i in 0..5 {
+            counts.remember(&[counted(&format!("{tag}{i}"), "1")], 1);
+        }
+        counts.trim(|_| false);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_on_its_way_back_keeps_its_count_until_its_window_ends() {
+        let mut counts = HeldCounts::default();
+        counts.add_offset("retrying", 2, 1);
+        counts.await_retry("retrying", Duration::from_secs(40));
+        // The loop reconnected and forgot the key was awaiting this retry.
+        churn(&mut counts, "a");
+        tokio::time::advance(Duration::from_secs(39)).await;
+        churn(&mut counts, "b");
+        assert_eq!(
+            logical(&mut counts, "retrying", "5").as_deref(),
+            Some("3"),
+            "evicted before the retry could come back"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_retry_pin_is_gone() {
+        let mut counts = HeldCounts::default();
+        counts.add_offset("retrying", 2, 1);
+        counts.await_retry("retrying", Duration::from_secs(40));
+        tokio::time::advance(Duration::from_secs(41)).await;
+        churn(&mut counts, "a");
+        assert!(counts.awaiting.is_empty(), "an expired pin leaked");
+        assert_eq!(logical(&mut counts, "retrying", "5"), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_returning_or_settled_retry_releases_its_pin() {
+        let mut counts = HeldCounts::default();
+        for id in ["back", "settled"] {
+            counts.add_offset(id, 2, 1);
+            counts.await_retry(id, Duration::from_secs(40));
+        }
+        assert_eq!(logical(&mut counts, "back", "5").as_deref(), Some("3"));
+        counts.forget("settled");
+        assert!(counts.awaiting.is_empty(), "a pin outlived its retry");
     }
 
     #[test]

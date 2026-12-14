@@ -390,22 +390,27 @@ pub(crate) async fn route_retry(
 /// Used by sequenced (FIFO) consumers where delete+re-send is not viable
 /// (FIFO queues require `MessageGroupId` and don't support per-message
 /// `DelaySeconds`). Retry count is tracked via `ApproximateReceiveCount`.
+/// Returns the visibility it asked for, the delay before the retry returns.
 pub(crate) async fn route_retry_fifo(
     sqs: &aws_sdk_sqs::Client,
     queue_url: &str,
     receipt_handle: &str,
     topology: &QueueTopology,
     retry_count: u32,
-) {
-    let delay = if topology.hold_queues().is_empty() {
-        warn!(
-            queue_url,
-            "retrying message but no hold queues configured — visibility timeout set to 0"
-        );
-        Duration::ZERO
-    } else {
-        let index = (retry_count as usize).min(topology.hold_queues().len() - 1);
-        topology.hold_queues()[index].delay()
+) -> Duration {
+    let holds = topology.hold_queues();
+    let index = usize::try_from(retry_count)
+        .unwrap_or(usize::MAX)
+        .min(holds.len().saturating_sub(1));
+    let delay = match holds.get(index) {
+        Some(hold) => hold.delay(),
+        None => {
+            warn!(
+                queue_url,
+                "retrying message but no hold queues configured — visibility timeout set to 0"
+            );
+            Duration::ZERO
+        }
     };
 
     let timeout_secs = visibility_seconds_for_delay(delay);
@@ -425,6 +430,7 @@ pub(crate) async fn route_retry_fifo(
     {
         warn!(queue_url, error = %e, "failed to change visibility for retry");
     }
+    Duration::from_secs(u64::from(timeout_secs.unsigned_abs()))
 }
 
 /// Reject a message. Sets visibility to 0 so SQS redelivers it immediately,
