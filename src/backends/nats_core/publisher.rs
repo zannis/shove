@@ -293,14 +293,10 @@ mod tests {
     use std::time::Duration;
 
     use async_nats::header::NATS_MESSAGE_ID;
-    use testcontainers::ImageExt;
-    use testcontainers::core::ContainerPort;
-    use testcontainers::runners::AsyncRunner;
-    use testcontainers_modules::nats::{Nats as NatsContainer, NatsServerCmd};
 
     use super::*;
     use crate::backends::nats_core::test_support::{
-        TIMEOUT, assert_nothing_more, connect, next, start_server, sub_on, subscribe,
+        Relay, TIMEOUT, assert_nothing_more, connect, next, start_server, sub_on, subscribe,
         wait_disconnected,
     };
     use crate::codec::RawBytesCodec;
@@ -767,36 +763,25 @@ mod tests {
         );
     }
 
-    /// A free host port, for a container whose port must survive a restart.
-    fn free_port() -> u16 {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
-        listener
-            .local_addr()
-            .expect("read the bound address")
-            .port()
-    }
-
     /// async-nats keeps a pending flush across a reconnect, so a flush can
     /// return `Ok` on the new connection after writes on the old one were
     /// lost. No record may be reported sent once the connection was replaced.
     #[tokio::test]
     async fn reconnect_during_a_batch_reports_unconfirmed() {
-        let port = free_port();
-        let container = NatsContainer::default()
-            .with_cmd(&NatsServerCmd::default())
-            .with_mapped_port(port, ContainerPort::Tcp(4222))
-            .start()
-            .await
-            .expect("start NATS container");
-        let host = container.get_host().await.expect("get host");
-        let client = connect(&format!("nats://{host}:{port}")).await;
+        let server = start_server().await;
+        let relay = Relay::start(&server.url).await;
+        let client = connect(&relay.url).await;
         let stats = client.inner().statistics();
         let before = stats.connects.load(Ordering::Acquire);
 
+        // Far more than the socket buffers hold, so the held relay keeps the
+        // batch from flushing until the connection is replaced.
         let total = 400_000;
         let batch: Vec<Vec<u8>> = (0..total).map(|_| vec![b'x'; 256]).collect();
-        let publisher = NatsCorePublisher::new(client.clone());
+        let mut publisher = NatsCorePublisher::new(client.clone());
+        publisher.flush_timeout = Duration::from_secs(120);
         let task_stats = stats.clone();
+        relay.hold();
         let handle = tokio::spawn(async move {
             let report = publisher.publish_batch_report::<Bulk>(&batch).await;
             let at_return = task_stats.connects.load(Ordering::Acquire);
@@ -813,19 +798,19 @@ mod tests {
         }
         assert!(
             !handle.is_finished(),
-            "the batch finished before the restart"
+            "the batch finished before the reconnect"
         );
-        container.stop().await.expect("stop the server");
-        container.start().await.expect("start the server again");
+        relay.sever().await;
+        relay.release();
 
-        let (outcome, at_return) = tokio::time::timeout(Duration::from_secs(120), handle)
+        let (outcome, at_return) = tokio::time::timeout(Duration::from_secs(180), handle)
             .await
             .expect("the batch returns once the client reconnects")
             .expect("the batch task does not panic");
 
         assert!(
             at_return > before,
-            "the restart did not land inside the batch; the test exercised nothing"
+            "the reconnect did not land inside the batch; the test exercised nothing"
         );
         assert_eq!(
             outcome.succeeded, 0,
@@ -834,8 +819,8 @@ mod tests {
         assert_eq!(usize::try_from(outcome.failed).unwrap(), total);
         let err = outcome.result.expect_err("the batch is unconfirmed");
         assert!(
-            matches!(&err, ShoveError::Connection(msg) if msg.contains("unconfirmed")),
-            "got {err:?}"
+            matches!(&err, ShoveError::Connection(msg) if msg == UNCONFIRMED),
+            "the generation check reports it, got {err:?}"
         );
     }
 }

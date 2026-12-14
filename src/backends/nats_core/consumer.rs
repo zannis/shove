@@ -1577,36 +1577,66 @@ mod tests {
     #[tokio::test]
     async fn dead_letter_submission_and_flush_share_one_deadline() {
         use bytes::Bytes;
+        use std::sync::atomic::AtomicUsize;
 
         #[cfg(feature = "metrics")]
         use crate::backends::nats_core::test_support::totals::{discarded, install};
-        use crate::backends::nats_core::test_support::{next, start_server, subscribe};
+        use crate::backends::nats_core::test_support::{Relay, next, start_server, subscribe};
 
-        /// Queues enough 4 KiB publishes to fill the client's command
-        /// channel, its write buffer and the socket's.
-        fn fill(client: &NatsCoreClient, n: usize) -> Vec<JoinHandle<()>> {
-            let payload = Bytes::from(vec![b'x'; 4096]);
+        const FILL: &str = "fill";
+
+        static FILLER: [u8; 4096] = [b'x'; 4096];
+
+        fn filler() -> Bytes {
+            Bytes::from_static(&FILLER)
+        }
+
+        /// Spawns `n` 4 KiB publishes; `queued` counts those that have
+        /// reached the client's command channel or wait for room in it.
+        fn fill(
+            client: &NatsCoreClient,
+            n: usize,
+            queued: &Arc<AtomicUsize>,
+        ) -> Vec<JoinHandle<()>> {
             (0..n)
                 .map(|_| {
-                    let (raw, payload) = (client.inner().clone(), payload.clone());
+                    let (raw, queued) = (client.inner().clone(), Arc::clone(queued));
                     tokio::spawn(async move {
-                        let _ = raw.publish("fill", payload).await;
+                        let publish = raw.publish(FILL, filler());
+                        queued.fetch_add(1, Ordering::AcqRel);
+                        let _ = publish.await;
                     })
                 })
                 .collect()
         }
 
-        // Covers a slow enqueue followed by a stalled flush; the paused broker keeps the TCP connection open.
+        // Covers a slow enqueue followed by a stalled flush; the held relay keeps the TCP connection open.
         #[cfg(feature = "metrics")]
         let totals = install();
         let bound = Duration::from_secs(4);
         let release = Duration::from_secs(2);
         let server = start_server().await;
+        let relay = Relay::start(&server.url).await;
         let (_raw, mut sub) = subscribe(&server.url, "core-con-dlq-dlq").await;
-        let client = connect(&server.url).await;
-        server.container.pause().await.expect("pause the server");
-        let mut fillers = fill(&client, 6_000);
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        let client = connect(&relay.url).await;
+        relay.hold();
+        // Fills the command channel: a publish that cannot finish proves it is full.
+        let deadline = Instant::now() + TIMEOUT;
+        while tokio::time::timeout(
+            Duration::from_millis(250),
+            client.inner().publish(FILL, filler()),
+        )
+        .await
+        .is_ok()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the command channel never filled"
+            );
+        }
+        let trailing = Arc::new(AtomicUsize::new(0));
+        // 20 MB behind the dead letter, well past every buffer between the client and the held relay.
+        let trailers = 5_000;
 
         let dead_letters = DeadLetters {
             client: &client,
@@ -1626,20 +1656,23 @@ mod tests {
         let pending = metrics::record_terminal("core-con-dlq", None, FailReason::Rejected, true);
         let mut guard = DiscardGuard::new("core-con-dlq".into(), None, FailReason::Timeout);
         let start = Instant::now();
-        let ((), ()) = tokio::join!(
+        let ((), fillers) = tokio::join!(
             dead_letters.dead_letter(&msg, "rejected", pending, &mut guard),
             async {
-                // Queued behind the dead letter, so its flush waits behind them.
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                fillers.extend(fill(&client, 60_000));
+                // join! polls the dead letter first, so these queue behind it and its flush waits behind them.
+                let fillers = fill(&client, trailers, &trailing);
+                while trailing.load(Ordering::Acquire) < trailers {
+                    assert!(
+                        Instant::now() < start + release,
+                        "the trailing fillers were not queued before the release"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
                 tokio::time::sleep_until(start + release).await;
-                server
-                    .container
-                    .unpause()
-                    .await
-                    .expect("unpause the server");
+                // Holds again once the dead letter is through, so the fillers behind it stall the flush.
+                relay.release_until(b"core-con-dlq-dlq");
                 let _ = next(&mut sub).await;
-                server.container.pause().await.expect("pause the server");
+                fillers
             }
         );
         let elapsed = start.elapsed();
@@ -1661,7 +1694,6 @@ mod tests {
         for f in fillers {
             f.abort();
         }
-        let _ = server.container.unpause().await;
     }
 
     #[cfg(feature = "metrics")]
