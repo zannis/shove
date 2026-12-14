@@ -16,7 +16,8 @@ use crate::topic::Topic;
 use super::client::NatsCoreClient;
 use super::topology::validate_core_topology;
 
-// async-nats 0.52's default request timeout (`options.rs:116`).
+// Bounds submission and flush together. async-nats 0.52's default request
+// timeout (`options.rs:116`).
 pub(super) const PUBLISH_FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
 
 const UNCONFIRMED: &str =
@@ -30,8 +31,9 @@ const UNCONFIRMED: &str =
 /// server: under write backpressure it can still sit in the client's write
 /// buffer, and if the connection drops first it is lost. A message published
 /// while no consumer is subscribed is dropped by the server and still returns
-/// `Ok`. A reconnect, a flush failure or a flush that does not return within
-/// 10 s, as while the server is down, is reported as an unconfirmed error.
+/// `Ok`. A reconnect, a flush failure, or a submission and flush that do not
+/// finish together within 10 s, as while the server is down, is reported as an
+/// unconfirmed error.
 /// Nothing is retried.
 #[derive(Clone)]
 pub struct NatsCorePublisher {
@@ -54,14 +56,41 @@ impl NatsCorePublisher {
         }
     }
 
-    /// Flushes the connection, bounded by `flush_timeout`.
-    async fn flush(&self) -> Result<()> {
-        match tokio::time::timeout(self.flush_timeout, self.client.inner().flush()).await {
+    /// Flushes the connection, bounded by `deadline`.
+    async fn flush(&self, deadline: tokio::time::Instant) -> Result<()> {
+        match tokio::time::timeout_at(deadline, self.client.inner().flush()).await {
             Ok(flushed) => flushed.map_err(flush_error),
             Err(_) => Err(ShoveError::Connection(format!(
                 "publish unconfirmed: the flush timed out after {:?}",
                 self.flush_timeout
             ))),
+        }
+    }
+
+    /// Submits one message, bounded by `deadline`. async-nats stops draining
+    /// its command channel while it reconnects, so a full channel would wait
+    /// forever.
+    async fn submit(
+        &self,
+        deadline: tokio::time::Instant,
+        prepared: Prepared,
+    ) -> std::result::Result<(), SubmitError> {
+        let submitted = tokio::time::timeout_at(
+            deadline,
+            self.client.inner().publish_with_headers(
+                prepared.subject,
+                prepared.headers,
+                prepared.payload,
+            ),
+        )
+        .await;
+        match submitted {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(SubmitError::Refused(e)),
+            Err(_) => Err(SubmitError::TimedOut(ShoveError::Connection(format!(
+                "publish unconfirmed: submission timed out after {:?}, the client could not accept it in time",
+                self.flush_timeout
+            )))),
         }
     }
 
@@ -90,13 +119,12 @@ impl NatsCorePublisher {
     }
 
     async fn publish_one(&self, prepared: Prepared) -> Result<()> {
-        let client = self.client.inner();
         let before = self.generation();
-        client
-            .publish_with_headers(prepared.subject, prepared.headers, prepared.payload)
+        let deadline = tokio::time::Instant::now() + self.flush_timeout;
+        self.submit(deadline, prepared)
             .await
-            .map_err(publish_error)?;
-        self.flush().await?;
+            .map_err(SubmitError::into_shove)?;
+        self.flush(deadline).await?;
         if self.generation() != before {
             return Err(ShoveError::Connection(UNCONFIRMED.into()));
         }
@@ -128,7 +156,8 @@ impl NatsCorePublisher {
     /// once the client accepted it and the final flush returned on the
     /// connection it was submitted on; it is not known to have reached the
     /// socket. On a reconnect, flush failure or flush timeout it is
-    /// `unattempted`.
+    /// `unattempted`. One 10 s deadline covers every submission and the final
+    /// flush: a submission that times out stops the batch like a send failure.
     pub(crate) async fn publish_batch_report<T: Topic>(
         &self,
         messages: &[T::Message],
@@ -145,8 +174,8 @@ impl NatsCorePublisher {
             Ok(p) => p,
             Err(e) => return BatchReport::wholly_unattempted(total, e),
         };
-        let client = self.client.inner();
         let before = self.generation();
+        let deadline = tokio::time::Instant::now() + self.flush_timeout;
         let mut failed: Vec<usize> = Vec::new();
         let mut submitted: Vec<usize> = Vec::new();
         let mut unattempted: Vec<usize> = Vec::new();
@@ -154,18 +183,21 @@ impl NatsCorePublisher {
         let mut send_broke = false;
 
         for (i, prepared) in prepared.into_iter().enumerate() {
-            match client
-                .publish_with_headers(prepared.subject, prepared.headers, prepared.payload)
-                .await
-            {
+            match self.submit(deadline, prepared).await {
                 Ok(()) => submitted.push(i),
-                Err(e) if e.kind() == PublishErrorKind::Send => {
+                Err(SubmitError::TimedOut(e)) => {
+                    first_err = Some(e);
+                    unattempted.extend(i..total);
+                    send_broke = true;
+                    break;
+                }
+                Err(SubmitError::Refused(e)) if e.kind() == PublishErrorKind::Send => {
                     first_err = Some(publish_error(e));
                     unattempted.extend(i..total);
                     send_broke = true;
                     break;
                 }
-                Err(e) => {
+                Err(SubmitError::Refused(e)) => {
                     failed.push(i);
                     first_err.get_or_insert(publish_error(e));
                 }
@@ -173,7 +205,7 @@ impl NatsCorePublisher {
         }
 
         if !submitted.is_empty() {
-            let unconfirmed = match self.flush().await {
+            let unconfirmed = match self.flush(deadline).await {
                 Err(e) => Some(e),
                 Ok(()) if self.generation() != before => {
                     Some(ShoveError::Connection(UNCONFIRMED.into()))
@@ -192,6 +224,20 @@ impl NatsCorePublisher {
         match first_err {
             None => BatchReport::all_succeeded(),
             err => BatchReport::sparse(failed, unattempted, err),
+        }
+    }
+}
+
+enum SubmitError {
+    Refused(PublishError),
+    TimedOut(ShoveError),
+}
+
+impl SubmitError {
+    fn into_shove(self) -> ShoveError {
+        match self {
+            Self::Refused(e) => publish_error(e),
+            Self::TimedOut(e) => e,
         }
     }
 }
@@ -483,6 +529,59 @@ mod tests {
             matches!(&err, ShoveError::Connection(msg) if msg.contains("timed out")),
             "got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn publish_returns_within_the_bound_when_the_client_cannot_accept_it() {
+        use crate::backends::nats_core::test_support::fill_command_channel_during_outage;
+
+        let server = start_server().await;
+        let client = connect(&server.url).await;
+        let fillers = fill_command_channel_during_outage(&server, &client).await;
+        let mut publisher = NatsCorePublisher::new(client);
+        publisher.flush_timeout = Duration::from_secs(1);
+
+        let result = tokio::time::timeout(
+            publisher.flush_timeout + Duration::from_secs(1),
+            publisher.publish::<Plain>(&b"x".to_vec()),
+        )
+        .await
+        .expect("the publish returns within the bound");
+        let err = result.expect_err("a publish the client cannot accept is unconfirmed");
+        assert!(matches!(&err, ShoveError::Connection(_)), "got {err:?}");
+        for f in fillers {
+            f.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn publish_batch_returns_within_the_bound_when_the_client_cannot_accept_it() {
+        use crate::backends::nats_core::test_support::fill_command_channel_during_outage;
+
+        let server = start_server().await;
+        let client = connect(&server.url).await;
+        let oversize = vec![b'x'; max_payload(&client) + 1];
+        let fillers = fill_command_channel_during_outage(&server, &client).await;
+        let mut publisher = NatsCorePublisher::new(client);
+        publisher.flush_timeout = Duration::from_secs(1);
+
+        let report = tokio::time::timeout(
+            publisher.flush_timeout + Duration::from_secs(1),
+            publisher.publish_batch_report::<Plain>(&[oversize, b"1".to_vec(), b"2".to_vec()]),
+        )
+        .await
+        .expect("the batch returns within the bound");
+
+        assert_eq!(sorted(report.failed_indices()), [0]);
+        assert_eq!(sorted(report.unattempted_indices()), [1, 2]);
+        assert!(
+            matches!(report.first_err(), Some(ShoveError::Connection(msg)) if msg.contains("timed out")),
+            "got {:?}",
+            report.first_err()
+        );
+        for f in fillers {
+            f.abort();
+        }
     }
 
     fn sorted(indices: &[usize]) -> Vec<usize> {

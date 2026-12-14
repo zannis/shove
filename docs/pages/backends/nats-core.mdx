@@ -32,7 +32,7 @@ let broker = Broker::<NatsCore>::new(NatsCoreConfig::new("nats://localhost:4222"
 Delivery is at most once.
 
 - **A publish with no subscriber returns `Ok` and the message is gone.** That is how core NATS works, not an error.
-- **`publish` returning `Ok` means the client accepted the message for transmission on the connection it was submitted on.** It does not mean the message reached the socket or the server: under write backpressure it can still sit in the client's write buffer, and if the connection drops first it is lost. A reconnect, a flush failure or a flush timeout is reported as unconfirmed. There is no server confirmation and no de-duplication. Every flush is bounded at 10 s.
+- **`publish` returning `Ok` means the client accepted the message for transmission on the connection it was submitted on.** It does not mean the message reached the socket or the server: under write backpressure it can still sit in the client's write buffer, and if the connection drops first it is lost. A reconnect, a flush failure or a flush timeout is reported as unconfirmed. There is no server confirmation and no de-duplication. Submission and flush together are bounded at 10 s: a client that cannot accept the message in time, as when its queue is full during an outage, reports it unconfirmed.
 - **A reconnect detected mid-publish returns `ShoveError::Connection`**, as unconfirmed: the message may or may not have been delivered.
 - **A batch that fails during preparation** (encoding, or building headers) fails as a whole and is reported as unattempted.
 - **Subscriptions start at the tail.** A subscriber sees only messages published after the server installed its subscription.
@@ -93,9 +93,9 @@ See [Retries, Hold Queues & DLQs](/guides/retries) for the model.
 
 ## Dead letters
 
-`Reject` publishes the message to the DLQ subject, `QueueTopology::dlq()`. The copy is handed to the client and flushed, bounded at 10 s, with no server confirmation and no guarantee it reached the socket. A topic with no DLQ drops the message, counted as discarded at once. For a DLQ copy, the discard counter works like this:
+`Reject` publishes the message to the DLQ subject, `QueueTopology::dlq()`. The copy is handed to the client and flushed, with submission and flush together bounded at 10 s, with no server confirmation and no guarantee it reached the socket. A topic with no DLQ drops the message, counted as discarded at once. For a DLQ copy, the discard counter works like this:
 
-- refused before it was enqueued: counted as discarded;
+- refused, or not accepted by the client within the bound, before it was enqueued: counted as discarded;
 - enqueued: not counted, whether or not the flush succeeds.
 
 `NatsCoreConsumer::run_dlq` reads only the dead letters published while it runs, because core NATS keeps none for later. Every `run_dlq` consumer of a topic joins one queue group on the DLQ subject, so with several processes each dead letter reaches `handle_dead` in exactly one of them.

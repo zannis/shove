@@ -624,7 +624,8 @@ impl DeadLetters<'_> {
     /// Publishes `msg` to the topology's DLQ subject with its headers and the
     /// death headers, and settles `pending` and `guard`. Core NATS keeps no
     /// original, so a copy refused before it was enqueued is a loss,
-    /// `confirm_lost`. An enqueued copy may still reach the DLQ, so it
+    /// `confirm_lost`, and so is one the client did not accept within
+    /// `flush_timeout`. An enqueued copy may still reach the DLQ, so it
     /// `survived` whatever the flush that follows reports. With no DLQ the
     /// message is dropped and `pending` confirmed.
     pub(super) async fn dead_letter(
@@ -651,14 +652,29 @@ impl DeadLetters<'_> {
             }
         };
         let inner = self.client.inner();
-        if let Err(e) = inner
-            .publish_with_headers(dlq.to_string(), headers, msg.payload.clone())
-            .await
-        {
-            tracing::error!(error = %e, kind = ?e.kind(), queue, dlq, "dead letter refused, message lost");
-            pending.confirm_lost();
-            guard.disarm();
-            return;
+        let enqueue = tokio::time::timeout(
+            self.flush_timeout,
+            inner.publish_with_headers(dlq.to_string(), headers, msg.payload.clone()),
+        )
+        .await;
+        match enqueue {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::error!(error = %e, kind = ?e.kind(), queue, dlq, "dead letter refused, message lost");
+                pending.confirm_lost();
+                guard.disarm();
+                return;
+            }
+            Err(_) => {
+                tracing::error!(
+                    queue,
+                    dlq,
+                    "dead letter not accepted by the client in time, message lost"
+                );
+                pending.confirm_lost();
+                guard.disarm();
+                return;
+            }
         }
         pending.survived();
         guard.disarm();
@@ -2007,6 +2023,58 @@ mod tests {
             assert!(ended.expect_err("the task was aborted").is_cancelled());
             tokio::time::sleep(QUIET).await;
             assert_eq!(discarded(&totals), 0, "the shutdown counts nothing more");
+        }
+
+        #[tokio::test]
+        async fn dead_letter_enqueue_timeout_counts_one_discard() {
+            use crate::backends::nats_core::test_support::fill_command_channel_during_outage;
+
+            let totals = install();
+            let server = start_server().await;
+            let client = connect(&server.url).await;
+            let (raw, _) = subscribe(&server.url, "unused").await;
+            let gate = Arc::new(Semaphore::new(0));
+            let handler = Probe::gated(&gate, Outcome::Reject);
+            let (mut opts, _token) = options();
+            opts.handler_timeout = None;
+            let mut consumer = NatsCoreConsumer::new(client.clone());
+            consumer.dlq_flush_timeout = Duration::from_secs(1);
+            let flush_timeout = consumer.dlq_flush_timeout;
+            let run = spawn_consumer::<DlqTopic>(consumer, handler.clone(), opts);
+            wait_ready(&raw, "core-con-dlq", &[&handler]).await;
+
+            publish_raw(&raw, "core-con-dlq", b"dead").await;
+            wait_until("the handler holds the message", || {
+                handler.call_count() >= 1
+            })
+            .await;
+            let fillers = fill_command_channel_during_outage(&server, &client).await;
+            gate.add_permits(1);
+            wait_until("the reject is recorded", || {
+                counter(
+                    &totals,
+                    "shove_messages_failed_total",
+                    &[("reason", "rejected")],
+                ) == 1
+            })
+            .await;
+            wait_until("the dead letter times out as lost", || {
+                discarded(&totals) == 1
+            })
+            .await;
+            tokio::time::sleep(flush_timeout + QUIET).await;
+            assert_eq!(discarded(&totals), 1, "exactly one discard for the message");
+
+            run.abort();
+            let ended = tokio::time::timeout(TIMEOUT, run)
+                .await
+                .expect("the abort completes in time");
+            assert!(ended.expect_err("the task was aborted").is_cancelled());
+            tokio::time::sleep(QUIET).await;
+            assert_eq!(discarded(&totals), 1, "the shutdown counts nothing more");
+            for f in fillers {
+                f.abort();
+            }
         }
 
         #[tokio::test]
