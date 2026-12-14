@@ -537,13 +537,8 @@ impl DeadLetters<'_> {
             .await;
     }
 
-    /// Publishes `msg` to the topology's DLQ subject with its headers and the
-    /// death headers, and settles `pending` and `guard`. Core NATS keeps no
-    /// original, so a copy refused before it was enqueued is a loss,
-    /// `confirm_lost`, and so is one the client did not accept within
-    /// `flush_timeout`. An enqueued copy may still reach the DLQ, so it
-    /// `survived` whatever the flush that follows reports. With no DLQ the
-    /// message is dropped and `pending` confirmed.
+    /// Dead-letters `msg` through [`Self::enqueue`] and [`Self::flush`],
+    /// under one `flush_timeout` deadline.
     pub(super) async fn dead_letter(
         &self,
         msg: &Message,
@@ -551,12 +546,39 @@ impl DeadLetters<'_> {
         pending: PendingDiscard,
         guard: &mut DiscardGuard,
     ) {
+        let deadline = self.deadline();
+        if self.enqueue(msg, reason, pending, guard, deadline).await {
+            self.flush(deadline).await;
+        }
+    }
+
+    /// The deadline one dead letter, or one batch of them, settles within.
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        Instant::now().checked_add(self.flush_timeout)
+    }
+
+    /// Enqueues `msg` on the topology's DLQ subject with its headers and the
+    /// death headers, and settles `pending` and `guard`; `true` when a copy
+    /// was enqueued and so is owed a [`Self::flush`]. Core NATS keeps no
+    /// original, so a copy refused before it was enqueued is a loss,
+    /// `confirm_lost`, and so is one the client did not accept by `deadline`.
+    /// An enqueued copy may still reach the DLQ, so it `survived` whatever
+    /// the flush that follows reports. With no DLQ the message is dropped
+    /// and `pending` confirmed.
+    pub(super) async fn enqueue(
+        &self,
+        msg: &Message,
+        reason: &str,
+        pending: PendingDiscard,
+        guard: &mut DiscardGuard,
+        deadline: Option<Instant>,
+    ) -> bool {
         let queue = self.topology.queue();
         let Some(dlq) = self.topology.dlq() else {
             tracing::warn!(queue, reason, "no DLQ configured, message discarded");
             pending.confirm();
             guard.disarm();
-            return;
+            return false;
         };
         let headers = match dead_letter_headers(queue, msg, reason) {
             Ok(headers) => headers,
@@ -564,34 +586,43 @@ impl DeadLetters<'_> {
                 tracing::error!(error = %e, queue, dlq, "cannot build the dead letter, message lost");
                 pending.confirm_lost();
                 guard.disarm();
-                return;
+                return false;
             }
         };
-        let inner = self.client.inner();
-        let deadline = Instant::now().checked_add(self.flush_timeout);
-        let enqueue = inner.publish_with_headers(dlq.to_string(), headers, msg.payload.clone());
-        match before(deadline, enqueue).await {
+        let enqueue =
+            self.client
+                .inner()
+                .publish_with_headers(dlq.to_string(), headers, msg.payload.clone());
+        let enqueued = match before(deadline, enqueue).await {
             Some(Ok(())) => {
                 pending.survived();
-                guard.disarm();
+                true
             }
-            failure => {
-                match failure {
-                    Some(Err(e)) => {
-                        tracing::error!(error = %e, queue, dlq, "dead letter refused, message lost")
-                    }
-                    _ => tracing::error!(
-                        queue,
-                        dlq,
-                        "dead letter not accepted by the client in time, message lost"
-                    ),
-                }
+            Some(Err(e)) => {
+                tracing::error!(error = %e, queue, dlq, "dead letter refused, message lost");
                 pending.confirm_lost();
-                guard.disarm();
-                return;
+                false
             }
-        }
-        match before(deadline, inner.flush()).await {
+            None => {
+                tracing::error!(
+                    queue,
+                    dlq,
+                    "dead letter not accepted by the client in time, message lost"
+                );
+                pending.confirm_lost();
+                false
+            }
+        };
+        guard.disarm();
+        enqueued
+    }
+
+    /// Flushes the dead letters enqueued so far, by `deadline`. The result
+    /// only feeds a log: every enqueued copy is already settled.
+    pub(super) async fn flush(&self, deadline: Option<Instant>) {
+        let queue = self.topology.queue();
+        let dlq = self.topology.dlq();
+        match before(deadline, self.client.inner().flush()).await {
             Some(Ok(())) => {}
             Some(Err(e)) => {
                 tracing::warn!(error = %e, queue, dlq, "dead letter unconfirmed, flush failed")
