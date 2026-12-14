@@ -454,6 +454,26 @@ pub(crate) fn record_discarded(topic: &str, group: Option<&str>, reason: FailRea
 #[allow(dead_code)] // Callers gated behind backend features.
 pub(crate) fn record_discarded(_: &str, _: Option<&str>, _: FailReason) {}
 
+/// `record_discarded` for `count` messages at once.
+#[cfg(feature = "metrics")]
+#[allow(dead_code)] // Callers gated behind backend features.
+pub(crate) fn record_discarded_n(topic: &str, group: Option<&str>, reason: FailReason, count: u64) {
+    if count == 0 {
+        return;
+    }
+    ::metrics::counter!(
+        names().messages_discarded_total.as_str(),
+        "topic" => topic.to_string(),
+        "consumer_group" => group_label(group).to_string(),
+        "reason" => reason.as_label(),
+    )
+    .increment(count);
+}
+
+#[cfg(not(feature = "metrics"))]
+#[allow(dead_code)] // Callers gated behind backend features.
+pub(crate) fn record_discarded_n(_: &str, _: Option<&str>, _: FailReason, _: u64) {}
+
 /// Record a message being retired by a *terminal outcome* — retry-budget
 /// exhaustion or an explicit [`Outcome::Reject`] — and return the pending
 /// `messages_discarded_total` increment for the caller to [confirm] once the

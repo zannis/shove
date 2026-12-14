@@ -95,17 +95,20 @@ impl DrainingSubscriber {
         let Some(mut inner) = self.inner.take() else {
             return;
         };
+        let mut drained = 0u64;
         for _ in 0..self.budget {
             // `unconstrained`: Tokio's coop budget would report `Pending` with messages left.
             match tokio::task::coop::unconstrained(inner.next()).now_or_never() {
-                Some(Some(_)) => metrics::record_discarded(
-                    &self.topic,
-                    self.group.as_deref(),
-                    FailReason::Timeout,
-                ),
+                Some(Some(_)) => drained = drained.saturating_add(1),
                 Some(None) | None => break,
             }
         }
+        metrics::record_discarded_n(
+            &self.topic,
+            self.group.as_deref(),
+            FailReason::Timeout,
+            drained,
+        );
     }
 }
 
