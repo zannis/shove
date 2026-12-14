@@ -446,6 +446,7 @@ pub(crate) struct CoreConnection {
     pub(crate) client: async_nats::Client,
     pub(crate) shutdown_token: CancellationToken,
     /// Changes each time the client connects, its first connection included.
+    #[cfg_attr(not(feature = "nats"), allow(dead_code))]
     pub(crate) connected: watch::Receiver<()>,
 }
 
@@ -554,6 +555,7 @@ where
 }
 
 /// Whether the client currently holds a server connection.
+#[cfg_attr(not(feature = "nats"), allow(dead_code))]
 pub(crate) fn is_connected_core(conn: &CoreConnection) -> bool {
     matches!(conn.client.connection_state(), State::Connected)
 }

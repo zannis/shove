@@ -1,7 +1,7 @@
-pub(super) use crate::backends::nats_common::headers::{RETRY_COUNT_HEADER, SEQUENCE_KEY_HEADER};
-pub(super) const DEATH_REASON_HEADER: &str = "Shove-Death-Reason";
-pub(super) const ORIGINAL_QUEUE_HEADER: &str = "Shove-Original-Queue";
-pub(super) const DEATH_COUNT_HEADER: &str = "Shove-Death-Count";
+pub(super) use crate::backends::nats_common::headers::{
+    DEATH_COUNT_HEADER, DEATH_REASON_HEADER, ORIGINAL_QUEUE_HEADER, RETRY_COUNT_HEADER,
+    SEQUENCE_KEY_HEADER,
+};
 /// The delivery a retry copy or dead letter was made from, as
 /// `{stream}.{consumer}.{stream_sequence}`. A duplicate PubAck for a copy is
 /// trusted only when the message stored under the copy's id carries the same

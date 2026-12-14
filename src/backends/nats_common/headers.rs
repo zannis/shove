@@ -7,6 +7,9 @@ use async_nats::header::{HeaderName, HeaderValue};
 use crate::error::{Result, ShoveError};
 
 pub(crate) const RETRY_COUNT_HEADER: &str = "Shove-Retry-Count";
+pub(crate) const DEATH_REASON_HEADER: &str = "Shove-Death-Reason";
+pub(crate) const ORIGINAL_QUEUE_HEADER: &str = "Shove-Original-Queue";
+pub(crate) const DEATH_COUNT_HEADER: &str = "Shove-Death-Count";
 /// Sequence key of a message on a sequenced topic.
 ///
 /// The shard is already encoded in the subject (`{queue}.shard.{n}`), but a

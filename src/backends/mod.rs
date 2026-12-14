@@ -11,10 +11,6 @@ pub mod sns;
 pub mod nats;
 
 #[cfg(any(feature = "nats", feature = "nats-core"))]
-#[cfg_attr(
-    all(feature = "nats-core", not(feature = "nats")),
-    allow(dead_code, unused_imports)
-)]
 pub(crate) mod nats_common;
 
 #[cfg(feature = "nats-core")]

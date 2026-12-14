@@ -17,7 +17,7 @@ use super::client::NatsCoreClient;
 use super::topology::validate_core_topology;
 
 // async-nats 0.52's default request timeout (`options.rs:116`).
-const PUBLISH_FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const PUBLISH_FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
 
 const UNCONFIRMED: &str =
     "publish unconfirmed: the NATS connection was replaced before the flush completed";
@@ -235,20 +235,18 @@ mod tests {
 
     use async_nats::connection::State;
     use async_nats::header::NATS_MESSAGE_ID;
-    use futures_util::StreamExt;
+    use testcontainers::ImageExt;
     use testcontainers::core::ContainerPort;
     use testcontainers::runners::AsyncRunner;
-    use testcontainers::{ContainerAsync, ImageExt};
     use testcontainers_modules::nats::{Nats as NatsContainer, NatsServerCmd};
 
     use super::*;
-    use crate::backends::nats_core::NatsCoreConfig;
+    use crate::backends::nats_core::test_support::{
+        TIMEOUT, assert_nothing_more, connect, next, start_server, sub_on, subscribe,
+    };
     use crate::codec::RawBytesCodec;
     use crate::topology::{SequenceFailure, TopologyBuilder};
     use crate::{SequencedTopic, define_sequenced_topic, define_topic};
-
-    const QUIET: Duration = Duration::from_millis(300);
-    const TIMEOUT: Duration = Duration::from_secs(30);
 
     define_topic!(
         Plain,
@@ -307,55 +305,6 @@ mod tests {
             .build(),
         codec = RawBytesCodec
     );
-
-    struct Server {
-        _container: ContainerAsync<NatsContainer>,
-        url: String,
-    }
-
-    async fn start_server() -> Server {
-        let container = NatsContainer::default()
-            .with_cmd(&NatsServerCmd::default())
-            .start()
-            .await
-            .expect("start NATS container");
-        let host = container.get_host().await.expect("get host");
-        let port = container
-            .get_host_port_ipv4(4222)
-            .await
-            .expect("get NATS port");
-        Server {
-            _container: container,
-            url: format!("nats://{host}:{port}"),
-        }
-    }
-
-    async fn connect(url: &str) -> NatsCoreClient {
-        NatsCoreClient::connect_with_retry(&NatsCoreConfig::new(url), 10)
-            .await
-            .expect("connect to NATS")
-    }
-
-    /// A raw subscriber, registered with the server before this returns.
-    async fn subscribe(url: &str, subject: &str) -> (async_nats::Client, async_nats::Subscriber) {
-        let raw = async_nats::connect(url).await.expect("raw connect");
-        let sub = raw.subscribe(subject.to_string()).await.expect("subscribe");
-        raw.flush().await.expect("flush the subscription");
-        (raw, sub)
-    }
-
-    async fn next(sub: &mut async_nats::Subscriber) -> async_nats::Message {
-        tokio::time::timeout(TIMEOUT, sub.next())
-            .await
-            .expect("a message arrives in time")
-            .expect("the subscription is open")
-    }
-
-    async fn assert_nothing_more(sub: &mut async_nats::Subscriber) {
-        if let Ok(Some(msg)) = tokio::time::timeout(QUIET, sub.next()).await {
-            panic!("unexpected message on {}: {:?}", msg.subject, msg.payload);
-        }
-    }
 
     fn max_payload(client: &NatsCoreClient) -> usize {
         client.inner().server_info().max_payload
@@ -512,7 +461,7 @@ mod tests {
     async fn publish_while_the_server_is_down_returns_within_the_flush_timeout() {
         let server = start_server().await;
         let client = connect(&server.url).await;
-        server._container.stop().await.expect("stop the server");
+        server.container.stop().await.expect("stop the server");
         wait_disconnected(&client).await;
         let mut publisher = NatsCorePublisher::new(client);
         publisher.flush_timeout = Duration::from_secs(1);
@@ -555,7 +504,7 @@ mod tests {
         let server = start_server().await;
         let client = connect(&server.url).await;
         let oversize = vec![b'x'; max_payload(&client) + 1];
-        server._container.stop().await.expect("stop the server");
+        server.container.stop().await.expect("stop the server");
         wait_disconnected(&client).await;
         let mut publisher = NatsCorePublisher::new(client);
         publisher.flush_timeout = Duration::from_secs(1);
@@ -617,12 +566,6 @@ mod tests {
             unattempted, expected,
             "the prefix and the rest are unattempted"
         );
-    }
-
-    async fn sub_on(raw: &async_nats::Client, subject: &str) -> async_nats::Subscriber {
-        let sub = raw.subscribe(subject.to_string()).await.expect("subscribe");
-        raw.flush().await.expect("flush the subscription");
-        sub
     }
 
     /// A free host port, for a container whose port must survive a restart.
