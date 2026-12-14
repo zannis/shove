@@ -7964,6 +7964,60 @@ async fn sequenced_shutdown_during_the_last_attempt_dead_letters_its_retry() {
     ctx.cleanup().await;
 }
 
+/// Under `FailAll`, a retry that spends the budget during shutdown poisons its
+/// key: the messages buffered behind it are dead-lettered, not requeued.
+#[tokio::test]
+async fn sequenced_shutdown_exhaustion_under_failall_dead_letters_the_buffered_messages() {
+    let ctx = TestContext::new().await;
+    let client = RabbitMqClient::connect(&ctx.rmq_config()).await.unwrap();
+    let b = ctx.broker_from(client.clone());
+    b.topology()
+        .declare::<InPlaceFailAllOrders>()
+        .await
+        .unwrap();
+    let publisher = b.publisher().await.unwrap();
+    let handler = always_retry().busy_for(Duration::from_secs(1));
+
+    let dlq = spawn_in_place_dlq::<InPlaceFailAllOrders>(&client, &handler);
+    let first_shutdown = CancellationToken::new();
+    let first = spawn_in_place_consumer::<InPlaceFailAllOrders>(
+        &client,
+        &handler,
+        first_shutdown.clone(),
+        0,
+    );
+    publish_order::<InPlaceFailAllOrders>(&publisher, "ACC-POISON", 1).await;
+    handler.wait_handled(1, 30).await;
+    publish_order::<InPlaceFailAllOrders>(&publisher, "ACC-POISON", 2).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    first_shutdown.cancel();
+    first.await.unwrap().unwrap();
+
+    let second_shutdown = CancellationToken::new();
+    let second = spawn_in_place_consumer::<InPlaceFailAllOrders>(
+        &client,
+        &handler,
+        second_shutdown.clone(),
+        0,
+    );
+    handler.wait_dead(2, 30).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        handler.order(),
+        vec![1],
+        "nothing behind the poisoned key ran"
+    );
+    let mut dead = handler.dead();
+    dead.sort_unstable();
+    assert_eq!(dead, vec![1, 2]);
+
+    second_shutdown.cancel();
+    second.await.unwrap().unwrap();
+    dlq.abort();
+    client.shutdown().await;
+    ctx.cleanup().await;
+}
+
 /// A copy parked in a shard hold queue by the released version carries only the
 /// retry count and message id. It returns with the shard queue's name as routing
 /// key, is handled under the key its payload yields, and any further retry waits

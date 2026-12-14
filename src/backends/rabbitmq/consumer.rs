@@ -919,6 +919,23 @@ impl RabbitMqConsumer {
                             )
                             .await
                             .ok();
+                            // A failed settlement closed the channel: everything
+                            // stays un-acked and is redelivered in order.
+                            if on_failure == SequenceFailure::FailAll && publisher.is_open() {
+                                poisoned_keys.insert(key.clone());
+                                // Cascade: intentionally not counted — see `metrics::FailReason`.
+                                for pd in pending_deliveries.remove(&key).into_iter().flatten() {
+                                    router::route_reject_cascade(
+                                        &pd.delivery,
+                                        topology,
+                                        &publisher,
+                                        group.as_deref(),
+                                        reason,
+                                    )
+                                    .await
+                                    .ok();
+                                }
+                            }
                         }
                     }
                     // Closing while the consumer is still registered makes the
