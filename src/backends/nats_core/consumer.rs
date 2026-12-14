@@ -11,7 +11,7 @@ use tokio::time::Instant;
 use crate::backend::{ConsumerImpl, ConsumerOptionsInner};
 use crate::backends::nats_common::headers::{
     DEATH_COUNT_HEADER, DEATH_REASON_HEADER, ORIGINAL_QUEUE_HEADER, RETRY_COUNT_HEADER,
-    extract_string_headers, get_retry_count, header_value,
+    extract_string_headers, get_retry_count, header_str, header_u32, header_value,
 };
 use crate::backends::nats_common::invoke::{Guarded, guarded, invoke_handler};
 use crate::consumer::validate_message_size;
@@ -618,19 +618,6 @@ fn dead_letter_headers(queue: &str, msg: &Message, reason: &str) -> Result<Heade
         HeaderValue::from(deaths.saturating_add(1)),
     );
     Ok(headers)
-}
-
-fn header_str<'a>(headers: &'a Option<HeaderMap>, name: &str) -> Option<&'a str> {
-    headers
-        .as_ref()
-        .and_then(|h| h.get(name))
-        .map(HeaderValue::as_str)
-}
-
-fn header_u32(headers: &Option<HeaderMap>, name: &str) -> u32 {
-    header_str(headers, name)
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0)
 }
 
 /// Core NATS reports no delivery count, position or timestamp, and never

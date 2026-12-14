@@ -51,13 +51,24 @@ pub(crate) fn extract_string_headers(headers: &Option<HeaderMap>) -> HashMap<Str
     out
 }
 
-/// Reads `Shove-Retry-Count` from headers, defaults to 0.
-pub(crate) fn get_retry_count(headers: &Option<HeaderMap>) -> u32 {
+/// The value of header `name`, if present.
+pub(crate) fn header_str<'a>(headers: &'a Option<HeaderMap>, name: &str) -> Option<&'a str> {
     headers
         .as_ref()
-        .and_then(|hm| hm.get(RETRY_COUNT_HEADER))
-        .and_then(|v| v.as_str().parse::<u32>().ok())
+        .and_then(|h| h.get(name))
+        .map(HeaderValue::as_str)
+}
+
+/// Header `name` as a `u32`; 0 when missing or unparsable.
+pub(crate) fn header_u32(headers: &Option<HeaderMap>, name: &str) -> u32 {
+    header_str(headers, name)
+        .and_then(|v| v.parse().ok())
         .unwrap_or(0)
+}
+
+/// Reads `Shove-Retry-Count` from headers, defaults to 0.
+pub(crate) fn get_retry_count(headers: &Option<HeaderMap>) -> u32 {
+    header_u32(headers, RETRY_COUNT_HEADER)
 }
 
 #[cfg(test)]
