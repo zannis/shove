@@ -70,6 +70,16 @@ impl DrainingSubscriber {
         }
     }
 
+    /// A guard counting one message taken from this subscription as
+    /// discarded unless it is settled.
+    pub(crate) fn discard_guard(&self) -> DiscardGuard {
+        DiscardGuard::new(
+            Arc::clone(&self.topic),
+            self.group.clone(),
+            FailReason::Timeout,
+        )
+    }
+
     /// Unsubscribes, then drains and counts the buffer as `Drop` does.
     pub(crate) async fn unsubscribe(&mut self) -> Result<(), async_nats::UnsubscribeError> {
         let unsubscribed = match self.inner.as_mut() {

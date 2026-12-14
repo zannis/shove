@@ -5,11 +5,9 @@ use std::time::Duration;
 
 use async_nats::header::{HeaderValue, NATS_MESSAGE_ID};
 use async_nats::{HeaderMap, Message};
-use futures_util::StreamExt;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
 
 use crate::backend::{ConsumerImpl, ConsumerOptionsInner};
 use crate::backends::nats_common::headers::{
@@ -17,20 +15,20 @@ use crate::backends::nats_common::headers::{
     extract_string_headers, get_retry_count, header_value,
 };
 use crate::backends::nats_common::invoke::{Guarded, guarded, invoke_handler};
-use crate::backends::nats_common::shutdown::cancelled_by_either;
 use crate::consumer::validate_message_size;
 use crate::error::{Result, ShoveError};
 use crate::handler::MessageHandler;
 use crate::metadata::{DeadMessageMetadata, MessageMetadata};
 use crate::metrics::{self, FailReason, PendingDiscard};
 use crate::outcome::Outcome;
-use crate::routing::{RetryDecision, decide_retry, hold_delay, shutdown_drain_timeout};
+use crate::routing::{RetryDecision, decide_retry, hold_delay};
 use crate::topic::{SequencedTopic, Topic};
 use crate::topology::QueueTopology;
 
 use super::client::NatsCoreClient;
-use super::guards::{DiscardGuard, DrainingSubscriber};
+use super::guards::DiscardGuard;
 use super::publisher::PUBLISH_FLUSH_TIMEOUT;
+use super::session::{Session, Subscription, before, sleep_unless_shut_down};
 use super::topology::validate_core_topology;
 
 /// Consumes over core NATS: at-most-once, with `Retry` and `Defer` carried
@@ -76,29 +74,28 @@ impl NatsCoreConsumer {
         let topology = T::topology();
         let queue = topology.queue();
         check_entry(topology, &options, "NatsCoreConsumer::run")?;
-        let (merged, _forward) =
-            cancelled_by_either(&options.shutdown, &self.client.shutdown_token());
-        options.shutdown = merged;
-
-        let Some(subscriber) =
-            subscribe_unless_shut_down(&self.client, &options.shutdown, queue, Some(queue)).await?
+        let subscription = Subscription {
+            subject: queue,
+            queue_group: Some(queue),
+            topic: queue,
+            group: options.consumer_group.clone(),
+            count_buffered: true,
+        };
+        let Some(mut session) = Session::open(
+            &self.client,
+            &mut options.shutdown,
+            options.handler_timeout,
+            subscription,
+        )
+        .await?
         else {
             return Ok(());
         };
-        let topic: Arc<str> = Arc::from(queue);
-        let group = options.consumer_group.clone();
-        let mut subscriber = DrainingSubscriber::new(
-            subscriber,
-            Arc::clone(&topic),
-            group.clone(),
-            self.client.subscription_capacity(),
-        );
 
         // Zero is lowered to one, as `ConsumerOptions::with_prefetch_count` documents.
         let prefetch = options.prefetch_count.max(1);
         let slots = Arc::new(Semaphore::new(usize::from(prefetch)));
         let shutdown = options.shutdown.clone();
-        let drain_timeout = shutdown_drain_timeout(options.handler_timeout);
         tracing::info!(
             queue,
             prefetch_count = prefetch,
@@ -130,55 +127,45 @@ impl NatsCoreConsumer {
             let next = tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => break Ok(()),
-                next = subscriber.next() => next,
+                next = session.next() => next,
             };
             let Some(msg) = next else {
                 break subscription_ended(&self.client, queue);
             };
-            let guard = DiscardGuard::new(Arc::clone(&topic), group.clone(), FailReason::Timeout);
+            let guard = session.discard_guard();
             tasks.spawn(Arc::clone(&worker).process(msg, slot, guard));
             while let Some(done) = tasks.try_join_next() {
                 log_task_end(done, queue);
             }
         };
 
-        self.shut_down(subscriber, tasks, drain_timeout, queue)
-            .await;
+        self.shut_down(session, tasks, queue).await;
         result
     }
 
     /// Unsubscribes, flushes and waits for the messages in flight, every step
-    /// within one `drain_timeout` deadline. Whatever is still held when a
-    /// step runs out of time is dropped and counted by its guard.
-    async fn shut_down(
-        &self,
-        mut subscriber: DrainingSubscriber,
-        mut tasks: JoinSet<()>,
-        drain_timeout: Duration,
-        queue: &str,
-    ) {
-        let deadline = Instant::now().checked_add(drain_timeout);
-        match before(deadline, subscriber.unsubscribe()).await {
-            Some(Ok(())) => {}
-            Some(Err(e)) => tracing::debug!(error = %e, queue, "unsubscribe at shutdown failed"),
-            None => tracing::warn!(queue, "unsubscribe at shutdown timed out"),
-        }
-        match before(deadline, self.client.inner().flush()).await {
+    /// within one shutdown deadline. Whatever is still held when a step runs
+    /// out of time is dropped and counted by its guard.
+    async fn shut_down(&self, mut session: Session, mut tasks: JoinSet<()>, queue: &str) {
+        // Unsubscribe first, so the messages in flight finish with nothing new arriving.
+        session.close().await;
+        match session.within_deadline(self.client.inner().flush()).await {
             Some(Ok(())) => {}
             Some(Err(e)) => tracing::debug!(error = %e, queue, "flush at shutdown failed"),
             None => tracing::warn!(queue, "flush at shutdown timed out"),
         }
-        let joined = before(deadline, async {
-            while let Some(done) = tasks.join_next().await {
-                log_task_end(done, queue);
-            }
-        })
-        .await;
+        let joined = session
+            .within_deadline(async {
+                while let Some(done) = tasks.join_next().await {
+                    log_task_end(done, queue);
+                }
+            })
+            .await;
         if joined.is_none() {
             tracing::warn!(
                 queue,
                 in_flight = tasks.len(),
-                ?drain_timeout,
+                drain_timeout = ?session.drain_timeout(),
                 "messages still in flight at the shutdown deadline, dropping them"
             );
             tasks.abort_all();
@@ -212,9 +199,6 @@ impl NatsCoreConsumer {
         let topology = T::topology();
         let queue = topology.queue();
         check_entry(topology, &options, "NatsCoreConsumer::run_dlq")?;
-        let (merged, _forward) =
-            cancelled_by_either(&options.shutdown, &self.client.shutdown_token());
-        options.shutdown = merged;
         let dlq = topology.dlq().ok_or_else(|| {
             ShoveError::Topology(format!(
                 "topic '{queue}': run_dlq requires a DLQ to be configured"
@@ -228,21 +212,31 @@ impl NatsCoreConsumer {
             )));
         }
 
-        let Some(mut subscriber) =
-            subscribe_unless_shut_down(&self.client, &options.shutdown, dlq, Some(dlq)).await?
+        let subscription = Subscription {
+            subject: dlq,
+            queue_group: Some(dlq),
+            topic: queue,
+            group: options.consumer_group.clone(),
+            count_buffered: false,
+        };
+        let Some(mut session) = Session::open(
+            &self.client,
+            &mut options.shutdown,
+            options.handler_timeout,
+            subscription,
+        )
+        .await?
         else {
             return Ok(());
         };
         let group = options.consumer_group.as_deref();
         tracing::info!(dlq, "NATS core DLQ consumer started");
 
-        let drain_timeout = shutdown_drain_timeout(options.handler_timeout);
-        let mut shutdown_deadline: Option<Option<Instant>> = None;
         let result = loop {
             let next = tokio::select! {
                 biased;
                 _ = options.shutdown.cancelled() => break Ok(()),
-                next = subscriber.next() => next,
+                next = session.next() => next,
             };
             let Some(msg) = next else {
                 break subscription_ended(&self.client, dlq);
@@ -271,51 +265,26 @@ impl NatsCoreConsumer {
                 handler.handle_dead(payload, metadata, &ctx),
                 options.handler_timeout,
             );
-            tokio::pin!(call);
-            let settled = tokio::select! {
-                biased;
-                done = &mut call => Some(done),
-                _ = options.shutdown.cancelled() => None,
-            };
-            let settled = match settled {
-                Some(done) => Some(done),
-                None => {
-                    let limit = Instant::now().checked_add(drain_timeout);
-                    shutdown_deadline = Some(limit);
-                    let done = before(limit, call).await;
-                    if done.is_none() {
-                        tracing::warn!(
-                            dlq,
-                            ?drain_timeout,
-                            "handle_dead still running at the shutdown deadline, dropping it"
-                        );
-                    }
-                    done
-                }
-            };
-            match settled {
-                Some(Guarded::Done(())) | None => {}
+            match session.unless_shut_down(call).await {
+                Some(Guarded::Done(())) => {}
                 Some(Guarded::Panicked(e)) => {
                     tracing::warn!(error = %e, dlq, "handle_dead panicked");
                 }
                 Some(Guarded::TimedOut(limit)) => {
                     tracing::warn!(?limit, dlq, "handle_dead timed out");
                 }
+                None => tracing::warn!(
+                    dlq,
+                    drain_timeout = ?session.drain_timeout(),
+                    "handle_dead still running at the shutdown deadline, dropping it"
+                ),
             }
-            if shutdown_deadline.is_some() {
+            if session.stopping() {
                 break Ok(());
             }
         };
 
-        let deadline =
-            shutdown_deadline.unwrap_or_else(|| Instant::now().checked_add(drain_timeout));
-        match before(deadline, subscriber.unsubscribe()).await {
-            Some(Ok(())) => {}
-            Some(Err(e)) => {
-                tracing::debug!(error = %e, dlq, "unsubscribe after the DLQ consumer stopped failed");
-            }
-            None => tracing::warn!(dlq, "unsubscribe after the DLQ consumer stopped timed out"),
-        }
+        session.close().await;
         result
     }
 }
@@ -367,44 +336,6 @@ pub(super) fn decode<T: Topic>(
             reason: "deserialization_error".into(),
         }
     })
-}
-
-/// Runs `fut` until `deadline`: `None` when it ran out of time. No deadline,
-/// for a drain timeout past the clock's range, waits for as long as it takes.
-pub(super) async fn before<F: Future>(deadline: Option<Instant>, fut: F) -> Option<F::Output> {
-    match deadline {
-        Some(deadline) => tokio::time::timeout_at(deadline, fut).await.ok(),
-        None => Some(fut.await),
-    }
-}
-
-/// Subscribes to `subject` in the queue group `group` (a plain subscription
-/// for `None`), or gives up with `None` once `shutdown` fires: a full command
-/// channel makes the subscribe wait for the server.
-pub(super) async fn subscribe_unless_shut_down(
-    client: &NatsCoreClient,
-    shutdown: &CancellationToken,
-    subject: &str,
-    group: Option<&str>,
-) -> Result<Option<async_nats::Subscriber>> {
-    let subscribe = async {
-        match group {
-            Some(group) => {
-                client
-                    .inner()
-                    .queue_subscribe(subject.to_string(), group.to_string())
-                    .await
-            }
-            None => client.inner().subscribe(subject.to_string()).await,
-        }
-    };
-    tokio::select! {
-        biased;
-        () = shutdown.cancelled() => Ok(None),
-        subscribed = subscribe => subscribed.map(Some).map_err(|e| {
-            ShoveError::Connection(format!("failed to subscribe to '{subject}': {e}"))
-        }),
-    }
 }
 
 fn log_task_end(done: std::result::Result<(), tokio::task::JoinError>, queue: &str) {
@@ -582,15 +513,14 @@ impl<T: Topic, H: MessageHandler<T>> Worker<T, H> {
 
     /// Waits out `delay`. `false` when shutdown fired first.
     async fn hold(&self, delay: Duration) -> bool {
-        let shutdown: &CancellationToken = &self.options.shutdown;
-        tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => {
-                tracing::debug!(queue = self.topology.queue(), "shutdown during a hold, dropping the message");
-                false
-            }
-            _ = tokio::time::sleep(delay) => true,
+        let held = sleep_unless_shut_down(&self.options.shutdown, delay).await;
+        if !held {
+            tracing::debug!(
+                queue = self.topology.queue(),
+                "shutdown during a hold, dropping the message"
+            );
         }
+        held
     }
 }
 

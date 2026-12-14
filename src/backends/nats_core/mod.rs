@@ -6,6 +6,7 @@ mod consumer;
 mod guards;
 mod observer;
 mod publisher;
+mod session;
 mod topology;
 
 #[cfg(test)]

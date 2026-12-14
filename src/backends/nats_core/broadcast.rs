@@ -2,30 +2,24 @@
 //! group, so every subscriber receives every message published after it
 //! subscribed.
 
-use std::sync::Arc;
-
 use async_nats::Message;
-use futures_util::StreamExt;
-use tokio::time::Instant;
 
 use crate::backend::broadcast::{
     BROADCAST_DEFER_DELAY, BroadcastAction, refuse_start_other_than_tail, settle_broadcast_outcome,
 };
 use crate::backend::{BroadcastImpl, ConsumerOptionsInner};
 use crate::backends::nats_common::invoke::invoke_handler;
-use crate::backends::nats_common::shutdown::cancelled_by_either;
 use crate::error::Result;
 use crate::handler::MessageHandler;
-use crate::metrics::{self, FailReason};
-use crate::routing::shutdown_drain_timeout;
+use crate::metrics;
 use crate::topic::Topic;
 
 use super::client::NatsCoreClient;
 use super::consumer::{
-    Unhandled, before, check_size, decode, message_metadata, refuse_reconnect_limit,
-    subscribe_unless_shut_down, subscription_ended,
+    Unhandled, check_size, decode, message_metadata, refuse_reconnect_limit, subscription_ended,
 };
-use super::guards::{DiscardGuard, DrainingSubscriber};
+use super::guards::DiscardGuard;
+use super::session::{Session, Subscription, sleep_unless_shut_down};
 use super::topology::validate_core_topology;
 
 /// Broadcasts over core NATS: at-most-once, with no replay.
@@ -68,61 +62,49 @@ impl BroadcastImpl for NatsCoreBroadcast {
         let queue = topology.queue();
         validate_core_topology(topology)?;
         refuse_reconnect_limit(options.max_reconnect_attempts)?;
-        let (merged, _forward) =
-            cancelled_by_either(&options.shutdown, &self.client.shutdown_token());
-        options.shutdown = merged;
-
-        let Some(subscriber) =
-            subscribe_unless_shut_down(&self.client, &options.shutdown, queue, None).await?
+        let subscription = Subscription {
+            subject: queue,
+            queue_group: None,
+            topic: queue,
+            group: options.consumer_group.clone(),
+            count_buffered: true,
+        };
+        let Some(mut session) = Session::open(
+            &self.client,
+            &mut options.shutdown,
+            options.handler_timeout,
+            subscription,
+        )
+        .await?
         else {
             return Ok(());
         };
-        let topic: Arc<str> = Arc::from(queue);
-        let group = options.consumer_group.clone();
-        let mut subscriber = DrainingSubscriber::new(
-            subscriber,
-            Arc::clone(&topic),
-            group.clone(),
-            self.client.subscription_capacity(),
-        );
-        let drain_timeout = shutdown_drain_timeout(options.handler_timeout);
         tracing::info!(queue, "NATS core broadcast subscription started");
 
-        let mut shutdown_deadline = None;
         let result = loop {
             let next = tokio::select! {
                 biased;
                 _ = options.shutdown.cancelled() => break Ok(()),
-                next = subscriber.next() => next,
+                next = session.next() => next,
             };
             let Some(msg) = next else {
                 break subscription_ended(&self.client, queue);
             };
-            let mut guard =
-                DiscardGuard::new(Arc::clone(&topic), group.clone(), FailReason::Timeout);
+            let mut guard = session.discard_guard();
             let delivery = deliver::<T, H>(&handler, &ctx, &msg, &options, &mut guard);
-            tokio::pin!(delivery);
-            tokio::select! {
-                biased;
-                () = &mut delivery => {}
-                () = options.shutdown.cancelled() => {
-                    let limit = Instant::now().checked_add(drain_timeout);
-                    shutdown_deadline = Some(limit);
-                    if before(limit, delivery).await.is_none() {
-                        tracing::warn!(queue, ?drain_timeout, "message still in flight at the shutdown deadline, dropping it");
-                    }
-                    break Ok(());
-                }
+            if session.unless_shut_down(delivery).await.is_none() {
+                tracing::warn!(
+                    queue,
+                    drain_timeout = ?session.drain_timeout(),
+                    "message still in flight at the shutdown deadline, dropping it"
+                );
+            }
+            if session.stopping() {
+                break Ok(());
             }
         };
 
-        let deadline =
-            shutdown_deadline.unwrap_or_else(|| Instant::now().checked_add(drain_timeout));
-        match before(deadline, subscriber.unsubscribe()).await {
-            Some(Ok(())) => {}
-            Some(Err(e)) => tracing::debug!(error = %e, queue, "unsubscribe at shutdown failed"),
-            None => tracing::warn!(queue, "unsubscribe at shutdown timed out"),
-        }
+        session.close().await;
         result
     }
 
@@ -177,10 +159,8 @@ async fn deliver<T, H>(
                 return;
             }
             BroadcastAction::Redeliver => {
-                tokio::select! {
-                    biased;
-                    _ = options.shutdown.cancelled() => return,
-                    _ = tokio::time::sleep(BROADCAST_DEFER_DELAY) => {}
+                if !sleep_unless_shut_down(&options.shutdown, BROADCAST_DEFER_DELAY).await {
+                    return;
                 }
             }
         }
@@ -200,6 +180,7 @@ fn discard_unhandled(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -210,6 +191,7 @@ mod tests {
     use crate::codec::RawBytesCodec;
     use crate::metadata::MessageMetadata;
     use crate::outcome::Outcome;
+    use crate::routing::shutdown_drain_timeout;
     use crate::topology::TopologyBuilder;
     use crate::{ShoveError, define_topic};
 

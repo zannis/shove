@@ -3,11 +3,8 @@
 
 use std::future::Future;
 use std::pin::pin;
-use std::sync::Arc;
-use std::time::Duration;
 
 use async_nats::Message;
-use futures_util::StreamExt;
 use tokio::time::Instant;
 
 use crate::backend::BatchConsumerImpl;
@@ -18,21 +15,19 @@ use crate::backend::batch_consumer::{
     BatchConsumerOptionsInner, BatchSettlement, settle_batch_outcome, validate_batch_topic,
 };
 use crate::backends::nats_common::headers::get_retry_count;
-use crate::backends::nats_common::shutdown::cancelled_by_either;
 use crate::error::Result;
 use crate::handler::BatchMessageHandler;
 use crate::metadata::MessageMetadata;
 use crate::metrics::{self, FailReason};
-use crate::routing::shutdown_drain_timeout;
 use crate::topic::{NotSequenced, Topic};
 
 use super::client::NatsCoreClient;
 use super::consumer::{
-    DeadLetters, before, check_size, decode, message_metadata, refuse_reconnect_limit,
-    subscribe_unless_shut_down, subscription_ended,
+    DeadLetters, check_size, decode, message_metadata, refuse_reconnect_limit, subscription_ended,
 };
-use super::guards::{DiscardGuard, DrainingSubscriber};
+use super::guards::DiscardGuard;
 use super::publisher::PUBLISH_FLUSH_TIMEOUT;
+use super::session::{Session, Subscription, sleep_unless_shut_down};
 use super::topology::validate_core_topology;
 
 /// Consumes over core NATS in batches: at-most-once, accumulated in process.
@@ -81,14 +76,6 @@ enum Settled {
     Redeliver,
 }
 
-/// Why the batch loop stopped.
-enum Stop {
-    /// Shutdown fired with nothing in flight, or the subscription ended.
-    Idle(Result<()>),
-    /// Shutdown fired during in-flight work, which has already unsubscribed.
-    Drained,
-}
-
 impl BatchConsumerImpl for NatsCoreBatchConsumer {
     async fn run_batch<T, H>(
         &self,
@@ -104,25 +91,24 @@ impl BatchConsumerImpl for NatsCoreBatchConsumer {
         let topology = T::topology();
         validate_core_topology(topology)?;
         refuse_reconnect_limit(options.max_reconnect_attempts)?;
-        let (merged, _forward) =
-            cancelled_by_either(&options.shutdown, &self.client.shutdown_token());
-        options.shutdown = merged;
         let queue = topology.queue();
-
-        let Some(subscriber) =
-            subscribe_unless_shut_down(&self.client, &options.shutdown, queue, Some(queue)).await?
+        let subscription = Subscription {
+            subject: queue,
+            queue_group: Some(queue),
+            topic: queue,
+            group: options.consumer_group.clone(),
+            count_buffered: true,
+        };
+        let Some(mut session) = Session::open(
+            &self.client,
+            &mut options.shutdown,
+            options.handler_timeout,
+            subscription,
+        )
+        .await?
         else {
             return Ok(());
         };
-        let topic: Arc<str> = Arc::from(queue);
-        let group = options.consumer_group.clone();
-        let mut subscriber = DrainingSubscriber::new(
-            subscriber,
-            Arc::clone(&topic),
-            group.clone(),
-            self.client.subscription_capacity(),
-        );
-        let drain_timeout = shutdown_drain_timeout(options.handler_timeout);
         let dead_letters = DeadLetters {
             client: &self.client,
             topology,
@@ -140,20 +126,19 @@ impl BatchConsumerImpl for NatsCoreBatchConsumer {
             "NATS core batch consumer started"
         );
 
-        let stop = 'run: loop {
+        let result = 'run: loop {
             let mut flush_at: Option<Instant> = None;
             while held.len() < max_batch_size {
                 let next = tokio::select! {
                     biased;
-                    _ = options.shutdown.cancelled() => break 'run Stop::Idle(Ok(())),
+                    _ = options.shutdown.cancelled() => break 'run Ok(()),
                     () = until(flush_at), if !held.is_empty() => break,
-                    next = subscriber.next() => next,
+                    next = session.next() => next,
                 };
                 let Some(msg) = next else {
-                    break 'run Stop::Idle(subscription_ended(&self.client, queue));
+                    break 'run subscription_ended(&self.client, queue);
                 };
-                let mut guard =
-                    DiscardGuard::new(Arc::clone(&topic), group.clone(), FailReason::Timeout);
+                let mut guard = session.discard_guard();
                 let checked = check_size(queue, dead_letters.group, options.max_message_size, &msg)
                     .and_then(|()| decode::<T>(queue, &msg));
                 match checked {
@@ -169,16 +154,11 @@ impl BatchConsumerImpl for NatsCoreBatchConsumer {
                     }
                     Err(unhandled) => {
                         let settle = dead_letters.settle_unhandled(&msg, &unhandled, &mut guard);
-                        let settled = unless_shut_down(
-                            settle,
-                            &options,
-                            &mut subscriber,
-                            drain_timeout,
-                            queue,
-                        )
-                        .await;
-                        if settled.is_none() {
-                            break 'run Stop::Drained;
+                        if unless_shut_down(settle, &mut session, queue)
+                            .await
+                            .is_none()
+                        {
+                            break 'run Ok(());
                         }
                     }
                 }
@@ -186,10 +166,8 @@ impl BatchConsumerImpl for NatsCoreBatchConsumer {
 
             loop {
                 let flush = flush::<T, H>(&handler, &ctx, &options, &dead_letters, &mut held);
-                let settled =
-                    unless_shut_down(flush, &options, &mut subscriber, drain_timeout, queue).await;
-                match settled {
-                    None => break 'run Stop::Drained,
+                match unless_shut_down(flush, &mut session, queue).await {
+                    None => break 'run Ok(()),
                     Some(Settled::Done) => {
                         backoff = batch_redelivery_backoff();
                         break;
@@ -202,24 +180,15 @@ impl BatchConsumerImpl for NatsCoreBatchConsumer {
                             ?delay,
                             "batch handler returned a non-Ack outcome, redelivering the batch"
                         );
-                        tokio::select! {
-                            biased;
-                            _ = options.shutdown.cancelled() => break 'run Stop::Idle(Ok(())),
-                            _ = tokio::time::sleep(delay) => {}
+                        if !sleep_unless_shut_down(&options.shutdown, delay).await {
+                            break 'run Ok(());
                         }
                     }
                 }
             }
         };
 
-        let result = match stop {
-            Stop::Drained => Ok(()),
-            Stop::Idle(result) => {
-                let deadline = Instant::now().checked_add(drain_timeout);
-                unsubscribe(&mut subscriber, deadline, queue).await;
-                result
-            }
-        };
+        session.close().await;
         if !held.is_empty() {
             tracing::warn!(
                 queue,
@@ -239,38 +208,29 @@ async fn until(at: Option<Instant>) {
     }
 }
 
-/// Unsubscribes before `deadline`; the subscription counts what it still buffered.
-async fn unsubscribe(subscriber: &mut DrainingSubscriber, deadline: Option<Instant>, queue: &str) {
-    match before(deadline, subscriber.unsubscribe()).await {
-        Some(Ok(())) => {}
-        Some(Err(e)) => tracing::debug!(error = %e, queue, "unsubscribe at shutdown failed"),
-        None => tracing::warn!(queue, "unsubscribe at shutdown timed out"),
-    }
-}
-
-/// Runs `work` to completion, or until shutdown fires. Then it computes the
-/// one shutdown deadline, unsubscribes and gives `work` what is left of it:
-/// `None` once shutdown fired, whether `work` finished or was dropped.
+/// Runs `work` to completion, or until shutdown fires. Then it unsubscribes
+/// and gives `work` what is left of the shutdown deadline: `None` once
+/// shutdown fired, whether `work` finished or was dropped.
 async fn unless_shut_down<F: Future>(
     work: F,
-    options: &BatchConsumerOptionsInner,
-    subscriber: &mut DrainingSubscriber,
-    drain_timeout: Duration,
+    session: &mut Session,
     queue: &str,
 ) -> Option<F::Output> {
     let mut work = pin!(work);
-    tokio::select! {
-        biased;
-        out = &mut work => Some(out),
-        _ = options.shutdown.cancelled() => {
-            let deadline = Instant::now().checked_add(drain_timeout);
-            unsubscribe(subscriber, deadline, queue).await;
-            if before(deadline, work).await.is_none() {
-                tracing::warn!(queue, ?drain_timeout, "batch still in flight at the shutdown deadline, dropping it");
-            }
-            None
-        }
+    let out = session.until_shut_down(work.as_mut()).await;
+    if out.is_some() {
+        return out;
     }
+    // Unsubscribe first: the subscription goes unread while the batch finishes.
+    session.close().await;
+    if session.within_deadline(work).await.is_none() {
+        tracing::warn!(
+            queue,
+            drain_timeout = ?session.drain_timeout(),
+            "batch still in flight at the shutdown deadline, dropping it"
+        );
+    }
+    None
 }
 
 /// Hands `held` to the handler once and settles it by the outcome. A settled
@@ -365,6 +325,7 @@ async fn take_messages<T: Topic>(
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use tokio::sync::Semaphore;
     use tokio_util::sync::CancellationToken;
@@ -377,6 +338,7 @@ mod tests {
     use crate::batch_consumer::BatchConsumerOptions;
     use crate::codec::RawBytesCodec;
     use crate::outcome::Outcome;
+    use crate::routing::shutdown_drain_timeout;
     #[cfg(feature = "nats")]
     use crate::topology::NatsStreamConfig;
     use crate::topology::TopologyBuilder;
