@@ -1,7 +1,7 @@
 //! The visibility heartbeat for messages a consumer holds un-dispatched: a
 //! sequenced key's pending buffer and an accumulating or running batch.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::time::Duration;
 
@@ -217,6 +217,7 @@ enum Tracked {
 #[derive(Debug, Default)]
 pub(crate) struct HeldCounts {
     entries: VecDeque<(String, Tracked)>,
+    pinned: HashSet<String>,
     capacity: usize,
     headroom: usize,
 }
@@ -282,9 +283,18 @@ impl HeldCounts {
         self.capacity = self.capacity.max(held.saturating_add(self.headroom));
     }
 
+    /// Keeps the entries of `ids` through trims until each message comes back
+    /// or settles, replacing the previous pins: the messages a consumer that
+    /// reconnects leaves running behind it.
+    pub(crate) fn pin<'a>(&mut self, ids: impl IntoIterator<Item = &'a str>) {
+        self.pinned = ids.into_iter().map(str::to_string).collect();
+    }
+
     /// Evicts entries over the cap, oldest first, but only among messages
     /// `is_live` says are no longer held here.
     pub(crate) fn trim(&mut self, is_live: impl Fn(&str) -> bool) {
+        let pinned = std::mem::take(&mut self.pinned);
+        let is_live = |id: &str| is_live(id) || pinned.contains(id);
         let mut gone = self.entries.iter().filter(|(id, _)| !is_live(id)).count();
         self.entries.retain(|(id, _)| {
             if gone <= self.capacity || is_live(id) {
@@ -293,10 +303,12 @@ impl HeldCounts {
             gone = gone.saturating_sub(1);
             false
         });
+        self.pinned = pinned;
     }
 
     /// Drops what is known about `message_id`, once it is settled for good.
     pub(crate) fn forget(&mut self, message_id: &str) {
+        self.pinned.remove(message_id);
         self.entries.retain(|(known, _)| known != message_id);
     }
 
@@ -316,6 +328,7 @@ impl HeldCounts {
             }
             Tracked::Offset(offset) => service.saturating_sub(offset).max(1),
         };
+        self.pinned.remove(&id);
         set_receive_count(msg, logical.to_string());
         true
     }
@@ -444,6 +457,25 @@ mod tests {
         assert_eq!(
             gone_kept, 2,
             "entries no longer held here are capped, oldest first"
+        );
+    }
+
+    #[test]
+    fn a_reconnect_keeps_the_counts_of_handlers_left_running() {
+        let mut counts = HeldCounts::default();
+        counts.add_offset("running", 2, 1);
+        for i in 0..5 {
+            counts.remember(&[counted(&format!("gone{i}"), "1")], 1);
+        }
+        counts.pin(["running"]);
+        counts.trim(|_| false);
+        assert_eq!(logical(&mut counts, "running", "5").as_deref(), Some("3"));
+        counts.pin([]);
+        counts.trim(|_| false);
+        assert_eq!(
+            logical(&mut counts, "running", "5"),
+            None,
+            "an unpinned entry is capped like any other"
         );
     }
 

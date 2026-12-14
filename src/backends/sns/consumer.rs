@@ -1020,6 +1020,14 @@ enum KeyState {
     },
 }
 
+impl KeyState {
+    fn message_id(&self) -> &str {
+        match self {
+            Self::InFlight { message_id, .. } | Self::AwaitingRetry { message_id } => message_id,
+        }
+    }
+}
+
 /// True iff the arriving delivery is the message the key awaits. The service
 /// assigns the id, so a producer cannot forge it.
 fn is_awaited_retry(awaited: &str, arriving: &str) -> bool {
@@ -1477,6 +1485,10 @@ where
 
             result = poll_in_flight_receive(&mut receive), if receive.is_some() => {
                 receive = None;
+                if result.is_err() {
+                    // The handlers still running outlive this loop.
+                    held_counts.pin(key_states.values().map(KeyState::message_id));
+                }
                 let messages = result
                     .map_err(|e| {
                         metrics::record_backend_error(
@@ -1790,11 +1802,7 @@ fn trim_held_counts(
         .values()
         .flatten()
         .filter_map(Message::message_id)
-        .chain(key_states.values().map(|state| match state {
-            KeyState::InFlight { message_id, .. } | KeyState::AwaitingRetry { message_id } => {
-                message_id.as_str()
-            }
-        }))
+        .chain(key_states.values().map(KeyState::message_id))
         .collect();
     counts.trim(|id| live.contains(id));
 }

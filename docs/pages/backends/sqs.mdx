@@ -137,7 +137,7 @@ Three limits apply:
 - A queue with a `VisibilityTimeout` of 0 hides nothing, so there is nothing to extend, and shove logs a warning at start.
 - SQS caps a message's visibility at 12 hours from the moment it was received, and extending it does not restart that clock. A message held for longer turns visible at that point and is redelivered, and each extension that would pass the cap is refused and counted as a failed request.
 
-A sequenced or batch consumer fails to start when it cannot read the queue's attributes, which needs `sqs:GetQueueAttributes` on the queue. The IAM list under [Gotchas](#gotchas) already includes it.
+A sequenced or batch consumer fails to start when it cannot read the queue's attributes, which needs `sqs:GetQueueAttributes` on the queue. Keeping held messages hidden needs `sqs:ChangeMessageVisibility`, which also covers the batch form of the call. Without it every extension is refused, counted as a failed request and logged, and held messages are redelivered once the queue's timeout lapses. The IAM list under [Gotchas](#gotchas) includes both.
 
 ## Gotchas
 
@@ -145,7 +145,7 @@ A sequenced or batch consumer fails to start when it cannot read the queue's att
 - **FIFO 300 msg/s default cap.** High-throughput sequenced topics may require quota increases via the AWS console. Standard (non-FIFO) SQS queues have no ordering guarantee and much higher throughput limits.
 - **LocalStack endpoint is for local dev only.** The `SnsConfig::endpoint_url` field should be omitted in production; it exists solely to redirect traffic to a local emulator.
 - **Region matters.** SQS queues are regional. Cross-region fan-out requires explicit SNS topic ARN configuration — shove does not automatically route across regions.
-- **IAM permissions required:** `sns:CreateTopic`, `sns:Subscribe`, `sns:Publish`, `sqs:CreateQueue`, `sqs:ReceiveMessage`, `sqs:DeleteMessage`, `sqs:GetQueueAttributes`, and `sqs:SetQueueAttributes` at minimum.
+- **IAM permissions required:** `sns:CreateTopic`, `sns:Subscribe`, `sns:Publish`, `sqs:CreateQueue`, `sqs:ReceiveMessage`, `sqs:DeleteMessage`, `sqs:ChangeMessageVisibility`, `sqs:GetQueueAttributes`, and `sqs:SetQueueAttributes` at minimum.
 
 ## Examples
 
