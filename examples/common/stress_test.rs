@@ -3,7 +3,8 @@
 //! Each backend's `stress.rs` is a thin wrapper that constructs a
 //! `Broker<B>` and calls either [`run_all_scenarios`] (coordinated-group
 //! backends: InMemory, Kafka, NATS, RabbitMQ, Redis) or
-//! [`run_supervisor_scenarios`] (SQS).
+//! [`run_supervisor_scenarios`] (the backends without coordinated groups:
+//! SQS and NatsCore).
 //!
 //! # Dimensions
 //!
@@ -2405,6 +2406,22 @@ pub struct HarnessConfig<B: Backend> {
     /// above this would block the fill forever; the selection refuses it
     /// instead. `None` for brokers, which spill to disk.
     pub prefill_capacity: Option<u64>,
+    /// The flows this backend cannot run, each with the reason recorded in
+    /// `unsupported[]`. Declared by the wrapper, which is the only place that
+    /// knows the backend's own refusals; see [`HarnessConfig::unsupported`].
+    pub unsupported: Vec<Unsupported>,
+    /// The spelling this backend's rows give the plain `run` measurement:
+    /// `consume_parallel`, or `supervisor` on SQS. The other spelling is
+    /// dropped with a printed reason rather than measured twice.
+    pub parallel_flow: Flow,
+    /// Why this backend writes no drain row, when it writes none. Set where
+    /// the broker keeps nothing for a consumer that is not yet listening, so
+    /// a corpus published before the consumers start is never delivered; the
+    /// consume flows then run the offered-load ladder alone.
+    pub drainless: Option<&'static str>,
+    /// See [`BroadcastDriver`] — set by [`HarnessConfig::with_broadcast`] on
+    /// a backend the supervisor entry point drives.
+    broadcast: Option<BroadcastDriver<B>>,
     _backend: std::marker::PhantomData<fn() -> B>,
 }
 
@@ -2431,8 +2448,36 @@ impl<B: Backend> HarnessConfig<B> {
             fifo_workers: SEQ_SHARDS,
             producer_client: None,
             prefill_capacity: None,
+            unsupported: Vec::new(),
+            parallel_flow: Flow::ConsumeParallel,
+            drainless: None,
+            broadcast: None,
             _backend: std::marker::PhantomData,
         }
+    }
+
+    /// Declare `flow` a capability hole of this backend: it is never run, and
+    /// `reason` is what `unsupported[]` records for it. State the backend's
+    /// own refusal, not a paraphrase.
+    pub fn unsupported(mut self, flow: Flow, reason: &str) -> Self {
+        self.unsupported.push(Unsupported {
+            flow: flow.as_str().to_string(),
+            reason: reason.to_string(),
+        });
+        self
+    }
+
+    /// Spell this backend's plain `run` measurement `supervisor` — the
+    /// results schema's name for it on SQS.
+    pub fn with_supervisor_spelling(mut self) -> Self {
+        self.parallel_flow = Flow::Supervisor;
+        self
+    }
+
+    /// See [`HarnessConfig::drainless`].
+    pub fn without_drain(mut self, reason: &'static str) -> Self {
+        self.drainless = Some(reason);
+        self
     }
 
     pub fn with_prefill_capacity(mut self, capacity: u64) -> Self {
@@ -2519,6 +2564,43 @@ impl<B: Backend> HarnessConfig<B> {
         self.producer_client = Some(f);
         self
     }
+}
+
+impl<B: Backend + HasBroadcast> HarnessConfig<B> {
+    /// Let [`run_supervisor_scenarios`] drive the `broadcast` flow. The
+    /// group entry point needs no such call: its `HasBroadcast` bound
+    /// already reaches the driver.
+    pub fn with_broadcast(mut self) -> Self {
+        self.broadcast = Some(drive_broadcast::<B>);
+        self
+    }
+}
+
+/// A scenario's `connect`, boxed so a driver stored as a plain function
+/// pointer can take it.
+type DynConnect<'a, B> = dyn Fn() -> Pin<Box<dyn Future<Output = <B as Backend>::Client>>> + 'a;
+
+/// The broadcast driver, captured where `B: HasBroadcast` is in scope.
+///
+/// [`run_supervisor_scenarios`] cannot carry a `HasBroadcast` bound, or SQS
+/// could not use it; a function pointer monomorphised by
+/// [`HarnessConfig::with_broadcast`] carries the capability instead, so a
+/// backend without it has no way to name the driver.
+type BroadcastDriver<B> =
+    for<'a> fn(
+        &'a HarnessConfig<B>,
+        &'a Scenario,
+        &'a CancellationToken,
+        &'a DynConnect<'a, B>,
+    ) -> Pin<Box<dyn Future<Output = Result<ScenarioMetrics, String>> + 'a>>;
+
+fn drive_broadcast<'a, B: Backend + HasBroadcast>(
+    hcfg: &'a HarnessConfig<B>,
+    scenario: &'a Scenario,
+    cancel: &'a CancellationToken,
+    connect: &'a DynConnect<'a, B>,
+) -> Pin<Box<dyn Future<Output = Result<ScenarioMetrics, String>> + 'a>> {
+    Box::pin(run_scenario_broadcast(hcfg, scenario, cancel, connect))
 }
 
 // ── Scenario execution ──────────────────────────────────────────────────────
@@ -4439,7 +4521,7 @@ async fn run_scenario_broadcast<B, Connect, Fut>(
 ) -> Result<ScenarioMetrics, String>
 where
     B: Backend + HasBroadcast,
-    Connect: Fn() -> Fut,
+    Connect: Fn() -> Fut + ?Sized,
     Fut: Future<Output = B::Client>,
 {
     let client = connect().await;
@@ -6941,14 +7023,14 @@ pub fn spawn_ctrlc_watcher() -> CancellationToken {
         .clone()
 }
 
-/// Capability holes for a backend reachable through [`run_all_scenarios`]:
-/// coordinated groups and broadcast are both available (the bounds prove it),
-/// so the only hole is batch consume on the backends the harness does not wire it for.
-fn unsupported_for_group_backend<B: Backend>(hcfg: &HarnessConfig<B>) -> Vec<Unsupported> {
-    let mut out = Vec::new();
-    if hcfg.batch_consume.is_none() {
+/// Every flow this backend records in `unsupported[]`: the holes its wrapper
+/// declared, plus `consume_batch` when the wrapper wires no batch driver.
+fn unsupported_flows<B: Backend>(hcfg: &HarnessConfig<B>) -> Vec<Unsupported> {
+    let mut out = hcfg.unsupported.clone();
+    let batch = Flow::ConsumeBatch.as_str();
+    if hcfg.batch_consume.is_none() && !out.iter().any(|u| u.flow == batch) {
         out.push(Unsupported {
-            flow: Flow::ConsumeBatch.as_str().to_string(),
+            flow: batch.to_string(),
             reason: "this backend's stress binary does not wire a batch consume \
                      flow; that is harness wiring, not a statement about which \
                      backends implement the primitive (see `HasBatchConsumption`)"
@@ -6958,37 +7040,30 @@ fn unsupported_for_group_backend<B: Backend>(hcfg: &HarnessConfig<B>) -> Vec<Uns
     out
 }
 
-/// Capability holes for a supervisor-only backend (SQS).
-///
-/// `consume_fifo` is deliberately absent: SQS does implement `run_fifo`, and
-/// listing it here would misreport a measured capability as a missing one.
-fn unsupported_for_supervisor_backend<B: Backend>(hcfg: &HarnessConfig<B>) -> Vec<Unsupported> {
-    let mut out = vec![
-        Unsupported {
-            flow: Flow::ConsumerGroup.as_str().to_string(),
-            reason: "SQS does not implement HasCoordinatedGroups — it has no broker-side \
-                     group coordinator, so shove uses ConsumerSupervisor (N independent \
-                     pollers) instead"
-                .to_string(),
-        },
-        Unsupported {
-            flow: Flow::Broadcast.as_str().to_string(),
-            reason: "SQS does not implement HasBroadcast — per-process fan-out needs a real \
-                     queue plus an SNS subscription whose lifecycle shove does not manage, \
-                     and a leaked queue costs money forever"
-                .to_string(),
-        },
-    ];
-    if hcfg.batch_consume.is_none() {
-        out.push(Unsupported {
-            flow: Flow::ConsumeBatch.as_str().to_string(),
-            reason: "this backend's stress binary does not wire a batch consume \
-                     flow; that is harness wiring, not a statement about which \
-                     backends implement the primitive (see `HasBatchConsumption`)"
-                .to_string(),
-        });
-    }
-    out
+/// The flows [`run_supervisor_scenarios`] cannot drive on this backend that
+/// its wrapper has not declared unsupported, or `None` when there are none.
+/// That entry point has no coordinated group to run, and no broadcast driver
+/// unless [`HarnessConfig::with_broadcast`] supplied one; an undeclared hole
+/// would surface as a failure row claiming the benchmark broke.
+fn undeclared_supervisor_holes<B: Backend>(hcfg: &HarnessConfig<B>) -> Option<String> {
+    let declared = unsupported_flows(hcfg);
+    let holes: Vec<&str> = [
+        Some(Flow::ConsumerGroup),
+        hcfg.broadcast.is_none().then_some(Flow::Broadcast),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|f| f.as_str())
+    .filter(|f| !declared.iter().any(|u| u.flow == *f))
+    .collect();
+    (!holes.is_empty()).then(|| {
+        format!(
+            "the {} stress binary cannot run {} without coordinated groups and does not \
+             declare why; add `HarnessConfig::unsupported` with the backend's own reason",
+            hcfg.backend_name,
+            holes.join(", ")
+        )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7175,68 +7250,110 @@ fn announce(hcfg_name: &str, concurrent: bool, count: usize) {
 /// and it broke", which is a different and much more alarming claim than "this
 /// backend has no such primitive". Splitting the two is the whole point of
 /// `unsupported[]`, so the split is made here, before anything executes.
-fn skip_reason<B: Backend>(
-    hcfg: &HarnessConfig<B>,
-    flow: Flow,
-    supervisor_only: bool,
-) -> Option<String> {
-    let unsupported = if supervisor_only {
-        unsupported_for_supervisor_backend(hcfg)
-    } else {
-        unsupported_for_group_backend(hcfg)
-    };
-    if let Some(u) = unsupported.iter().find(|u| u.flow == flow.as_str()) {
+fn skip_reason<B: Backend>(hcfg: &HarnessConfig<B>, flow: Flow) -> Option<String> {
+    if let Some(u) = unsupported_flows(hcfg)
+        .iter()
+        .find(|u| u.flow == flow.as_str())
+    {
         return Some(format!("unsupported: {}", u.reason));
     }
-    match (flow, supervisor_only) {
-        (Flow::Autoscaler, _) => Some(
+    match flow {
+        Flow::Autoscaler => Some(
             "not part of this harness; the autoscaler is benched by benches/autoscaler.rs"
                 .to_string(),
         ),
         // `supervisor` and `consume_parallel` drive the same `run` primitive
         // through the same harness. The results schema assigns the
         // `supervisor` name to SQS and `consume_parallel` to everyone else, so
-        // each entry point runs one of them and says why it dropped the other
+        // each backend runs one of them and says why it dropped the other
         // rather than publishing the same measurement twice under two names.
-        (Flow::Supervisor, false) => Some(
-            "`supervisor` is the SQS spelling of this measurement; `consume_parallel` \
-             covers the same `run` primitive on this backend"
-                .to_string(),
-        ),
-        (Flow::ConsumeParallel, true) => Some(
-            "`consume_parallel` is spelled `supervisor` on this backend; it is the same \
-             `run` primitive through the same harness"
-                .to_string(),
-        ),
+        Flow::Supervisor | Flow::ConsumeParallel if flow != hcfg.parallel_flow => Some(format!(
+            "`{flow}` is spelled `{}` on this backend; it is the same `run` primitive through \
+             the same harness",
+            hcfg.parallel_flow
+        )),
         _ => None,
     }
 }
 
-/// Drop the flows this backend will not run, printing one line per dropped
-/// flow. Never silent: a scenario that vanishes without explanation reads as
-/// "covered" when it was not.
+/// Drop the flows this backend will not run, and the drain rows of a
+/// backend that writes none, printing one line per dropped kind. Never
+/// silent: a scenario that vanishes without explanation reads as "covered"
+/// when it was not.
 fn filter_scenarios<B: Backend>(
     hcfg: &HarnessConfig<B>,
     scenarios: Vec<Scenario>,
-    supervisor_only: bool,
 ) -> Vec<Scenario> {
     let mut announced: Vec<Flow> = Vec::new();
+    let mut drain_announced = false;
     let mut kept = Vec::with_capacity(scenarios.len());
     for scenario in scenarios {
-        match skip_reason(hcfg, scenario.flow, supervisor_only) {
-            Some(reason) => {
-                if !announced.contains(&scenario.flow) {
-                    announced.push(scenario.flow);
-                    eprintln!("skipping {} — {reason}", scenario.flow);
-                }
+        if let Some(reason) = skip_reason(hcfg, scenario.flow) {
+            if !announced.contains(&scenario.flow) {
+                announced.push(scenario.flow);
+                eprintln!("skipping {} — {reason}", scenario.flow);
             }
-            None => kept.push(scenario),
+            continue;
         }
+        if let (Some(reason), Some(_)) = (hcfg.drainless, scenario.drain) {
+            if !drain_announced {
+                drain_announced = true;
+                eprintln!("skipping every drain row — {reason}");
+            }
+            continue;
+        }
+        kept.push(scenario);
     }
-    if !announced.is_empty() {
+    if !announced.is_empty() || drain_announced {
         eprintln!();
     }
     kept
+}
+
+/// A drainless backend measures its consume flows on the offered-load
+/// ladder alone, so without `--load-rates` a selected consume flow would run
+/// nothing. Refused rather than left to exit green having measured nothing.
+fn refused_drainless_selection<B: Backend>(
+    cli: &Cli,
+    hcfg: &HarnessConfig<B>,
+    selected: &[Flow],
+) -> Option<String> {
+    let reason = hcfg.drainless?;
+    if cli.load_rates.is_some() {
+        return None;
+    }
+    let ladder_only: Vec<Flow> = selected
+        .iter()
+        .copied()
+        .filter(|f| f.takes_offered_load() && skip_reason(hcfg, *f).is_none())
+        .collect();
+    (!ladder_only.is_empty()).then(|| {
+        format!(
+            "{} write no drain row on this backend ({reason}), so they are measured only on \
+             the offered-load ladder; add `--load-rates`, or drop the flows.",
+            flow_list(&ladder_only)
+        )
+    })
+}
+
+/// The `--drain-*` flags on a drainless backend: inert, and said so rather
+/// than refused, so the one pinned matrix still runs on every backend.
+fn inert_drain_flags_note<B: Backend>(cli: &Cli, hcfg: &HarnessConfig<B>) -> Option<String> {
+    let reason = hcfg.drainless?;
+    let flags: Vec<&str> = [
+        cli.drain_messages.map(|_| "--drain-messages"),
+        cli.drain_max_bytes.map(|_| "--drain-max-bytes"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!flags.is_empty()).then(|| {
+        format!(
+            "note: nothing in this invocation reads {} — this backend writes no drain row \
+             ({reason})",
+            flags.join(" / ")
+        )
+    })
 }
 
 /// The batch flags this invocation passed, by name — empty when none was.
@@ -7425,7 +7542,6 @@ fn select_scenarios<B: Backend>(
     cli: &Cli,
     hcfg: &HarnessConfig<B>,
     default_flow: Flow,
-    supervisor_only: bool,
 ) -> Result<Vec<Scenario>, String> {
     let selected = selected_flows(cli, default_flow);
     if let Some(reason) = refused_batch_flags(cli, &selected) {
@@ -7437,15 +7553,20 @@ fn select_scenarios<B: Backend>(
     if let Some(reason) = refused_drain_flags(cli, &selected) {
         return Err(reason);
     }
+    if let Some(reason) = refused_drainless_selection(cli, hcfg, &selected) {
+        return Err(reason);
+    }
     let scenarios = filter_scenarios(
         hcfg,
         build_scenarios(cli, default_flow, hcfg.fifo_workers, hcfg.batch_size_cap),
-        supervisor_only,
     );
     if let Some(reason) = refused_drain_capacity(hcfg, &scenarios) {
         return Err(reason);
     }
-    let skip = skip_reason(hcfg, Flow::ConsumeBatch, supervisor_only);
+    if let Some(note) = inert_drain_flags_note(cli, hcfg) {
+        eprintln!("{note}");
+    }
+    let skip = skip_reason(hcfg, Flow::ConsumeBatch);
     if let Some(note) = inert_batch_flags_note(cli, &selected, skip.as_deref()) {
         eprintln!("{note}");
     }
@@ -7505,9 +7626,8 @@ fn select_scenarios_or_exit<B: Backend>(
     cli: &Cli,
     hcfg: &HarnessConfig<B>,
     default_flow: Flow,
-    supervisor_only: bool,
 ) -> Vec<Scenario> {
-    match select_scenarios(cli, hcfg, default_flow, supervisor_only) {
+    match select_scenarios(cli, hcfg, default_flow) {
         Ok(scenarios) => scenarios,
         Err(reason) => {
             eprintln!("{reason}");
@@ -7646,7 +7766,7 @@ pub async fn run_all_scenarios<B, MkCfg, Connect, Fut>(
         hcfg.load_backlog_cap_bytes = cap;
     }
     let cancel = spawn_ctrlc_watcher();
-    let scenarios = select_scenarios_or_exit(&cli, &hcfg, Flow::ConsumerGroup, false);
+    let scenarios = select_scenarios_or_exit(&cli, &hcfg, Flow::ConsumerGroup);
 
     announce(hcfg.backend_name, cli.concurrent, scenarios.len());
 
@@ -7700,7 +7820,7 @@ pub async fn run_all_scenarios<B, MkCfg, Connect, Fut>(
         }
     }
 
-    let unsupported = unsupported_for_group_backend(&hcfg);
+    let unsupported = unsupported_flows(&hcfg);
     finalize_report(
         results,
         failures,
@@ -7711,8 +7831,14 @@ pub async fn run_all_scenarios<B, MkCfg, Connect, Fut>(
     );
 }
 
-/// Run every selected scenario against a supervisor-only backend (SQS). See
-/// [`run_all_scenarios`] for the closure contract.
+/// Run every selected scenario against a backend without coordinated groups
+/// (SQS, NatsCore). See [`run_all_scenarios`] for the closure contract.
+///
+/// The backend's wrapper declares what it cannot run on [`HarnessConfig`]:
+/// its capability holes with [`HarnessConfig::unsupported`], a drainless
+/// broker with [`HarnessConfig::without_drain`], and broadcast, where the
+/// backend has it, with [`HarnessConfig::with_broadcast`]. A hole this entry
+/// point cannot drive and the wrapper left undeclared is refused at startup.
 pub async fn run_supervisor_scenarios<B, MkOpts, Connect, Fut>(
     mut hcfg: HarnessConfig<B>,
     connect: Connect,
@@ -7721,7 +7847,7 @@ pub async fn run_supervisor_scenarios<B, MkOpts, Connect, Fut>(
     B: Backend,
     MkOpts: Fn(u16, bool) -> ConsumerOptions<B>,
     Connect: Fn() -> Fut,
-    Fut: Future<Output = B::Client>,
+    Fut: Future<Output = B::Client> + 'static,
 {
     init_tracing();
 
@@ -7729,14 +7855,19 @@ pub async fn run_supervisor_scenarios<B, MkOpts, Connect, Fut>(
     if let Some(cap) = cli.load_backlog_max_bytes {
         hcfg.load_backlog_cap_bytes = cap;
     }
+    if let Some(reason) = undeclared_supervisor_holes(&hcfg) {
+        eprintln!("{reason}");
+        std::process::exit(2);
+    }
     let cancel = spawn_ctrlc_watcher();
-    // `Flow::Supervisor`, not `ConsumerGroup`: the group flow is unsupported
-    // here and would be filtered out, leaving the default invocation running
-    // zero scenarios.
-    let scenarios = select_scenarios_or_exit(&cli, &hcfg, Flow::Supervisor, true);
+    // The backend's plain `run` spelling, not `ConsumerGroup`: the group flow
+    // is unsupported here and would be filtered out, leaving the default
+    // invocation running zero scenarios.
+    let scenarios = select_scenarios_or_exit(&cli, &hcfg, hcfg.parallel_flow);
 
     announce(hcfg.backend_name, cli.concurrent, scenarios.len());
 
+    let dyn_connect = || -> Pin<Box<dyn Future<Output = B::Client>>> { Box::pin(connect()) };
     let mut results: Vec<ScenarioResult> = Vec::new();
     let mut failures: Vec<FailedResult> = Vec::new();
     let mut ladder = LadderGate::default();
@@ -7752,19 +7883,21 @@ pub async fn run_supervisor_scenarios<B, MkOpts, Connect, Fut>(
         }
         announce_scenario(i, scenarios.len(), scenario);
 
-        let outcome = match scenario.flow {
-            Flow::PublishSingle | Flow::PublishBatch => {
+        let outcome = match (scenario.flow, hcfg.broadcast) {
+            (Flow::PublishSingle | Flow::PublishBatch, _) => {
                 run_scenario_publish(&hcfg, scenario, &connect).await
             }
-            Flow::Supervisor | Flow::ConsumeFifo => {
+            (Flow::Supervisor | Flow::ConsumeParallel | Flow::ConsumeFifo, _) => {
                 run_scenario_supervisor(&hcfg, scenario, &cancel, &make_opts, &connect).await
             }
-            Flow::ConsumeBatch => run_scenario_batch(&hcfg, scenario, &cancel, &connect).await,
-            Flow::DlqDrain => run_scenario_dlq(&hcfg, scenario, &cancel, &connect).await,
-            // All filtered out before the loop: `consumer_group` and
-            // `broadcast` are capability holes recorded in `unsupported[]`,
-            // and the other two are dropped with a printed reason.
-            Flow::ConsumerGroup | Flow::Broadcast | Flow::ConsumeParallel | Flow::Autoscaler => {
+            (Flow::ConsumeBatch, _) => run_scenario_batch(&hcfg, scenario, &cancel, &connect).await,
+            (Flow::DlqDrain, _) => run_scenario_dlq(&hcfg, scenario, &cancel, &connect).await,
+            (Flow::Broadcast, Some(drive)) => drive(&hcfg, scenario, &cancel, &dyn_connect).await,
+            // All filtered out before the loop: `consumer_group` (and
+            // `broadcast` without a driver) are declared holes recorded in
+            // `unsupported[]`, and the autoscaler is dropped with a printed
+            // reason.
+            (Flow::ConsumerGroup | Flow::Broadcast | Flow::Autoscaler, _) => {
                 Err(format!("{} is not run on this backend", scenario.flow))
             }
         };
@@ -7776,7 +7909,7 @@ pub async fn run_supervisor_scenarios<B, MkOpts, Connect, Fut>(
         }
     }
 
-    let unsupported = unsupported_for_supervisor_backend(&hcfg);
+    let unsupported = unsupported_flows(&hcfg);
     finalize_report(
         results,
         failures,
@@ -8104,14 +8237,13 @@ mod tests {
         let group = filter_scenarios(
             &hcfg,
             build_scenarios(&c, Flow::ConsumerGroup, SEQ_SHARDS, None),
-            false,
         );
         assert!(!group.is_empty(), "group default filtered to nothing");
 
+        let sqs = sqs_like();
         let sup = filter_scenarios(
-            &hcfg,
-            build_scenarios(&c, Flow::Supervisor, SEQ_SHARDS, None),
-            true,
+            &sqs,
+            build_scenarios(&c, sqs.parallel_flow, SEQ_SHARDS, None),
         );
         assert!(!sup.is_empty(), "supervisor default filtered to nothing");
     }
@@ -8716,29 +8848,75 @@ mod tests {
         Box::new(|_client, _h, _opts, _stop| Box::pin(async { Ok(()) }))
     }
 
+    /// The SQS wrapper's declarations, restated over InMemory so the
+    /// harness's own tests can exercise the supervisor path's selection.
+    fn sqs_like() -> HarnessConfig<shove::InMemory> {
+        HarnessConfig::<shove::InMemory>::new("sqs")
+            .with_supervisor_spelling()
+            .unsupported(Flow::ConsumerGroup, "no coordinated groups on this backend")
+            .unsupported(Flow::Broadcast, "no broadcast on this backend")
+    }
+
+    /// The NatsCore wrapper's shape: a supervisor backend with broadcast,
+    /// three declared holes, and no drain rows.
+    fn nats_core_like() -> HarnessConfig<shove::InMemory> {
+        HarnessConfig::<shove::InMemory>::new("nats-core")
+            .with_broadcast()
+            .with_batch_consume(dummy_batch_fn())
+            .unsupported(Flow::ConsumerGroup, "no coordinated groups on this backend")
+            .unsupported(Flow::ConsumeFifo, "sequenced consumption is refused")
+            .unsupported(Flow::DlqDrain, "no DLQ backlog to drain")
+            .without_drain("the broker keeps nothing for a consumer not yet listening")
+    }
+
     #[test]
-    fn supervisor_backend_reports_group_and_broadcast_as_unsupported() {
-        let hcfg = HarnessConfig::<shove::InMemory>::new("sqs");
-        let u = unsupported_for_supervisor_backend(&hcfg);
-        let flows: Vec<&str> = u.iter().map(|x| x.flow.as_str()).collect();
-        assert!(flows.contains(&"consumer_group"), "{flows:?}");
-        assert!(flows.contains(&"broadcast"), "{flows:?}");
-        for entry in &u {
-            assert!(
-                entry.reason.len() > 20,
-                "reason for {} is not a real reason: {:?}",
-                entry.flow,
-                entry.reason
-            );
-        }
+    fn the_supervisor_entry_refuses_an_undeclared_capability_hole() {
+        // A backend without coordinated groups that does not say why would
+        // reach the run loop with a consumer_group scenario and record a
+        // failure row: "we tried and it broke", which is false.
+        let bare = HarnessConfig::<shove::InMemory>::new("bare");
+        let err = undeclared_supervisor_holes(&bare).expect("both holes are undeclared");
+        assert!(
+            err.contains("consumer_group") && err.contains("broadcast"),
+            "{err}"
+        );
+
+        // A broadcast driver closes the broadcast hole; the group hole stays.
+        let with_broadcast = HarnessConfig::<shove::InMemory>::new("b").with_broadcast();
+        let err = undeclared_supervisor_holes(&with_broadcast).expect("group is undeclared");
+        assert!(
+            err.contains("consumer_group") && !err.contains("broadcast"),
+            "{err}"
+        );
+
+        assert_eq!(undeclared_supervisor_holes(&sqs_like()), None);
+        assert_eq!(undeclared_supervisor_holes(&nats_core_like()), None);
+    }
+
+    #[test]
+    fn declared_holes_reach_unsupported_with_their_own_reasons() {
+        let u = unsupported_flows(&nats_core_like());
+        let reason = |flow: Flow| {
+            u.iter()
+                .find(|x| x.flow == flow.as_str())
+                .map(|x| x.reason.as_str())
+        };
+        assert_eq!(
+            reason(Flow::ConsumeFifo),
+            Some("sequenced consumption is refused")
+        );
+        assert_eq!(reason(Flow::DlqDrain), Some("no DLQ backlog to drain"));
+        assert!(reason(Flow::ConsumerGroup).is_some());
+        // Wired, so not a hole.
+        assert_eq!(reason(Flow::ConsumeBatch), None);
+        assert_eq!(reason(Flow::Broadcast), None);
     }
 
     #[test]
     fn supervisor_backend_does_not_claim_fifo_is_unsupported() {
         // SQS really does implement `run_fifo`; listing it would misreport a
         // measured capability as a missing one.
-        let hcfg = HarnessConfig::<shove::InMemory>::new("sqs");
-        let u = unsupported_for_supervisor_backend(&hcfg);
+        let u = unsupported_flows(&sqs_like());
         assert!(!u.iter().any(|x| x.flow == "consume_fifo"), "{u:?}");
     }
 
@@ -8746,7 +8924,7 @@ mod tests {
     fn batch_consume_is_unsupported_without_a_closure_and_supported_with_one() {
         let without = HarnessConfig::<shove::InMemory>::new("redis");
         assert!(
-            unsupported_for_group_backend(&without)
+            unsupported_flows(&without)
                 .iter()
                 .any(|x| x.flow == "consume_batch")
         );
@@ -8754,7 +8932,7 @@ mod tests {
         let with =
             HarnessConfig::<shove::InMemory>::new("kafka").with_batch_consume(dummy_batch_fn());
         assert!(
-            !unsupported_for_group_backend(&with)
+            !unsupported_flows(&with)
                 .iter()
                 .any(|x| x.flow == "consume_batch")
         );
@@ -8763,7 +8941,7 @@ mod tests {
     #[test]
     fn a_flow_is_never_both_measured_and_unsupported() {
         let hcfg = HarnessConfig::<shove::InMemory>::new("redis");
-        let unsupported = unsupported_for_group_backend(&hcfg);
+        let unsupported = unsupported_flows(&hcfg);
         // The group entry point never dispatches ConsumeBatch without a
         // closure, so a measured row for it cannot coexist with the entry.
         let measured: Vec<String> = vec![
@@ -10021,7 +10199,7 @@ mod tests {
         // must never produce one, or a chart reader sees a broken benchmark
         // where there is simply no such primitive.
         let hcfg = HarnessConfig::<shove::InMemory>::new("redis");
-        let kept = filter_scenarios(&hcfg, all_flow_scenarios(), false);
+        let kept = filter_scenarios(&hcfg, all_flow_scenarios());
         assert!(
             !kept.iter().any(|s| s.flow == Flow::ConsumeBatch),
             "consume_batch survived the filter on a backend with no batch closure"
@@ -10032,25 +10210,128 @@ mod tests {
     fn kafka_keeps_consume_batch_once_a_closure_is_supplied() {
         let hcfg =
             HarnessConfig::<shove::InMemory>::new("kafka").with_batch_consume(dummy_batch_fn());
-        let kept = filter_scenarios(&hcfg, all_flow_scenarios(), false);
+        let kept = filter_scenarios(&hcfg, all_flow_scenarios());
         assert!(kept.iter().any(|s| s.flow == Flow::ConsumeBatch));
     }
 
     #[test]
     fn supervisor_path_drops_the_two_capability_holes() {
-        let hcfg = HarnessConfig::<shove::InMemory>::new("sqs");
-        let kept = filter_scenarios(&hcfg, all_flow_scenarios(), true);
+        let hcfg = sqs_like();
+        let kept = filter_scenarios(&hcfg, all_flow_scenarios());
         for hole in [Flow::ConsumerGroup, Flow::Broadcast] {
             assert!(!kept.iter().any(|s| s.flow == hole), "{hole} survived");
         }
         assert!(kept.iter().any(|s| s.flow == Flow::Supervisor));
+        assert!(!kept.iter().any(|s| s.flow == Flow::ConsumeParallel));
         assert!(kept.iter().any(|s| s.flow == Flow::ConsumeFifo));
+    }
+
+    #[test]
+    fn a_nats_core_shaped_backend_runs_its_supported_flows_as_consume_parallel() {
+        // Rungs, because this backend's consume flows run no drain.
+        let cli = cli_args(&["--flow", "all", "--consumers", "1", "--load-rates", "1000"]);
+        let hcfg = nats_core_like();
+        let kept = filter_scenarios(
+            &hcfg,
+            build_scenarios(&cli, hcfg.parallel_flow, SEQ_SHARDS, None),
+        );
+        for hole in [Flow::ConsumerGroup, Flow::ConsumeFifo, Flow::DlqDrain] {
+            assert!(!kept.iter().any(|s| s.flow == hole), "{hole} survived");
+        }
+        for run in [Flow::ConsumeParallel, Flow::ConsumeBatch, Flow::Broadcast] {
+            assert!(kept.iter().any(|s| s.flow == run), "{run} was dropped");
+        }
+        assert!(!kept.iter().any(|s| s.flow == Flow::Supervisor));
+    }
+
+    #[test]
+    fn a_drainless_backend_keeps_its_rungs_and_drops_every_drain_row() {
+        let cli = cli_args(&[
+            "--tier",
+            "moderate",
+            "--handler",
+            "zero",
+            "--flow",
+            "consume-parallel,consume-batch,publish-single",
+            "--consumers",
+            "1,2",
+            "--load-rates",
+            "1000,5000",
+        ]);
+        let hcfg = nats_core_like();
+        let scenarios = select_scenarios(&cli, &hcfg, hcfg.parallel_flow).expect("must run");
+        assert!(
+            scenarios.iter().all(|s| s.drain.is_none()),
+            "a drain survived"
+        );
+        // Two rungs per (flow, consumers) cell for the two ladder flows, and
+        // the publish flow untouched.
+        let rungs = scenarios.iter().filter(|s| s.load.is_some()).count();
+        assert_eq!(rungs, 2 * 2 * 2, "{scenarios:?}");
+        assert!(scenarios.iter().any(|s| s.flow == Flow::PublishSingle));
+
+        // The same selection on a backend that drains keeps one drain per cell.
+        let draining =
+            HarnessConfig::<shove::InMemory>::new("redis").with_batch_consume(dummy_batch_fn());
+        let drains = select_scenarios(&cli, &draining, Flow::ConsumerGroup)
+            .expect("must run")
+            .iter()
+            .filter(|s| s.drain.is_some())
+            .count();
+        assert_eq!(drains, 2 * 2);
+    }
+
+    #[test]
+    fn a_drainless_backend_refuses_a_consume_flow_without_a_ladder() {
+        let hcfg = nats_core_like();
+        let err = select_scenarios(
+            &cli_args(&["--flow", "consume-parallel"]),
+            &hcfg,
+            hcfg.parallel_flow,
+        )
+        .expect_err("nothing would run");
+        assert!(
+            err.contains("--load-rates") && err.contains("consume-parallel"),
+            "{err}"
+        );
+
+        // A selection with no ladder flow has nothing to lose.
+        assert!(
+            select_scenarios(
+                &cli_args(&["--flow", "publish-single,broadcast"]),
+                &hcfg,
+                hcfg.parallel_flow
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn the_pinned_drain_flags_are_inert_on_a_drainless_backend_and_named_as_such() {
+        let cli = cli_args(&[
+            "--flow",
+            "consume-parallel",
+            "--load-rates",
+            "1000",
+            "--drain-messages",
+            "6000000",
+            "--drain-max-bytes",
+            "3221225472",
+        ]);
+        let note = inert_drain_flags_note(&cli, &nats_core_like()).expect("a note");
+        assert!(
+            note.contains("--drain-messages") && note.contains("--drain-max-bytes"),
+            "{note}"
+        );
+        assert_eq!(inert_drain_flags_note(&cli, &sqs_like()), None);
+        let hcfg = nats_core_like();
+        assert!(select_scenarios(&cli, &hcfg, hcfg.parallel_flow).is_ok());
     }
 
     #[test]
     fn group_path_runs_consume_parallel_and_drops_the_sqs_spelling() {
         let hcfg = HarnessConfig::<shove::InMemory>::new("redis");
-        let kept = filter_scenarios(&hcfg, all_flow_scenarios(), false);
+        let kept = filter_scenarios(&hcfg, all_flow_scenarios());
         assert!(kept.iter().any(|s| s.flow == Flow::ConsumeParallel));
         assert!(!kept.iter().any(|s| s.flow == Flow::Supervisor));
     }
@@ -10059,7 +10340,7 @@ mod tests {
     fn every_dropped_flow_states_a_reason() {
         let hcfg = HarnessConfig::<shove::InMemory>::new("redis");
         for flow in Flow::ALL {
-            if let Some(reason) = skip_reason(&hcfg, flow, false) {
+            if let Some(reason) = skip_reason(&hcfg, flow) {
                 assert!(
                     reason.len() > 20,
                     "{flow} was dropped with a non-reason: {reason:?}"
@@ -10070,14 +10351,13 @@ mod tests {
 
     #[test]
     fn no_kept_flow_is_also_listed_as_unsupported() {
-        for supervisor_only in [false, true] {
-            let hcfg = HarnessConfig::<shove::InMemory>::new("b");
-            let unsupported = if supervisor_only {
-                unsupported_for_supervisor_backend(&hcfg)
-            } else {
-                unsupported_for_group_backend(&hcfg)
-            };
-            let kept = filter_scenarios(&hcfg, all_flow_scenarios(), supervisor_only);
+        for hcfg in [
+            HarnessConfig::<shove::InMemory>::new("b"),
+            sqs_like(),
+            nats_core_like(),
+        ] {
+            let unsupported = unsupported_flows(&hcfg);
+            let kept = filter_scenarios(&hcfg, all_flow_scenarios());
             for s in &kept {
                 assert!(
                     !unsupported.iter().any(|u| u.flow == s.flow.as_str()),
@@ -11883,12 +12163,12 @@ mod tests {
         // cause instead of reconstructing one from the filtered list.
         let hcfg = HarnessConfig::<shove::InMemory>::new("inmemory");
         let scenarios =
-            select_scenarios(&cli, &hcfg, Flow::ConsumerGroup, false).expect("must not refuse");
+            select_scenarios(&cli, &hcfg, Flow::ConsumerGroup).expect("must not refuse");
         assert!(
             !scenarios.iter().any(|s| s.flow == Flow::ConsumeBatch),
             "the closure-less backend kept a batch scenario"
         );
-        let skip = skip_reason(&hcfg, Flow::ConsumeBatch, false);
+        let skip = skip_reason(&hcfg, Flow::ConsumeBatch);
         let note = inert_batch_flags_note(&cli, &selected, skip.as_deref())
             .expect("must note the inert flag");
         assert!(note.contains("--batch-max-size"), "{note}");
@@ -11898,9 +12178,9 @@ mod tests {
         let hcfg =
             HarnessConfig::<shove::InMemory>::new("kafka").with_batch_consume(dummy_batch_fn());
         let scenarios =
-            select_scenarios(&cli, &hcfg, Flow::ConsumerGroup, false).expect("must not refuse");
+            select_scenarios(&cli, &hcfg, Flow::ConsumerGroup).expect("must not refuse");
         assert!(scenarios.iter().any(|s| s.flow == Flow::ConsumeBatch));
-        let skip = skip_reason(&hcfg, Flow::ConsumeBatch, false);
+        let skip = skip_reason(&hcfg, Flow::ConsumeBatch);
         assert_eq!(skip, None, "a batch-capable backend must not skip the flow");
         assert_eq!(
             inert_batch_flags_note(&cli, &selected, skip.as_deref()),
@@ -11913,8 +12193,8 @@ mod tests {
         let bare = cli_args(&["--flow", "consume-batch,consumer-group"]);
         let bare_selected = selected_flows(&bare, Flow::ConsumerGroup);
         let hcfg = HarnessConfig::<shove::InMemory>::new("inmemory");
-        select_scenarios(&bare, &hcfg, Flow::ConsumerGroup, false).expect("must not refuse");
-        let skip = skip_reason(&hcfg, Flow::ConsumeBatch, false);
+        select_scenarios(&bare, &hcfg, Flow::ConsumerGroup).expect("must not refuse");
+        let skip = skip_reason(&hcfg, Flow::ConsumeBatch);
         assert_eq!(
             inert_batch_flags_note(&bare, &bare_selected, skip.as_deref()),
             None
@@ -12031,13 +12311,13 @@ mod tests {
         // guard. Both the group and supervisor paths go through it.
         let cli = cli_args(&["--flow", "consumer-group", "--batch-max-size", "50"]);
         let hcfg = HarnessConfig::<shove::InMemory>::new("inmemory");
-        let err = select_scenarios(&cli, &hcfg, Flow::ConsumerGroup, false)
-            .expect_err("group path must refuse");
+        let err =
+            select_scenarios(&cli, &hcfg, Flow::ConsumerGroup).expect_err("group path must refuse");
         assert!(err.contains("--batch-max-size"), "{err}");
 
         let cli = cli_args(&["--flow", "supervisor", "--batch-max-age-ms", "99"]);
-        let hcfg = HarnessConfig::<shove::InMemory>::new("sqs");
-        let err = select_scenarios(&cli, &hcfg, Flow::Supervisor, true)
+        let hcfg = sqs_like();
+        let err = select_scenarios(&cli, &hcfg, Flow::Supervisor)
             .expect_err("supervisor path must refuse");
         assert!(err.contains("--batch-max-age-ms"), "{err}");
     }
@@ -12121,12 +12401,12 @@ mod tests {
         let hcfg = HarnessConfig::<shove::InMemory>::new("inmemory");
         // The dependents without the ladder they shape.
         let cli = cli_args(&["--load-window-secs", "5"]);
-        let err = select_scenarios(&cli, &hcfg, Flow::ConsumerGroup, false).unwrap_err();
+        let err = select_scenarios(&cli, &hcfg, Flow::ConsumerGroup).unwrap_err();
         assert!(err.contains("--load-window-secs"), "{err}");
         // `--load-producers` also sizes a drain's fill, so it is read wherever
         // an offered-load flow is selected — and refused where none is.
         let cli = cli_args(&["--load-producers", "2"]);
-        let scenarios = select_scenarios(&cli, &hcfg, Flow::ConsumerGroup, false)
+        let scenarios = select_scenarios(&cli, &hcfg, Flow::ConsumerGroup)
             .expect("the fill reads --load-producers");
         assert!(
             scenarios
@@ -12136,7 +12416,7 @@ mod tests {
             "{scenarios:?}"
         );
         let cli = cli_args(&["--flow", "publish-batch", "--load-producers", "2"]);
-        let err = select_scenarios(&cli, &hcfg, Flow::ConsumerGroup, false).unwrap_err();
+        let err = select_scenarios(&cli, &hcfg, Flow::ConsumerGroup).unwrap_err();
         assert!(err.contains("--load-producers"), "{err}");
         // The ladder with no flow that runs a paced producer.
         let cli = cli_args(&[
@@ -12145,11 +12425,11 @@ mod tests {
             "--load-rates",
             "5000",
         ]);
-        let err = select_scenarios(&cli, &hcfg, Flow::ConsumerGroup, false).unwrap_err();
+        let err = select_scenarios(&cli, &hcfg, Flow::ConsumerGroup).unwrap_err();
         assert!(err.contains("--load-rates"), "{err}");
         // And accepted where a load flow is selected.
         let cli = cli_args(&["--flow", "consumer-group", "--load-rates", "5000"]);
-        assert!(select_scenarios(&cli, &hcfg, Flow::ConsumerGroup, false).is_ok());
+        assert!(select_scenarios(&cli, &hcfg, Flow::ConsumerGroup).is_ok());
         // Zero is refused at parse time for both dependents.
         assert!(Cli::try_parse_from(["stress", "--load-window-secs", "0"]).is_err());
         assert!(Cli::try_parse_from(["stress", "--load-producers", "0"]).is_err());
@@ -12761,11 +13041,11 @@ mod tests {
         let hcfg = HarnessConfig::<shove::InMemory>::new("inmemory");
         // The cap without the corpus it caps.
         let cli = cli_args(&["--drain-max-bytes", "1024"]);
-        let err = select_scenarios(&cli, &hcfg, Flow::ConsumerGroup, false).unwrap_err();
+        let err = select_scenarios(&cli, &hcfg, Flow::ConsumerGroup).unwrap_err();
         assert!(err.contains("--drain-max-bytes"), "{err}");
         // A corpus with no flow that drains one.
         let cli = cli_args(&["--flow", "publish-batch", "--drain-messages", "1000"]);
-        let err = select_scenarios(&cli, &hcfg, Flow::ConsumerGroup, false).unwrap_err();
+        let err = select_scenarios(&cli, &hcfg, Flow::ConsumerGroup).unwrap_err();
         assert!(err.contains("--drain-messages"), "{err}");
         // A cap that admits no message at a selected payload is refused, not
         // clamped.
@@ -12777,11 +13057,11 @@ mod tests {
             "--payload",
             "64",
         ]);
-        let err = select_scenarios(&cli, &hcfg, Flow::ConsumerGroup, false).unwrap_err();
+        let err = select_scenarios(&cli, &hcfg, Flow::ConsumerGroup).unwrap_err();
         assert!(err.contains("64 B"), "{err}");
         // And accepted where a consume flow is selected.
         let cli = cli_args(&["--drain-messages", "1000"]);
-        assert!(select_scenarios(&cli, &hcfg, Flow::ConsumerGroup, false).is_ok());
+        assert!(select_scenarios(&cli, &hcfg, Flow::ConsumerGroup).is_ok());
         // Zero is refused at parse time for both.
         assert!(Cli::try_parse_from(["stress", "--drain-messages", "0"]).is_err());
         assert!(Cli::try_parse_from(["stress", "--drain-max-bytes", "0"]).is_err());
@@ -12791,10 +13071,10 @@ mod tests {
     fn a_drain_corpus_the_queue_cannot_hold_is_refused_before_the_sweep() {
         let hcfg = HarnessConfig::<shove::InMemory>::new("inmemory").with_prefill_capacity(500);
         let cli = cli_args(&["--flow", "consumer-group", "--drain-messages", "1000"]);
-        let err = select_scenarios(&cli, &hcfg, Flow::ConsumerGroup, false).unwrap_err();
+        let err = select_scenarios(&cli, &hcfg, Flow::ConsumerGroup).unwrap_err();
         assert!(err.contains("holds at most 500"), "{err}");
         let cli = cli_args(&["--flow", "consumer-group", "--drain-messages", "500"]);
-        assert!(select_scenarios(&cli, &hcfg, Flow::ConsumerGroup, false).is_ok());
+        assert!(select_scenarios(&cli, &hcfg, Flow::ConsumerGroup).is_ok());
     }
 
     #[test]

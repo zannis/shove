@@ -170,6 +170,7 @@ case "$target" in
   inmemory) example=inmemory_stress; features=inmemory;      needs_docker=0 ;;
   kafka)    example=kafka_stress;    features=kafka;         needs_docker=1 ;;
   nats)     example=nats_stress;     features=nats;          needs_docker=1 ;;
+  nats-core) example=nats_core_stress; features=nats-core;   needs_docker=1 ;;
   rabbitmq) example=rabbitmq_stress; features=rabbitmq;      needs_docker=1 ;;
   redis)    example=redis_stress;    features=redis-streams; needs_docker=1 ;;
   sqs)      example=sqs_stress;      features=aws-sns-sqs;   needs_docker=1 ;;
@@ -182,7 +183,7 @@ case "$target" in
     cargo nextest run --no-default-features -E 'binary(chartgen)'
     exit 0
     ;;
-  *) die "unknown backend '$target' (inmemory|kafka|nats|rabbitmq|redis|sqs|charts)" ;;
+  *) die "unknown backend '$target' (inmemory|kafka|nats|nats-core|rabbitmq|redis|sqs|charts)" ;;
 esac
 
 if [ "$needs_docker" = 1 ]; then
@@ -229,6 +230,9 @@ echo "backend:  $target ($example, --features $features)"
 echo "matrix:   ${MATRIX[*]} ${extra[*]:-}"
 if [ "$target" = sqs ]; then
   echo "deviation: drain corpus $SQS_DRAIN_MESSAGES, not the pinned 6000000, and FIFO corpus $SQS_FIFO_MESSAGES per FIFO worker — see the comments in this script"
+fi
+if [ "$target" = nats-core ]; then
+  echo "deviation: no drain rows — core NATS keeps nothing for a consumer not yet listening, so the consume flows run only the offered-load ladder and the --drain-* knobs are inert"
 fi
 if [ "$target" = inmemory ]; then
   echo "deviation: drain byte cap $INMEMORY_DRAIN_MAX_BYTES, not the pinned 3221225472, so the 64 KiB leg drains 524288 messages rather than 49152 and the 1 KiB leg the pinned 6000000 rather than 3145728 — see the comments in this script"

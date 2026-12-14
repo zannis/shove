@@ -381,6 +381,11 @@ path = "examples/nats/stress.rs"
 required-features = ["nats"]
 
 [[example]]
+name = "nats_core_stress"
+path = "examples/nats_core/stress.rs"
+required-features = ["nats-core"]
+
+[[example]]
 name = "nats_audited_consumer"
 path = "examples/nats/audited_consumer.rs"
 required-features = ["nats", "audit"]

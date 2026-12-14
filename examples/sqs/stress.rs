@@ -22,7 +22,7 @@ use testcontainers::runners::AsyncRunner;
 use testcontainers_modules::localstack::LocalStack;
 
 use harness::{
-    BatchConsumeFn, DlqDrainFn, HarnessConfig, StressTestTopic, run_supervisor_scenarios,
+    BatchConsumeFn, DlqDrainFn, Flow, HarnessConfig, StressTestTopic, run_supervisor_scenarios,
 };
 
 /// SQS caps `ReceiveMessage` batches at 10.
@@ -244,7 +244,7 @@ async fn main() {
         })
     });
 
-    let hcfg = HarnessConfig::<Sqs>::new("sqs")
+    let hcfg = declare_capability_holes(HarnessConfig::<Sqs>::new("sqs"))
         .with_prefetch_cap(SQS_PREFETCH_CAP)
         .with_batch_size_cap(SQS_BATCH_SIZE_CAP)
         .with_publish_chunk_size(SQS_PUBLISH_CHUNK)
@@ -296,6 +296,26 @@ async fn main() {
         },
     )
     .await;
+}
+
+/// What this backend cannot run, as `unsupported[]` records it, and the
+/// results schema's `supervisor` spelling of its plain `run` measurement.
+///
+/// `consume_fifo` is deliberately absent: SQS does implement `run_fifo`, and
+/// listing it here would misreport a measured capability as a missing one.
+fn declare_capability_holes(hcfg: HarnessConfig<Sqs>) -> HarnessConfig<Sqs> {
+    hcfg.with_supervisor_spelling()
+        .unsupported(
+            Flow::ConsumerGroup,
+            "SQS does not implement HasCoordinatedGroups — it has no broker-side group \
+             coordinator, so shove uses ConsumerSupervisor (N independent pollers) instead",
+        )
+        .unsupported(
+            Flow::Broadcast,
+            "SQS does not implement HasBroadcast — per-process fan-out needs a real queue plus \
+             an SNS subscription whose lifecycle shove does not manage, and a leaked queue \
+             costs money forever",
+        )
 }
 
 /// Map the scenario's batch knobs onto shove's [`BatchConsumerOptions`].
@@ -433,6 +453,15 @@ mod tests {
     use std::num::{NonZeroU64, NonZeroUsize};
 
     use super::*;
+
+    #[test]
+    fn sqs_declares_group_and_broadcast_and_spells_its_parallel_flow_supervisor() {
+        let hcfg = declare_capability_holes(HarnessConfig::<Sqs>::new("sqs"));
+        let declared: Vec<&str> = hcfg.unsupported.iter().map(|u| u.flow.as_str()).collect();
+        assert_eq!(declared, ["consumer_group", "broadcast"]);
+        assert_eq!(hcfg.parallel_flow, Flow::Supervisor);
+        assert!(hcfg.drainless.is_none());
+    }
 
     #[test]
     fn the_cli_batch_knobs_reach_batch_consumer_options() {
