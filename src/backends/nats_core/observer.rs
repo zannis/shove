@@ -556,15 +556,12 @@ mod tests {
 
         #[cfg(feature = "metrics")]
         mod gauge {
-            use std::collections::HashMap;
-            use std::sync::Mutex;
-
-            use metrics_util::CompositeKey;
-            use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
-
             use super::*;
             use crate::backends::nats_core::NatsCoreClient;
             use crate::backends::nats_core::test_support::connect_with_capacity;
+            use crate::backends::nats_core::test_support::totals::{
+                Totals, counter, gauge, install,
+            };
             use testcontainers::ImageExt;
             use testcontainers::core::ContainerPort;
             use testcontainers::runners::AsyncRunner;
@@ -594,56 +591,8 @@ mod tests {
 
             const OUTAGE: &str = "shove_connection_outage_seconds";
 
-            /// Reads the debugging recorder, which zeroes every counter and
-            /// gauge a snapshot reads: counters are summed across reads, and a
-            /// gauge reads as its value last set since the previous read.
-            struct Recorder {
-                snapshotter: Snapshotter,
-                counters: Mutex<HashMap<CompositeKey, u64>>,
-            }
-
-            impl Recorder {
-                fn install() -> Self {
-                    let recorder = DebuggingRecorder::new();
-                    let snapshotter = recorder.snapshotter();
-                    recorder.install().expect("install debugging recorder");
-                    Self {
-                        snapshotter,
-                        counters: Mutex::default(),
-                    }
-                }
-
-                /// The gauge, and the running total of every counter named
-                /// `counter` whose labels include `labels`.
-                fn read(&self, counter: &str, labels: &[(&str, &str)]) -> (Option<f64>, u64) {
-                    let mut gauge = None;
-                    let mut counters = self.counters.lock().unwrap();
-                    for (key, .., value) in self.snapshotter.snapshot().into_vec() {
-                        match value {
-                            DebugValue::Counter(n) => *counters.entry(key).or_default() += n,
-                            DebugValue::Gauge(v) if key.key().name() == OUTAGE => {
-                                gauge = Some(v.into_inner());
-                            }
-                            _ => {}
-                        }
-                    }
-                    let total = counters
-                        .iter()
-                        .filter(|(key, _)| {
-                            let key = key.key();
-                            key.name() == counter
-                                && labels.iter().all(|(k, v)| {
-                                    key.labels().any(|l| l.key() == *k && l.value() == *v)
-                                })
-                        })
-                        .map(|(_, n)| n)
-                        .sum();
-                    (gauge, total)
-                }
-
-                fn outage(&self) -> Option<f64> {
-                    self.read(OUTAGE, &[]).0
-                }
+            fn outage(totals: &Totals) -> Option<f64> {
+                gauge(totals, OUTAGE, &[])
             }
 
             /// Stops the server and waits until the client's outage shows in
@@ -651,7 +600,7 @@ mod tests {
             async fn disconnect(
                 container: &testcontainers::ContainerAsync<NatsContainer>,
                 client: &NatsCoreClient,
-                recorder: &Recorder,
+                totals: &Totals,
             ) {
                 let mut status = client.connection_status();
                 container.stop().await.expect("stop the server");
@@ -660,7 +609,7 @@ mod tests {
                     .expect("the client notices the disconnect")
                     .expect("the status sender is alive");
                 let deadline = tokio::time::Instant::now() + TIMEOUT;
-                while !recorder.outage().is_some_and(|v| v > 0.0) {
+                while !outage(totals).is_some_and(|v| v > 0.0) {
                     assert!(
                         tokio::time::Instant::now() < deadline,
                         "the outage gauge never rose"
@@ -672,45 +621,45 @@ mod tests {
 
             #[tokio::test]
             async fn dropping_the_only_disconnected_client_resets_the_gauge() {
-                let recorder = Recorder::install();
+                let totals = install();
                 let (container, url) = start_pinned().await;
                 let client = connect(&url).await;
                 let observer = client.take_observer_task().expect("the observer task");
-                disconnect(&container, &client, &recorder).await;
+                disconnect(&container, &client, &totals).await;
 
                 drop(client);
                 tokio::time::timeout(TIMEOUT, observer)
                     .await
                     .expect("the observer stops")
                     .expect("the observer exits cleanly");
-                assert_eq!(recorder.outage(), Some(0.0));
+                assert_eq!(outage(&totals), Some(0.0));
                 assert_eq!(registry_len(), 0);
             }
 
             #[tokio::test]
             async fn shutting_down_a_disconnected_client_while_keeping_its_handle_stops_its_outage_counting()
              {
-                let recorder = Recorder::install();
+                let totals = install();
                 let (container, url) = start_pinned().await;
                 let client = connect(&url).await;
                 let observer = client.take_observer_task().expect("the observer task");
-                disconnect(&container, &client, &recorder).await;
+                disconnect(&container, &client, &totals).await;
 
                 client.shutdown().await;
                 tokio::time::timeout(TIMEOUT, observer)
                     .await
                     .expect("the observer stops")
                     .expect("the observer exits cleanly");
-                assert_eq!(recorder.outage(), Some(0.0));
+                assert_eq!(outage(&totals), Some(0.0));
                 assert_eq!(registry_len(), 0);
                 tokio::time::sleep(Duration::from_millis(1_500)).await;
-                assert_eq!(recorder.outage(), Some(0.0));
+                assert_eq!(outage(&totals), Some(0.0));
                 drop(client);
             }
 
             #[tokio::test]
             async fn restart_under_slow_consumer_event_saturation_still_counts_the_reconnect() {
-                let recorder = Recorder::install();
+                let totals = install();
                 let (container, url) = start_pinned().await;
                 let client = connect_with_capacity(&url, 1).await;
                 let _blocked = client
@@ -736,7 +685,8 @@ mod tests {
                 });
                 let deadline = tokio::time::Instant::now() + TIMEOUT;
                 loop {
-                    let (_, drops) = recorder.read(
+                    let drops = counter(
+                        &totals,
                         "shove_messages_discarded_total",
                         &[("topic", "unknown"), ("reason", "slow_consumer")],
                     );
@@ -765,7 +715,8 @@ mod tests {
                 assert_eq!(after.reconnects, 1);
                 tokio::time::sleep(Duration::from_millis(2_000)).await;
                 assert_eq!(status.borrow().reconnects, 1);
-                let (_, reconnected) = recorder.read(
+                let reconnected = counter(
+                    &totals,
                     "shove_connection_events_total",
                     &[("backend", "nats_core"), ("event", "reconnected")],
                 );

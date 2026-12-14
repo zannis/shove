@@ -197,11 +197,13 @@ pub(super) mod totals {
     use metrics_util::CompositeKey;
     use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 
-    /// Counter totals across reads: the debugging recorder resets a counter
-    /// each time a snapshot reads it.
+    /// Metric values across reads: the debugging recorder resets a counter
+    /// or gauge each time a snapshot reads it, so counters are summed across
+    /// reads and a gauge holds the value the latest read saw.
     pub(in crate::backends::nats_core) struct Totals {
         snapshotter: Snapshotter,
-        seen: Mutex<HashMap<CompositeKey, u64>>,
+        counters: Mutex<HashMap<CompositeKey, u64>>,
+        gauges: Mutex<HashMap<CompositeKey, f64>>,
     }
 
     /// Installs a debugging recorder as the global one.
@@ -211,7 +213,31 @@ pub(super) mod totals {
         recorder.install().expect("install debugging recorder");
         Totals {
             snapshotter,
-            seen: Mutex::default(),
+            counters: Mutex::default(),
+            gauges: Mutex::default(),
+        }
+    }
+
+    fn matches(key: &CompositeKey, name: &str, labels: &[(&str, &str)]) -> bool {
+        let key = key.key();
+        key.name() == name
+            && labels
+                .iter()
+                .all(|(k, v)| key.labels().any(|l| l.key() == *k && l.value() == *v))
+    }
+
+    /// Takes a snapshot into `totals`.
+    fn read(totals: &Totals) {
+        let mut counters = totals.counters.lock().unwrap();
+        let mut gauges = totals.gauges.lock().unwrap();
+        for (key, .., value) in totals.snapshotter.snapshot().into_vec() {
+            match value {
+                DebugValue::Counter(n) => *counters.entry(key).or_default() += n,
+                DebugValue::Gauge(v) => {
+                    gauges.insert(key, v.into_inner());
+                }
+                DebugValue::Histogram(_) => {}
+            }
         }
     }
 
@@ -221,22 +247,33 @@ pub(super) mod totals {
         name: &str,
         labels: &[(&str, &str)],
     ) -> u64 {
-        let mut seen = totals.seen.lock().unwrap();
-        for (key, .., value) in totals.snapshotter.snapshot().into_vec() {
-            if let DebugValue::Counter(n) = value {
-                *seen.entry(key).or_default() += n;
-            }
-        }
-        seen.iter()
-            .filter(|(key, _)| {
-                let key = key.key();
-                key.name() == name
-                    && labels
-                        .iter()
-                        .all(|(k, v)| key.labels().any(|l| l.key() == *k && l.value() == *v))
-            })
+        read(totals);
+        totals
+            .counters
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(key, _)| matches(key, name, labels))
             .map(|(_, n)| n)
             .sum()
+    }
+
+    /// The largest value a fresh read sees across the `name` gauge series
+    /// whose labels include `labels`; `None` before any was set.
+    pub(in crate::backends::nats_core) fn gauge(
+        totals: &Totals,
+        name: &str,
+        labels: &[(&str, &str)],
+    ) -> Option<f64> {
+        read(totals);
+        totals
+            .gauges
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(key, _)| matches(key, name, labels))
+            .map(|(_, v)| *v)
+            .reduce(f64::max)
     }
 
     /// The sum of every `shove_messages_discarded_total` series whose labels

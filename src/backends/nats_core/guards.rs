@@ -134,43 +134,16 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
-    use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
-
     use super::*;
     use crate::backends::nats_core::NatsCoreClient;
+    use crate::backends::nats_core::test_support::totals::{Totals, discarded, install};
     use crate::backends::nats_core::test_support::{
         TIMEOUT, connect, connect_with_capacity, start_server,
     };
 
-    fn install() -> Snapshotter {
-        let recorder = DebuggingRecorder::new();
-        let snapshotter = recorder.snapshotter();
-        recorder.install().expect("install debugging recorder");
-        snapshotter
-    }
-
-    /// `shove_messages_discarded_total{topic, reason}` since the last read:
-    /// the debugging recorder resets a counter each time it is read.
-    fn discarded(snapshotter: &Snapshotter, topic: &str, reason: &str) -> u64 {
-        snapshotter
-            .snapshot()
-            .into_vec()
-            .into_iter()
-            .filter(|(key, ..)| {
-                let key = key.key();
-                key.name() == "shove_messages_discarded_total"
-                    && key
-                        .labels()
-                        .any(|l| l.key() == "topic" && l.value() == topic)
-                    && key
-                        .labels()
-                        .any(|l| l.key() == "reason" && l.value() == reason)
-            })
-            .map(|(.., value)| match value {
-                DebugValue::Counter(n) => n,
-                other => panic!("not a counter: {other:?}"),
-            })
-            .sum()
+    /// `shove_messages_discarded_total{topic, reason="timeout"}`.
+    fn timeouts(totals: &Totals, topic: &str) -> u64 {
+        discarded(totals, &[("topic", topic), ("reason", "timeout")])
     }
 
     /// A subscription on `subject` holding `count` buffered messages.
@@ -224,27 +197,27 @@ mod tests {
 
     #[test]
     fn an_armed_guard_counts_one_discard_on_drop() {
-        let snapshotter = install();
+        let totals = install();
         drop(DiscardGuard::new(
             "guarded".into(),
             None,
             FailReason::Timeout,
         ));
-        assert_eq!(discarded(&snapshotter, "guarded", "timeout"), 1);
+        assert_eq!(timeouts(&totals, "guarded"), 1);
     }
 
     #[test]
     fn a_disarmed_guard_counts_nothing() {
-        let snapshotter = install();
+        let totals = install();
         let mut guard = DiscardGuard::new("guarded".into(), None, FailReason::Timeout);
         guard.disarm();
         drop(guard);
-        assert_eq!(discarded(&snapshotter, "guarded", "timeout"), 0);
+        assert_eq!(timeouts(&totals, "guarded"), 0);
     }
 
     #[tokio::test]
     async fn dropping_counts_a_buffer_larger_than_the_coop_budget() {
-        let snapshotter = install();
+        let totals = install();
         let server = start_server().await;
         let (_client, sub) = prefilled(&server.url, "guards-drop", 1024, 300).await;
 
@@ -254,33 +227,33 @@ mod tests {
             None,
             1024,
         ));
-        assert_eq!(discarded(&snapshotter, "guards-drop", "timeout"), 300);
+        assert_eq!(timeouts(&totals, "guards-drop"), 300);
     }
 
     #[tokio::test]
     async fn unsubscribe_counts_the_buffer_once() {
-        let snapshotter = install();
+        let totals = install();
         let server = start_server().await;
         let (_client, sub) = prefilled(&server.url, "guards-unsub", 1024, 200).await;
 
         let mut draining = DrainingSubscriber::new(sub, "guards-unsub".into(), None, 1024);
         draining.unsubscribe().await.expect("unsubscribe");
-        assert_eq!(discarded(&snapshotter, "guards-unsub", "timeout"), 200);
+        assert_eq!(timeouts(&totals, "guards-unsub"), 200);
         assert!(
             draining.next().await.is_none(),
             "the subscription is closed"
         );
         drop(draining);
         assert_eq!(
-            discarded(&snapshotter, "guards-unsub", "timeout"),
-            0,
+            timeouts(&totals, "guards-unsub"),
+            200,
             "nothing more is counted on drop"
         );
     }
 
     #[tokio::test]
     async fn the_drain_stops_at_the_poll_cap() {
-        let snapshotter = install();
+        let totals = install();
         let server = start_server().await;
         let count = DRAIN_POLL_CAP + 500;
         let (_client, sub) = prefilled(&server.url, "guards-cap", 10_000, count).await;
@@ -292,7 +265,7 @@ mod tests {
             10_000,
         ));
         assert_eq!(
-            discarded(&snapshotter, "guards-cap", "timeout"),
+            timeouts(&totals, "guards-cap"),
             u64::try_from(DRAIN_POLL_CAP).expect("cap fits")
         );
     }
