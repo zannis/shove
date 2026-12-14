@@ -568,23 +568,53 @@ mod tests {
     async fn a_round_cut_short_resumes_where_it_stopped() {
         let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
         let mut cursor = 0;
-        let all = numbered(50);
-        let mut covered = std::collections::HashSet::new();
-        for _ in 0..3 {
-            let round = run_round(
-                &all,
-                &mut cursor,
+        let all = numbered(200);
+        async fn round(
+            all: &[String],
+            cursor: &mut usize,
+            seen: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        ) -> Round {
+            run_round(
+                all,
+                cursor,
                 Duration::from_millis(100),
-                Duration::from_millis(70),
-                recording_sender(std::sync::Arc::clone(&seen), |_| Duration::from_millis(30)),
+                Duration::from_millis(50),
+                recording_sender(std::sync::Arc::clone(seen), |_| Duration::from_millis(30)),
             )
-            .await;
-            assert!(round.cut_short || cursor == 0);
-            if let Ok(mut s) = seen.lock() {
-                covered.extend(s.drain(..));
-            }
+            .await
         }
-        assert_eq!(covered.len(), 5, "every chunk was sent within three rounds");
+        let first = round(&all, &mut cursor, &seen).await;
+        assert!(
+            first.cut_short,
+            "20 chunks at 30ms, 8 at a time, cannot fit in 50ms"
+        );
+        assert!(cursor > 0 && cursor < 20, "cursor {cursor} did not advance");
+        let resume = format!("h{}", cursor * 10);
+        let mut covered: std::collections::HashSet<String> = seen
+            .lock()
+            .map(|mut s| s.drain(..).collect())
+            .unwrap_or_default();
+        assert!(!covered.contains(&resume));
+
+        round(&all, &mut cursor, &seen).await;
+        let second: Vec<String> = seen
+            .lock()
+            .map(|mut s| s.drain(..).collect())
+            .unwrap_or_default();
+        assert!(
+            second.contains(&resume),
+            "the next round did not start where the first stopped"
+        );
+        covered.extend(second);
+        for _ in 0..2 {
+            round(&all, &mut cursor, &seen).await;
+            covered.extend(
+                seen.lock()
+                    .map(|mut s| s.drain(..).collect::<Vec<_>>())
+                    .unwrap_or_default(),
+            );
+        }
+        assert_eq!(covered.len(), 20, "every chunk was sent within four rounds");
     }
 
     #[tokio::test]
