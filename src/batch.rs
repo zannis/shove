@@ -212,6 +212,18 @@ impl BatchReport {
         }
     }
 
+    /// The raw `failed` indices, before `resolve` normalises them.
+    #[cfg(test)]
+    pub(crate) fn failed_indices(&self) -> &[usize] {
+        &self.failed
+    }
+
+    /// The raw `unattempted` indices, before `resolve` normalises them.
+    #[cfg(test)]
+    pub(crate) fn unattempted_indices(&self) -> &[usize] {
+        &self.unattempted
+    }
+
     /// The representative error, if the batch did not fully succeed.
     pub(crate) fn first_err(&self) -> Option<&ShoveError> {
         self.first_err.as_ref()

@@ -513,14 +513,7 @@ mod tests {
         let server = start_server().await;
         let client = connect(&server.url).await;
         server._container.stop().await.expect("stop the server");
-        let deadline = tokio::time::Instant::now() + TIMEOUT;
-        while client.inner().connection_state() == State::Connected {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the client never noticed the server went away"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        wait_disconnected(&client).await;
         let mut publisher = NatsCorePublisher::new(client);
         publisher.flush_timeout = Duration::from_secs(1);
 
@@ -536,6 +529,93 @@ mod tests {
         assert!(
             matches!(&err, ShoveError::Connection(msg) if msg.contains("timed out")),
             "got {err:?}"
+        );
+    }
+
+    /// Waits until the client has noticed the server went away.
+    async fn wait_disconnected(client: &NatsCoreClient) {
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        while client.inner().connection_state() == State::Connected {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the client never noticed the server went away"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn sorted(indices: &[usize]) -> Vec<usize> {
+        let mut v = indices.to_vec();
+        v.sort_unstable();
+        v
+    }
+
+    #[tokio::test]
+    async fn explicit_rejection_survives_a_failed_final_flush() {
+        let server = start_server().await;
+        let client = connect(&server.url).await;
+        let oversize = vec![b'x'; max_payload(&client) + 1];
+        server._container.stop().await.expect("stop the server");
+        wait_disconnected(&client).await;
+        let mut publisher = NatsCorePublisher::new(client);
+        publisher.flush_timeout = Duration::from_secs(1);
+
+        let report = publisher
+            .publish_batch_report::<Plain>(&[b"0".to_vec(), oversize, b"2".to_vec()])
+            .await;
+
+        assert_eq!(sorted(report.failed_indices()), [1]);
+        assert_eq!(sorted(report.unattempted_indices()), [0, 2]);
+        assert!(
+            matches!(report.first_err(), Some(ShoveError::Connection(msg)) if msg.contains("timed out")),
+            "got {:?}",
+            report.first_err()
+        );
+    }
+
+    // No variant where the prefix flush succeeds: `Send` means the command
+    // channel is closed (async-nats 0.52 client.rs:46), and `flush()` sends on
+    // that same channel (client.rs:883), so it always fails after a `Send`.
+    #[tokio::test]
+    async fn send_break_mid_batch_leaves_the_prefix_and_rest_unattempted() {
+        let server = start_server().await;
+        let client = connect(&server.url).await;
+        let stats = client.inner().statistics();
+        let total = 400_000;
+        let mut batch: Vec<Vec<u8>> = (0..total).map(|_| vec![b'x'; 256]).collect();
+        batch[1] = vec![b'x'; max_payload(&client) + 1];
+        let publisher = NatsCorePublisher::new(client.clone());
+        let handle =
+            tokio::spawn(async move { publisher.publish_batch_report::<Bulk>(&batch).await });
+
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        while stats.out_messages.load(Ordering::Acquire) < 1_000 && !handle.is_finished() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the batch never started sending"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(!handle.is_finished(), "the batch finished before the drain");
+        client.inner().drain().await.expect("drain the client");
+
+        let report = tokio::time::timeout(TIMEOUT, handle)
+            .await
+            .expect("the batch returns once the client is closed")
+            .expect("the batch task does not panic");
+
+        assert!(
+            matches!(report.first_err(), Some(ShoveError::Connection(msg)) if msg.contains("publish failed")),
+            "the batch stopped on a send failure, got {:?}",
+            report.first_err()
+        );
+        assert_eq!(report.failed_indices(), [1], "failed is untouched");
+        let unattempted = sorted(report.unattempted_indices());
+        let expected: Vec<usize> = std::iter::once(0).chain(2..total).collect();
+        assert_eq!(unattempted.len(), expected.len());
+        assert_eq!(
+            unattempted, expected,
+            "the prefix and the rest are unattempted"
         );
     }
 
