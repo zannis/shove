@@ -102,6 +102,25 @@ define_topic!(
     codec = RawBytesCodec
 );
 
+define_topic!(
+    BadSubject,
+    Vec<u8>,
+    TopologyBuilder::new("core-sup-bad-subject")
+        .nats_subjects(["a b"])
+        .build(),
+    codec = RawBytesCodec
+);
+
+define_topic!(
+    OverlappingDlq,
+    Vec<u8>,
+    TopologyBuilder::new("core-sup-overlap")
+        .nats_subjects(["overlap-feed.>"])
+        .dlq_named("overlap-feed.dead")
+        .build(),
+    codec = RawBytesCodec
+);
+
 fn free_port() -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
     listener
@@ -243,6 +262,57 @@ async fn supervisor_register_refuses_a_sequenced_topic_without_declare() {
     };
     assert!(msg.contains("core-sup-seq"), "{msg}");
     assert!(msg.contains("NatsCore"), "{msg}");
+
+    let outcome = supervisor
+        .run_until_timeout(std::future::ready(()), TIMEOUT)
+        .await;
+    assert_eq!(
+        (outcome.errors, outcome.panics),
+        (0, 0),
+        "nothing was spawned"
+    );
+}
+
+#[tokio::test]
+async fn supervisor_register_refuses_an_invalid_subject() {
+    let (_server, url) = start_server().await;
+    let broker = broker(&url).await;
+    let mut supervisor = broker.consumer_supervisor();
+
+    let err = supervisor
+        .register::<BadSubject, _>(Recorder::default(), ConsumerOptions::new())
+        .expect_err("a subject with whitespace is refused");
+    let ShoveError::Topology(msg) = err else {
+        panic!("expected ShoveError::Topology, got {err:?}");
+    };
+    assert!(msg.contains("core-sup-bad-subject"), "{msg}");
+    assert!(msg.contains("a b"), "{msg}");
+
+    let outcome = supervisor
+        .run_until_timeout(std::future::ready(()), TIMEOUT)
+        .await;
+    assert_eq!(
+        (outcome.errors, outcome.panics),
+        (0, 0),
+        "nothing was spawned"
+    );
+}
+
+#[tokio::test]
+async fn overlapping_dlq_is_refused_at_registration() {
+    let (_server, url) = start_server().await;
+    let broker = broker(&url).await;
+    let mut supervisor = broker.consumer_supervisor();
+
+    let err = supervisor
+        .register::<OverlappingDlq, _>(Recorder::rejecting(), ConsumerOptions::new())
+        .expect_err("a DLQ the topic subscribes to is refused");
+    let ShoveError::Topology(msg) = err else {
+        panic!("expected ShoveError::Topology, got {err:?}");
+    };
+    assert!(msg.contains("core-sup-overlap"), "{msg}");
+    assert!(msg.contains("overlap-feed.dead"), "{msg}");
+    assert!(msg.contains("would re-deliver dead letters"), "{msg}");
 
     let outcome = supervisor
         .run_until_timeout(std::future::ready(()), TIMEOUT)

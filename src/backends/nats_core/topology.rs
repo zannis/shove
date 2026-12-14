@@ -5,9 +5,10 @@ use crate::topic::Topic;
 use crate::topology::QueueTopology;
 
 /// Refuses a topology core NATS cannot honour, with `ShoveError::Topology`:
-/// sequencing, a JetStream stream config, `external()`, and a
-/// `nats_subjects()` list that is not exactly one valid subject.
-/// DLQ and hold-queue options are accepted.
+/// sequencing, a JetStream stream config, `external()`, a `nats_subjects()`
+/// list that is not exactly one entry, an invalid subscribe subject,
+/// queue-group name or DLQ subject, and a DLQ subject the topic's own
+/// subscription matches. DLQ and hold-queue options are otherwise accepted.
 pub(crate) fn validate_core_topology(topology: &QueueTopology) -> Result<()> {
     let queue = topology.queue();
     if topology.sequencing().is_some() {
@@ -32,32 +33,89 @@ pub(crate) fn validate_core_topology(topology: &QueueTopology) -> Result<()> {
             ),
         ));
     }
-    if let Some(subjects) = topology.nats_stream_subjects() {
-        let [subject] = subjects else {
+    if let Some(subjects) = topology.nats_stream_subjects()
+        && subjects.len() != 1
+    {
+        return Err(ShoveError::Topology(format!(
+            "topic '{queue}' sets {} `nats_subjects()` entries: NatsCore subscribes to \
+             exactly one subject; declare one topic per subject",
+            subjects.len()
+        )));
+    }
+    if !valid_queue_group(queue) {
+        return Err(ShoveError::Topology(format!(
+            "topic '{queue}' cannot be used as a NATS queue group: the name must be \
+             non-empty, with no whitespace and no `*` or `>`"
+        )));
+    }
+    let subject = subscribe_subject(topology);
+    if !valid_subscribe_subject(subject) {
+        return Err(ShoveError::Topology(format!(
+            "topic '{queue}' subscribes to '{subject}', which is not a valid NATS subject: \
+             tokens are separated by `.` and non-empty, there is no whitespace, `*` and `>` \
+             are whole tokens only, and `>` is the last token"
+        )));
+    }
+    if let Some(dlq) = topology.dlq() {
+        if !valid_subscribe_subject(dlq) || has_wildcard(dlq) {
             return Err(ShoveError::Topology(format!(
-                "topic '{queue}' sets {} `nats_subjects()` entries: NatsCore subscribes to \
-                 exactly one subject; declare one topic per subject",
-                subjects.len()
+                "topic '{queue}' has the DLQ subject '{dlq}', which is not a valid concrete \
+                 NATS subject: tokens are separated by `.` and non-empty, with no whitespace \
+                 and no `*` or `>`"
             )));
-        };
-        if !valid_subject(subject) {
+        }
+        if subject_matches(subject, dlq) {
             return Err(ShoveError::Topology(format!(
-                "topic '{queue}' sets `nats_subjects([\"{subject}\"])`, which is not a valid \
-                 NATS subject: every token must be non-empty and `>` must be the last token"
+                "topic '{queue}' has the DLQ subject '{dlq}', which is matched by the topic's \
+                 own subscription '{subject}' and would re-deliver dead letters; pick a DLQ \
+                 subject outside it with `dlq_named()`"
             )));
         }
     }
     Ok(())
 }
 
-fn valid_subject(subject: &str) -> bool {
+// Mirrors async-nats 0.52 `is_valid_queue_group` (lib.rs:1884, crate-private), plus no wildcards.
+fn valid_queue_group(name: &str) -> bool {
+    !name.is_empty() && !name.contains([' ', '\t', '\r', '\n', '*', '>'])
+}
+
+// async-nats 0.52 `Subject::validated` (subject.rs:155) ignores wildcards; nats-server's token rules added.
+fn valid_subscribe_subject(subject: &str) -> bool {
+    if async_nats::Subject::validated(subject).is_err() {
+        return false;
+    }
     let mut tokens = subject.split('.').peekable();
     while let Some(token) = tokens.next() {
-        if token.is_empty() || (token == ">" && tokens.peek().is_some()) {
+        let wildcard = token == "*" || token == ">";
+        if token.is_empty()
+            || (!wildcard && token.contains(['*', '>']))
+            || (token == ">" && tokens.peek().is_some())
+        {
             return false;
         }
     }
     true
+}
+
+fn has_wildcard(subject: &str) -> bool {
+    subject.split('.').any(|token| token == "*" || token == ">")
+}
+
+/// Whether the subscription `pattern` receives messages published to
+/// `subject`: `*` matches exactly one token, `>` one or more trailing tokens.
+fn subject_matches(pattern: &str, subject: &str) -> bool {
+    let mut subject_tokens = subject.split('.');
+    for token in pattern.split('.') {
+        if token == ">" {
+            return subject_tokens.next().is_some();
+        }
+        match subject_tokens.next() {
+            Some(literal) if token == "*" || token == literal => {}
+            _ => return false,
+        }
+    }
+    subject_tokens.next().is_none()
 }
 
 /// The subject every subscription reading the topic listens on: its
@@ -74,7 +132,7 @@ pub(crate) fn subscribe_subject(topology: &QueueTopology) -> &str {
 pub(crate) fn publish_subject(topology: &QueueTopology) -> Result<&str> {
     validate_core_topology(topology)?;
     let subject = subscribe_subject(topology);
-    if subject.split('.').any(|token| token == "*" || token == ">") {
+    if has_wildcard(subject) {
         return Err(ShoveError::Topology(format!(
             "topic '{}' subscribes to '{subject}': a NatsCore topic with a wildcard subject \
              cannot be published to",
@@ -186,13 +244,150 @@ mod tests {
         assert_refused(&empty);
     }
 
-    #[test]
-    fn validator_refuses_malformed_subjects() {
-        for subject in ["a..b", ".a", "a.", "a.>.b", ">.a"] {
-            let mut topology = TopologyBuilder::new("q").build();
-            topology.nats_stream_subjects = Some(vec![subject.to_string()]);
-            assert_refused(&topology);
+    fn assert_refused_with(topology: &QueueTopology, needle: &str) {
+        match validate_core_topology(topology) {
+            Err(ShoveError::Topology(msg)) => {
+                assert!(
+                    msg.contains(&format!("'{}'", topology.queue())),
+                    "the refusal names the queue: {msg}"
+                );
+                assert!(msg.contains(needle), "the refusal names {needle:?}: {msg}");
+            }
+            other => panic!("expected a topology refusal, got {other:?}"),
         }
+    }
+
+    fn with_subject(subject: &str) -> QueueTopology {
+        let mut topology = TopologyBuilder::new("q").build();
+        topology.nats_stream_subjects = Some(vec![subject.to_string()]);
+        topology
+    }
+
+    #[test]
+    fn validator_refuses_whitespace_in_the_subject() {
+        for subject in ["a b", "a\tb", "a.b\r", "\na"] {
+            assert_refused_with(&with_subject(subject), subject);
+        }
+    }
+
+    #[test]
+    fn validator_refuses_a_partial_wildcard_token() {
+        for subject in ["a*", "a.b*", "*a.b", "a.b>", "a.>b"] {
+            assert_refused_with(&with_subject(subject), subject);
+        }
+    }
+
+    #[test]
+    fn validator_refuses_a_full_wildcard_that_is_not_last() {
+        for subject in ["a.>.b", ">.a", ">.>"] {
+            assert_refused_with(&with_subject(subject), subject);
+        }
+    }
+
+    #[test]
+    fn validator_refuses_an_empty_token() {
+        for subject in ["a..b", ".a", "a.", "."] {
+            assert_refused_with(&with_subject(subject), subject);
+        }
+    }
+
+    #[test]
+    fn validator_refuses_an_invalid_queue_name() {
+        for queue in ["a b", "q\t", "q*", "q.>", "*"] {
+            let topology = TopologyBuilder::new(queue)
+                .nats_subjects(["ok.subject"])
+                .build();
+            assert_refused_with(&topology, "queue group");
+        }
+        let mut empty = TopologyBuilder::new("q").nats_subjects(["ok"]).build();
+        empty.queue = String::new();
+        match validate_core_topology(&empty) {
+            Err(ShoveError::Topology(msg)) => assert!(msg.contains("queue group"), "{msg}"),
+            other => panic!("expected a topology refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validator_refuses_an_invalid_dlq_name() {
+        for dlq in [
+            "dead.*",
+            "dead.>",
+            ">",
+            "dead*",
+            "dead letters",
+            "dead..x",
+            "",
+        ] {
+            let topology = TopologyBuilder::new("q")
+                .nats_subjects(["feed.>"])
+                .dlq_named(dlq)
+                .build();
+            assert_refused_with(&topology, "DLQ");
+        }
+    }
+
+    #[test]
+    fn subject_matches_follows_the_nats_rules() {
+        assert!(subject_matches("a.b", "a.b"));
+        assert!(subject_matches("a.*", "a.b"));
+        assert!(subject_matches("*.b", "a.b"));
+        assert!(subject_matches("*", "worker-dlq"));
+        assert!(subject_matches("a.>", "a.b"));
+        assert!(subject_matches("a.>", "a.b.c.d"));
+        assert!(subject_matches(">", "a"));
+        assert!(subject_matches(">", "a.b.c"));
+        assert!(subject_matches("a.*.>", "a.b.c"));
+
+        assert!(!subject_matches("a.b", "a.c"));
+        assert!(!subject_matches("a.b", "a.b.c"));
+        assert!(!subject_matches("a.b.c", "a.b"));
+        assert!(!subject_matches("a.*", "a"));
+        assert!(!subject_matches("a.*", "a.b.c"));
+        assert!(!subject_matches("*", "a.b"));
+        assert!(!subject_matches("a.>", "a"));
+        assert!(!subject_matches("a.*.>", "a.b"));
+        assert!(!subject_matches("b.>", "a.b"));
+    }
+
+    #[test]
+    fn validator_refuses_a_dlq_its_own_subscription_matches() {
+        let named = TopologyBuilder::new("worker")
+            .nats_subjects(["feed.>"])
+            .dlq_named("feed.dead")
+            .build();
+        assert_refused_with(&named, "would re-deliver dead letters");
+
+        let derived = TopologyBuilder::new("worker")
+            .nats_subjects([">"])
+            .dlq()
+            .build();
+        assert_refused_with(&derived, "would re-deliver dead letters");
+
+        let single = TopologyBuilder::new("worker")
+            .nats_subjects(["*"])
+            .dlq()
+            .build();
+        assert_refused_with(&single, "would re-deliver dead letters");
+
+        let exact = TopologyBuilder::new("worker")
+            .nats_subjects(["feed.dead"])
+            .dlq_named("feed.dead")
+            .build();
+        assert_refused_with(&exact, "would re-deliver dead letters");
+    }
+
+    #[test]
+    fn validator_accepts_a_dlq_outside_the_subscription() {
+        let named = TopologyBuilder::new("worker")
+            .nats_subjects(["feed.>"])
+            .dlq_named("dead.feed")
+            .build();
+        assert!(validate_core_topology(&named).is_ok());
+        let derived = TopologyBuilder::new("worker")
+            .nats_subjects(["feed.*"])
+            .dlq()
+            .build();
+        assert!(validate_core_topology(&derived).is_ok());
     }
 
     #[test]
