@@ -63,7 +63,7 @@ use shove::codec::Codec;
 use shove::consumer::ConsumerOptions;
 use shove::define_topic;
 use shove::handler::MessageHandler;
-use shove::markers::Nats;
+use shove::markers::NatsJetStream;
 use shove::metadata::{DeadMessageMetadata, MessageMetadata};
 use shove::nats::{NatsClient, NatsConfig, NatsConsumer};
 use shove::outcome::Outcome;
@@ -154,8 +154,8 @@ impl TestBroker {
         }
     }
 
-    fn broker(&self) -> Broker<Nats> {
-        Broker::<Nats>::from_client(self.client.clone())
+    fn broker(&self) -> Broker<NatsJetStream> {
+        Broker::<NatsJetStream>::from_client(self.client.clone())
     }
 
     fn client(&self) -> NatsClient {
@@ -359,7 +359,7 @@ async fn dlq_drain_records_message_size_under_the_source_topic() {
             .run::<Orders, _>(
                 handler,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(main_shutdown)
                     .with_prefetch_count(1)
                     .with_consumer_group(MAIN_GROUP),

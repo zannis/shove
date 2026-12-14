@@ -1,16 +1,19 @@
 #![cfg(feature = "nats")]
 
-//! Integration tests for `Broker<Nats>::ping`.
+//! Integration tests for `Broker<NatsJetStream>::ping`.
 
 use std::time::Duration;
 
 use shove::nats::{NatsClient, NatsConfig};
-use shove::{Broker, Nats, ShoveError};
+use shove::{Broker, NatsJetStream, ShoveError};
 use testcontainers::ImageExt;
 use testcontainers::runners::AsyncRunner;
 use testcontainers_modules::nats::{Nats as NatsContainer, NatsServerCmd};
 
-async fn start_broker() -> (testcontainers::ContainerAsync<NatsContainer>, Broker<Nats>) {
+async fn start_broker() -> (
+    testcontainers::ContainerAsync<NatsContainer>,
+    Broker<NatsJetStream>,
+) {
     let cmd = NatsServerCmd::default().with_jetstream();
     let container = NatsContainer::default()
         .with_cmd(&cmd)
@@ -26,7 +29,7 @@ async fn start_broker() -> (testcontainers::ContainerAsync<NatsContainer>, Broke
     let client = NatsClient::connect_with_retry(&NatsConfig::new(&url), 10)
         .await
         .expect("connect to NATS");
-    (container, Broker::<Nats>::from_client(client))
+    (container, Broker::<NatsJetStream>::from_client(client))
 }
 
 #[tokio::test]
@@ -49,7 +52,7 @@ async fn ping_returns_connection_error_after_close() {
 #[tokio::test]
 async fn ping_with_timeout_honors_deadline() {
     let config = NatsConfig::new("nats://127.0.0.1:1");
-    let broker = match Broker::<Nats>::new(config).await {
+    let broker = match Broker::<NatsJetStream>::new(config).await {
         Ok(b) => b,
         Err(e) => {
             assert!(matches!(e, ShoveError::Connection(_)));

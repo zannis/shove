@@ -1,5 +1,7 @@
 # NATS JetStream
 
+The marker is `NatsJetStream`. It was named `Nats` before 0.18.0; `Nats` remains as a deprecated alias, so existing code compiles with a warning. Replace `Broker::<Nats>`, `ConsumerOptions::<Nats>` and `shove::Nats` with `NatsJetStream`. The plain-NATS backend without JetStream is [Core NATS](/backends/nats-core).
+
 If NATS is already in your stack, this backend gives you everything you need: subject-routed messaging with per-key ordering, JetStream-backed durability, coordinated pull consumers, and pending-message autoscaling. Fast, simple, and lighter to operate than AMQP brokers.
 
 ## What you need
@@ -176,6 +178,8 @@ A consumer attaches to the durable `{queue}-consumer` as it finds it, and create
 
 That check covers a single consumer's attach and the attach of a group's workers. A consumer group upserts its durable at every registration from its own config, which sets no `max_deliver`, so registering a group lifts a cap the durable had, and a cap set afterwards is judged when a worker next attaches. The durables of FIFO shards and of a DLQ drain are attached without the check, so a cap on one of them goes unreported. A batch consumer is attached without it too, because `max_deliver` is the bound its redelivery runs to.
 
+On this backend `nats_subjects()` lists the subjects of the stream shove creates. On [Core NATS](/backends/nats-core) the same builder method sets the single subject a topic subscribes to.
+
 `external()` and `nats_stream_config()` are mutually exclusive - and both are incompatible with `nats_subjects()` and `sequenced()`, which configure stream *creation* that external mode skips. `build()` panics if they are combined.
 `nats_external_stream()` remains for one release as a deprecated alias of `external()`.
 
@@ -185,7 +189,7 @@ That check covers a single consumer's attach and the attach of a group's workers
 // [!include ~/examples/nats/basic.rs:publish]
 ```
 
-`publisher().await?` returns a `Publisher<Nats>` that publishes to the JetStream stream. Each message is acknowledged by JetStream before `publish` returns.
+`publisher().await?` returns a `Publisher<NatsJetStream>` that publishes to the JetStream stream. Each message is acknowledged by JetStream before `publish` returns.
 
 A header NATS cannot carry is refused with `ShoveError::Validation` before anything is sent. `publish_with_headers` checks every header name (no colon, whitespace, control or non-ASCII character) and every value (no carriage return or line feed), and every publish call checks a sequenced topic's sequence key the same way, since it travels in the `Shove-Sequence-Key` header.
 
@@ -311,7 +315,7 @@ consumer
     .run_dlq_with_options::<OrderTopic, _>(
         AlertingHandler,
         (),
-        ConsumerOptions::<Nats>::new()
+        ConsumerOptions::<NatsJetStream>::new()
             .with_shutdown(stop.clone())
             .with_handler_timeout(Duration::from_secs(10))
             .with_max_message_size(1_000_000),
@@ -346,7 +350,7 @@ NATS consumer groups are coordinated via JetStream pull consumers with a deliver
 
 ```rust,no_run
 use shove::nats::NatsConsumerGroupConfig;
-use shove::{Broker, ConsumerGroupConfig, Nats};
+use shove::{Broker, ConsumerGroupConfig, NatsJetStream};
 
 let mut group = broker.consumer_group();
 group
@@ -370,7 +374,7 @@ See the [Basic example](/backends/nats/examples/basic) for a complete runnable w
 - **Work-queue semantics by default.** shove provisions JetStream streams with work-queue (delete-on-ack) semantics unless you override `retention` via [`nats_stream_config`](#bounded--replicated-managed-stream) or bind to an infra-owned stream with [`external`](#bind-to-an-externally-provisioned-stream). Work-queue streams allow a single logical consumer over a subject - each `consumer_group()` registration gets its own durable consumer on the stream.
 - **JetStream must be enabled on the server.** Connecting to a server without JetStream and calling `topology().declare::<T>()` will return an error. The `-js` flag is required on the NATS server.
 - **URL scheme must be one the client can connect with, and must match your TLS options.** The four supported schemes are `nats://`, `tls://`, `ws://`, and `wss://` — the exact set `async-nats` accepts. Anything else, `nats+tls://` included, is rejected before a connection is attempted rather than failing inside the client. Of those, `tls://` and `wss://` are encrypted; `nats://` and `ws://` are cleartext, as is a schemeless address (the client reads it as `nats://`). Setting any of `tls_ca_cert`, `tls_client_cert`, or `tls_client_key` on a cleartext URL is rejected at connect time — use `tls://` or `wss://` to make the encrypted transport explicit, which guards against silent downgrade. With a `tls://` or `wss://` URL, or static credentials without `allow_plaintext_credentials`, shove requires TLS on every connection and connects and reconnects only to the configured server. It ignores servers advertised by the cluster, because that list arrives in the server's INFO message before the connection is encrypted and an on-path attacker could add an address to it. Set `config.tls_first = true` to perform the TLS handshake before INFO is read; the advertised list is then authenticated and cluster failover works again. `tls_first` needs an encrypted URL and servers configured for handshake-first (the `handshake_first` option in the server's TLS block, per the `async-nats` documentation). The client has no handshake-first mode for `wss://`, so there `tls_first` changes nothing and advertised servers stay ignored. With `tls_first` the advertised list is trustworthy as to who sent it, and the client then connects to whatever that list contains. The cluster must not advertise plaintext websocket (`ws://`) addresses to clients that require TLS, because the client applies neither the TLS upgrade nor the handshake-first step to websocket addresses.
-- **Reconnect bounds.** `ConsumerOptions::<Nats>::new().with_max_reconnect_attempts(N)` caps reconnect attempts after a connection drop; default is unlimited. Set this when you want the consumer to surface `Connection` errors after `N` failed redials rather than retry forever.
+- **Reconnect bounds.** `ConsumerOptions::<NatsJetStream>::new().with_max_reconnect_attempts(N)` caps reconnect attempts after a connection drop; default is unlimited. Set this when you want the consumer to surface `Connection` errors after `N` failed redials rather than retry forever.
 - **Stream config is tunable; most durable-consumer tuning is not.** Stream retention, storage bounds (`max_age` / `max_bytes` / `max_messages`), and `num_replicas` are configurable via [`nats_stream_config`](#bounded--replicated-managed-stream) (or skipped entirely with [`external`](#bind-to-an-externally-provisioned-stream)); the defaults remain `WorkQueue` / `StorageType::File` / `DiscardPolicy::New` / single-replica / unbounded. The **durable consumers** are declared with `AckPolicy::Explicit`. The durable a consumer group or a consumer creates leaves `max_ack_pending` unbounded unless `with_max_ack_pending` sets a cap, since each worker pulls only what it can start (see [Flow control](#flow-control)). The batch consumer's bootstrap durable - created only when nothing pre-declared it - is unbounded too, since a finite budget split across concurrent batch workers pins partially-filled pulls open for the whole `max_batch_age` window (in-flight stays bounded by the pull requests themselves, at most two batches per worker, see [Batch consumption](#batch-consumption)). The remaining knobs are not yet user-configurable, so open an issue if you need them surfaced.
 
 ## Examples

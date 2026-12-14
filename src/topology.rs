@@ -301,7 +301,7 @@ pub struct QueueTopology {
     /// to it and verifies it at declare time, and never creates, expands or
     /// reconfigures it (see [`TopologyBuilder::external`]).
     pub(crate) external: bool,
-    #[cfg(feature = "nats")]
+    #[cfg(any(feature = "nats", feature = "nats-core"))]
     pub(crate) nats_stream_subjects: Option<Vec<String>>,
     /// Explicit config for a shove-managed stream (see
     /// [`TopologyBuilder::nats_stream_config`]); `None` keeps the defaults.
@@ -351,14 +351,17 @@ impl QueueTopology {
         self.sequencing.as_ref()
     }
 
-    /// NATS JetStream subjects this stream is created over, if overridden via
-    /// [`TopologyBuilder::nats_subjects`]. `None` keeps the default behavior
-    /// (the stream is created over a single subject equal to the queue name).
+    /// The NATS subjects set via [`TopologyBuilder::nats_subjects`]. `None`
+    /// keeps the default: the queue name is the one subject.
     ///
-    /// Lets shove create and own a WorkQueue stream over an externally-owned
-    /// subject (e.g. `markets-feed.market.EVENT_TYPE_PRICE_CHANGE.>`) rather
-    /// than only the queue name. NATS-specific; ignored by other backends.
-    #[cfg(feature = "nats")]
+    /// - JetStream (`Nats`): the subjects the shove-owned stream captures,
+    ///   e.g. `markets-feed.market.EVENT_TYPE_PRICE_CHANGE.>`.
+    /// - Core NATS (`NatsCore`): the single subject the subscription listens
+    ///   on, which may contain `*` or `>`. The queue name stays the queue
+    ///   group and the base for derived names such as the DLQ.
+    ///
+    /// NATS-specific; ignored by other backends.
+    #[cfg(any(feature = "nats", feature = "nats-core"))]
     pub fn nats_stream_subjects(&self) -> Option<&[String]> {
         self.nats_stream_subjects.as_deref()
     }
@@ -522,7 +525,7 @@ pub struct TopologyBuilder {
     sequencing: Option<SequenceConfig>,
     allow_message_loss: bool,
     external: bool,
-    #[cfg(feature = "nats")]
+    #[cfg(any(feature = "nats", feature = "nats-core"))]
     nats_stream_subjects: Option<Vec<String>>,
     #[cfg(feature = "nats")]
     nats_stream_config: Option<NatsStreamConfig>,
@@ -545,7 +548,7 @@ impl TopologyBuilder {
             sequencing: None,
             allow_message_loss: false,
             external: false,
-            #[cfg(feature = "nats")]
+            #[cfg(any(feature = "nats", feature = "nats-core"))]
             nats_stream_subjects: None,
             #[cfg(feature = "nats")]
             nats_stream_config: None,
@@ -682,18 +685,24 @@ impl TopologyBuilder {
         self
     }
 
-    /// Create and own a NATS JetStream WorkQueue stream over the given
-    /// subjects, instead of the default single subject equal to the queue name.
+    /// Read the given NATS subjects instead of the default single subject
+    /// equal to the queue name. Use this to bridge an externally-owned
+    /// subject (e.g. `markets-feed.market.EVENT_TYPE_PRICE_CHANGE.>`).
     ///
-    /// Use this to bridge an externally-owned subject (e.g.
-    /// `markets-feed.market.EVENT_TYPE_PRICE_CHANGE.>`): the stream **name**
-    /// stays the queue name; only the subjects it captures change, and the
-    /// durable pull consumer filters on the configured subject.
+    /// - JetStream (`Nats`): shove creates and owns a WorkQueue stream over
+    ///   these subjects. The stream **name** stays the queue name; only the
+    ///   subjects it captures change, and the durable pull consumer filters
+    ///   on the configured subject.
+    /// - Core NATS (`NatsCore`): takes exactly one subject, which may contain
+    ///   `*` or `>`, and every subscription reading the topic listens on it.
+    ///   The queue name stays the queue group and the base for derived names
+    ///   such as the DLQ. A topic whose subject has a wildcard cannot be
+    ///   published to; a concrete subject is published to as is.
     ///
     /// NATS-specific — other backends ignore it. Cannot be combined with
     /// [`sequenced`](Self::sequenced), which owns the subject space via its
     /// per-shard subjects; `build()` panics if both are set.
-    #[cfg(feature = "nats")]
+    #[cfg(any(feature = "nats", feature = "nats-core"))]
     pub fn nats_subjects(mut self, subjects: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.nats_stream_subjects = Some(subjects.into_iter().map(Into::into).collect());
         self
@@ -1039,7 +1048,7 @@ impl TopologyBuilder {
             // flag truthful for anything reading the built topology.
             self.allow_message_loss = true;
         }
-        #[cfg(feature = "nats")]
+        #[cfg(any(feature = "nats", feature = "nats-core"))]
         {
             assert!(
                 !(self.nats_stream_subjects.is_some() && self.sequencing.is_some()),
@@ -1055,17 +1064,18 @@ impl TopologyBuilder {
                     "nats_subjects() subjects must be non-empty"
                 );
             }
-            // External mode skips stream creation, so it can't be combined with
-            // options that configure how the stream is created.
-            assert!(
-                !(self.external && self.nats_stream_config.is_some()),
-                "external() cannot be combined with nats_stream_config(): an external stream's config is owned by whoever provisions it"
-            );
             assert!(
                 !(self.external && self.nats_stream_subjects.is_some()),
                 "external() cannot be combined with nats_subjects(): an external stream's subjects are owned by whoever provisions it"
             );
         }
+        // External mode skips stream creation, so it can't be combined with
+        // options that configure how the stream is created.
+        #[cfg(feature = "nats")]
+        assert!(
+            !(self.external && self.nats_stream_config.is_some()),
+            "external() cannot be combined with nats_stream_config(): an external stream's config is owned by whoever provisions it"
+        );
         #[cfg(feature = "kafka")]
         {
             assert!(
@@ -1163,7 +1173,7 @@ impl TopologyBuilder {
             hold_queues,
             sequencing: self.sequencing,
             external: self.external,
-            #[cfg(feature = "nats")]
+            #[cfg(any(feature = "nats", feature = "nats-core"))]
             nats_stream_subjects: self.nats_stream_subjects,
             #[cfg(feature = "nats")]
             nats_stream_config: self.nats_stream_config,
@@ -1805,7 +1815,7 @@ mod tests {
 
     // -- NATS stream subjects --
 
-    #[cfg(feature = "nats")]
+    #[cfg(any(feature = "nats", feature = "nats-core"))]
     mod nats_subjects {
         use super::*;
 

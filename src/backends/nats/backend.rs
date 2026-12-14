@@ -1,6 +1,6 @@
 //! Backend / impl-trait registrations for the NATS backend.
 //!
-//! Binds the Nats marker (`crate::markers::Nats`) to the concrete
+//! Binds the NatsJetStream marker (`crate::markers::NatsJetStream`) to the concrete
 //! types in this module via `impl Backend` and `impl HasCoordinatedGroups`,
 //! plus the six `pub(crate)` impl-trait bodies that carry the real work.
 //!
@@ -21,37 +21,36 @@ use crate::backend::broadcast::refuse_start_other_than_tail;
 use crate::backend::{
     AutoscalerBackendImpl, Backend, BatchConsumerImpl, BatchConsumerOptionsInner, BroadcastImpl,
     ConsumerImpl, ConsumerOptionsInner, QueueStatsProviderImpl, RegistryImpl, TopologyImpl,
-    capability::{HasBatchConsumption, HasBroadcast, HasCoordinatedGroups},
+    capability::{HasAutoscaling, HasBatchConsumption, HasBroadcast, HasCoordinatedGroups},
     sealed,
 };
 use crate::consumer_supervisor::{ShutdownTally, SupervisorOutcome};
 use crate::error::Result;
 use crate::handler::{BatchMessageHandler, MessageHandler};
-use crate::markers::Nats;
+use crate::markers::NatsJetStream;
 use crate::topic::{NotSequenced, SequencedTopic, Topic};
 
 use super::autoscaler::{JetStreamStatsProvider, NatsAutoscalerBackend, NatsQueueStatsProvider};
-use super::client::{NatsClient, NatsConfig};
+use super::client::NatsClient;
 use super::consumer::NatsConsumer;
 use super::consumer_group::{NatsConsumerGroupConfig, NatsConsumerGroupRegistry};
 use super::publisher::NatsPublisher;
 use super::topology::NatsTopologyDeclarer;
+use crate::backends::nats_common::connection::NatsConfig;
 
 // ---------------------------------------------------------------------------
 // Marker bindings
 // ---------------------------------------------------------------------------
 
-impl sealed::Sealed for Nats {}
+impl sealed::Sealed for NatsJetStream {}
 
-impl Backend for Nats {
+impl Backend for NatsJetStream {
     type Config = NatsConfig;
     type Client = NatsClient;
 
     type PublisherImpl = NatsPublisher;
     type ConsumerImpl = NatsConsumer;
     type TopologyImpl = NatsTopologyDeclarer;
-    type AutoscalerImpl = NatsAutoscalerBackend<JetStreamStatsProvider>;
-    type QueueStatsImpl = JetStreamStatsProvider;
 
     async fn connect(config: Self::Config) -> Result<Self::Client> {
         NatsClient::connect(&config).await
@@ -69,6 +68,19 @@ impl Backend for Nats {
         NatsTopologyDeclarer::new(client.clone())
     }
 
+    async fn close(client: &Self::Client) {
+        client.shutdown().await;
+    }
+
+    async fn ping(client: &Self::Client, timeout: std::time::Duration) -> Result<()> {
+        client.ping(timeout).await
+    }
+}
+
+impl HasAutoscaling for NatsJetStream {
+    type AutoscalerImpl = NatsAutoscalerBackend<JetStreamStatsProvider>;
+    type QueueStatsImpl = JetStreamStatsProvider;
+
     fn make_autoscaler(client: &Self::Client) -> Self::AutoscalerImpl {
         use std::sync::Arc;
         use tokio::sync::Mutex;
@@ -79,17 +91,9 @@ impl Backend for Nats {
     fn make_stats_provider(client: &Self::Client) -> Self::QueueStatsImpl {
         JetStreamStatsProvider::new(client.clone())
     }
-
-    async fn close(client: &Self::Client) {
-        client.shutdown().await;
-    }
-
-    async fn ping(client: &Self::Client, timeout: std::time::Duration) -> Result<()> {
-        client.ping(timeout).await
-    }
 }
 
-impl HasCoordinatedGroups for Nats {
+impl HasCoordinatedGroups for NatsJetStream {
     type ConsumerGroupConfig = NatsConsumerGroupConfig;
     type RegistryImpl = NatsConsumerGroupRegistry;
 
@@ -112,7 +116,7 @@ impl HasCoordinatedGroups for Nats {
 // ConsumerImpl — delegate through the existing `Consumer` trait (Context = ())
 // ---------------------------------------------------------------------------
 
-impl HasBroadcast for Nats {
+impl HasBroadcast for NatsJetStream {
     // Same type as the competing-consumer path: a broadcast subscription is
     // another delivery loop over the same stream, differing in the consumer it
     // creates (ephemeral, `AckPolicy::None`, `DeliverPolicy::New`) rather than
@@ -124,7 +128,7 @@ impl HasBroadcast for Nats {
     }
 }
 
-impl HasBatchConsumption for Nats {
+impl HasBatchConsumption for NatsJetStream {
     // Same consumer type as the competing-consumer and broadcast paths —
     // `run_batch` needs no state `run`/`run_broadcast` don't already carry.
     type BatchConsumerImpl = NatsConsumer;

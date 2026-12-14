@@ -40,7 +40,8 @@ use tokio::sync::Mutex;
 use crate::autoscale_metrics::AutoscaleMetrics;
 use crate::backend::{
     AutoscalerBackendImpl, Backend, BatchConsumerImpl, BatchConsumerOptionsInner, ConsumerImpl,
-    ConsumerOptionsInner, QueueStatsProviderImpl, TopologyImpl, capability::HasBatchConsumption,
+    ConsumerOptionsInner, QueueStatsProviderImpl, TopologyImpl,
+    capability::{HasAutoscaling, HasBatchConsumption},
     sealed,
 };
 use crate::error::Result;
@@ -62,6 +63,22 @@ use super::topology::SnsTopologyDeclarer;
 
 impl sealed::Sealed for Sqs {}
 
+impl HasAutoscaling for Sqs {
+    type AutoscalerImpl = SqsAutoscalerBackend<SqsQueueStatsProvider>;
+    type QueueStatsImpl = SqsQueueStatsProvider;
+
+    fn make_autoscaler(client: &Self::Client) -> Self::AutoscalerImpl {
+        let stats_provider =
+            SqsQueueStatsProvider::new(client.clone(), client.queue_registry().clone());
+        let registry = Arc::new(Mutex::new(SqsConsumerGroupRegistry::new(client.clone())));
+        SqsAutoscalerBackend::new(stats_provider, registry)
+    }
+
+    fn make_stats_provider(client: &Self::Client) -> Self::QueueStatsImpl {
+        SqsQueueStatsProvider::new(client.clone(), client.queue_registry().clone())
+    }
+}
+
 impl Backend for Sqs {
     type Config = SnsConfig;
     type Client = SnsClient;
@@ -69,8 +86,6 @@ impl Backend for Sqs {
     type PublisherImpl = SnsPublisher;
     type ConsumerImpl = SqsConsumer;
     type TopologyImpl = SnsTopologyDeclarer;
-    type AutoscalerImpl = SqsAutoscalerBackend<SqsQueueStatsProvider>;
-    type QueueStatsImpl = SqsQueueStatsProvider;
 
     async fn connect(config: Self::Config) -> Result<Self::Client> {
         SnsClient::new(&config).await
@@ -89,17 +104,6 @@ impl Backend for Sqs {
 
     fn make_declarer(client: &Self::Client) -> Self::TopologyImpl {
         SnsTopologyDeclarer::new(client.clone())
-    }
-
-    fn make_autoscaler(client: &Self::Client) -> Self::AutoscalerImpl {
-        let stats_provider =
-            SqsQueueStatsProvider::new(client.clone(), client.queue_registry().clone());
-        let registry = Arc::new(Mutex::new(SqsConsumerGroupRegistry::new(client.clone())));
-        SqsAutoscalerBackend::new(stats_provider, registry)
-    }
-
-    fn make_stats_provider(client: &Self::Client) -> Self::QueueStatsImpl {
-        SqsQueueStatsProvider::new(client.clone(), client.queue_registry().clone())
     }
 
     async fn close(client: &Self::Client) {

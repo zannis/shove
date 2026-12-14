@@ -10,6 +10,7 @@ The full API reference for `shove` is auto-generated rustdoc on **[docs.rs/shove
 - [`ConsumerSupervisor`](https://docs.rs/shove/latest/shove/struct.ConsumerSupervisor.html) — N-poller fan-out (SQS, all backends)
 - [`ConsumerGroup`](https://docs.rs/shove/latest/shove/struct.ConsumerGroup.html) — coordinated min/max-bounded groups
 - [`BroadcastSubscriber`](https://docs.rs/shove/latest/shove/struct.BroadcastSubscriber.html) — ephemeral per-instance fan-out, gated by [`HasBroadcast`](https://docs.rs/shove/latest/shove/trait.HasBroadcast.html)
+- Capability traits [`HasCoordinatedGroups`](https://docs.rs/shove/latest/shove/trait.HasCoordinatedGroups.html), [`HasBroadcast`](https://docs.rs/shove/latest/shove/trait.HasBroadcast.html), [`HasBatchConsumption`](https://docs.rs/shove/latest/shove/trait.HasBatchConsumption.html) and [`HasAutoscaling`](https://docs.rs/shove/latest/shove/trait.HasAutoscaling.html) — gate the `Broker` entry points a backend lacks; `NatsCore` has no `HasAutoscaling`
 - [`SupervisorOutcome`](https://docs.rs/shove/latest/shove/struct.SupervisorOutcome.html) — shutdown result with `exit_code()`
 
 ## Core enums and traits
@@ -30,6 +31,7 @@ The full API reference for `shove` is auto-generated rustdoc on **[docs.rs/shove
 - [`shove::rabbitmq`](https://docs.rs/shove/latest/shove/rabbitmq/) — RabbitMQ backend
 - [`shove::sns`](https://docs.rs/shove/latest/shove/sns/) — AWS SNS+SQS backend
 - [`shove::nats`](https://docs.rs/shove/latest/shove/nats/) — NATS JetStream backend
+- [`shove::nats_core`](https://docs.rs/shove/latest/shove/nats_core/) — core NATS backend (no JetStream, at most once), including `ConnectionStatus`
 - [`shove::kafka`](https://docs.rs/shove/latest/shove/kafka/) — Apache Kafka backend
 - [`shove::redis`](https://docs.rs/shove/latest/shove/redis/) — Redis/Valkey Streams backend
 - [`shove::inmemory`](https://docs.rs/shove/latest/shove/inmemory/) — in-process backend

@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use shove::nats::{NatsConfig, NatsConsumerGroupConfig};
 use shove::{
-    Broker, ConsumerGroupConfig, MessageHandler, MessageMetadata, Nats, Outcome, RawBytesCodec,
-    TopologyBuilder,
+    Broker, ConsumerGroupConfig, MessageHandler, MessageMetadata, NatsJetStream, Outcome,
+    RawBytesCodec, TopologyBuilder,
 };
 use testcontainers::ImageExt;
 use testcontainers::runners::AsyncRunner;
@@ -52,7 +52,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let url = format!("nats://localhost:{port}");
 
     // [!region connect]
-    let broker = Broker::<Nats>::new(NatsConfig::new(&url)).await?;
+    let broker = Broker::<NatsJetStream>::new(NatsConfig::new(&url)).await?;
     // [!endregion connect]
     // [!region declare]
     broker.topology().declare::<RawTopic>().await?;

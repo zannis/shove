@@ -18,7 +18,7 @@ use crate::backend::broadcast::refuse_start_other_than_tail;
 use crate::backend::{
     AutoscalerBackendImpl, Backend, BatchConsumerImpl, BatchConsumerOptionsInner, BroadcastImpl,
     ConsumerImpl, ConsumerOptionsInner, QueueStatsProviderImpl, RegistryImpl, TopologyImpl,
-    capability::{HasBatchConsumption, HasBroadcast, HasCoordinatedGroups},
+    capability::{HasAutoscaling, HasBatchConsumption, HasBroadcast, HasCoordinatedGroups},
     sealed,
 };
 use crate::consumer_supervisor::{ShutdownTally, SupervisorOutcome};
@@ -59,8 +59,6 @@ impl Backend for InMemory {
     // Bound to the default stats-provider parameterisation — autoscaler impls
     // built with a custom `InMemoryQueueStatsProvider` go through a different
     // constructor and don't flow through this trait.
-    type AutoscalerImpl = InMemoryAutoscalerBackend<BrokerStatsProvider>;
-    type QueueStatsImpl = BrokerStatsProvider;
 
     async fn connect(config: Self::Config) -> Result<Self::Client> {
         Ok(InMemoryBroker::with_config(config))
@@ -78,6 +76,19 @@ impl Backend for InMemory {
         InMemoryTopologyDeclarer::new(client.clone())
     }
 
+    async fn close(client: &Self::Client) {
+        client.shutdown();
+    }
+
+    async fn ping(client: &Self::Client, timeout: std::time::Duration) -> Result<()> {
+        client.ping(timeout).await
+    }
+}
+
+impl HasAutoscaling for InMemory {
+    type AutoscalerImpl = InMemoryAutoscalerBackend<BrokerStatsProvider>;
+    type QueueStatsImpl = BrokerStatsProvider;
+
     fn make_autoscaler(client: &Self::Client) -> Self::AutoscalerImpl {
         // Creates a fresh registry separate from the one used by
         // `ConsumerGroup<InMemory>`. Consumer groups registered through
@@ -92,14 +103,6 @@ impl Backend for InMemory {
 
     fn make_stats_provider(client: &Self::Client) -> Self::QueueStatsImpl {
         BrokerStatsProvider::new(client.clone())
-    }
-
-    async fn close(client: &Self::Client) {
-        client.shutdown();
-    }
-
-    async fn ping(client: &Self::Client, timeout: std::time::Duration) -> Result<()> {
-        client.ping(timeout).await
     }
 }
 
@@ -421,7 +424,7 @@ mod tests {
                 .expect("publish");
         }
 
-        let stats = <InMemory as Backend>::make_stats_provider(&client);
+        let stats = <InMemory as HasAutoscaling>::make_stats_provider(&client);
         let metrics =
             <BrokerStatsProvider as QueueStatsProviderImpl>::snapshot(&stats, "backend-stats")
                 .await
@@ -448,7 +451,7 @@ mod tests {
             .expect("connect InMemory");
         // `make_autoscaler` must not panic and must construct the backend with
         // an independent fresh registry (the doc comment on the impl).
-        let _autoscaler = <InMemory as Backend>::make_autoscaler(&client);
+        let _autoscaler = <InMemory as HasAutoscaling>::make_autoscaler(&client);
         <InMemory as Backend>::close(&client).await;
     }
 
