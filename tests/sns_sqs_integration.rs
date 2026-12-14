@@ -1061,6 +1061,136 @@ async fn max_retries_sends_to_dlq() {
     );
 }
 
+/// Always returns `Retry` and counts its runs.
+#[derive(Clone)]
+struct AlwaysRetryCounter(Arc<AtomicU32>);
+
+impl<T: Topic> MessageHandler<T> for AlwaysRetryCounter {
+    type Context = ();
+    async fn handle(&self, _msg: T::Message, _meta: MessageMetadata, _: &()) -> Outcome {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Outcome::Retry
+    }
+}
+
+/// Publishes one message to [`WorkTopic`], consumes it with an always-`Retry`
+/// handler under `max_retries`, and returns the handler runs once the message
+/// reached the DLQ, or `None` if it never did.
+async fn standard_runs_until_dead_lettered(max_retries: u32) -> Option<u32> {
+    let broker = TestBroker::start().await;
+    let setup = TestSetup::new(&broker).await;
+    setup.declare::<WorkTopic>().await;
+    setup
+        .publisher
+        .publish::<WorkTopic>(&SimpleMessage {
+            id: "budget".into(),
+            content: "always retried".into(),
+        })
+        .await
+        .expect("publish should succeed");
+
+    let runs = Arc::new(AtomicU32::new(0));
+    let handler = AlwaysRetryCounter(runs.clone());
+    let shutdown = CancellationToken::new();
+    let sc = shutdown.clone();
+    let consumer = SqsConsumer::new(setup.sns_client.clone(), setup.queue_registry().clone());
+    let handle = tokio::spawn(async move {
+        consumer
+            .run::<WorkTopic, _>(
+                handler,
+                (),
+                ConsumerOptions::<Sqs>::new()
+                    .with_shutdown(sc)
+                    .with_max_retries(max_retries)
+                    .with_prefetch_count(1),
+            )
+            .await
+    });
+
+    let sqs = broker.sqs_client().await;
+    let dlq_url = setup
+        .queue_registry()
+        .get("sqs-work-dlq")
+        .await
+        .expect("DLQ URL should exist");
+    let dead = broker
+        .receive_messages(&sqs, &dlq_url, 1, Duration::from_secs(60))
+        .await;
+
+    shutdown.cancel();
+    handle.await.expect("consumer task should not panic").ok();
+    (!dead.is_empty()).then(|| runs.load(Ordering::SeqCst))
+}
+
+/// `max_retries = N` gives the first delivery plus N retries, then dead-letters.
+#[tokio::test]
+async fn standard_retry_budget_runs_the_handler_max_retries_plus_one_times() {
+    assert_eq!(standard_runs_until_dead_lettered(2).await, Some(3));
+}
+
+#[tokio::test]
+async fn standard_zero_max_retries_runs_the_handler_once() {
+    assert_eq!(standard_runs_until_dead_lettered(0).await, Some(1));
+}
+
+/// The sequenced counterpart of [`standard_runs_until_dead_lettered`], on
+/// [`SeqForgedCountTopic`]'s single shard.
+async fn sequenced_runs_until_dead_lettered(max_retries: u32) -> Option<u32> {
+    let broker = TestBroker::start().await;
+    let setup = TestSetup::new(&broker).await;
+    setup.declare::<SeqForgedCountTopic>().await;
+    setup
+        .publisher
+        .publish::<SeqForgedCountTopic>(&OrderMessage {
+            order_id: "K".into(),
+            amount: 1,
+        })
+        .await
+        .expect("publish should succeed");
+
+    let runs = Arc::new(AtomicU32::new(0));
+    let handler = AlwaysRetryCounter(runs.clone());
+    let shutdown = CancellationToken::new();
+    let sc = shutdown.clone();
+    let consumer = SqsConsumer::new(setup.sns_client.clone(), setup.queue_registry().clone());
+    let handle = tokio::spawn(async move {
+        consumer
+            .run_fifo::<SeqForgedCountTopic, _>(
+                handler,
+                (),
+                ConsumerOptions::<Sqs>::new()
+                    .with_shutdown(sc)
+                    .with_max_retries(max_retries)
+                    .with_prefetch_count(10),
+            )
+            .await
+    });
+
+    let sqs = broker.sqs_client().await;
+    let dlq_url = setup
+        .queue_registry()
+        .get("sqs-seq-forged-dlq")
+        .await
+        .expect("DLQ URL should exist");
+    let dead = broker
+        .receive_messages(&sqs, &dlq_url, 1, Duration::from_secs(60))
+        .await;
+
+    shutdown.cancel();
+    handle.await.expect("consumer task should not panic").ok();
+    (!dead.is_empty()).then(|| runs.load(Ordering::SeqCst))
+}
+
+#[tokio::test]
+async fn sequenced_retry_budget_runs_the_handler_max_retries_plus_one_times() {
+    assert_eq!(sequenced_runs_until_dead_lettered(2).await, Some(3));
+}
+
+#[tokio::test]
+async fn sequenced_zero_max_retries_runs_the_handler_once() {
+    assert_eq!(sequenced_runs_until_dead_lettered(0).await, Some(1));
+}
+
 // ---------------------------------------------------------------------------
 // Defer Mechanism Test
 // ---------------------------------------------------------------------------
@@ -3364,8 +3494,8 @@ async fn sequenced_ignores_forged_retry_count_attribute() {
     let (poison, later, elapsed) =
         run_retry_exhaustion::<SeqForgedCountTopic>("sqs-seq-forged-seq-0", true, true).await;
     assert_eq!(
-        poison, 2,
-        "max_retries(2) allows exactly two handler attempts"
+        poison, 3,
+        "max_retries(2) allows exactly three handler attempts"
     );
     assert_eq!(later, 1, "the later message must be handled exactly once");
     assert!(
@@ -3379,7 +3509,7 @@ async fn sequenced_ignores_forged_retry_count_attribute() {
 async fn sequenced_exhausted_retry_releases_the_key() {
     let (poison, later, elapsed) =
         run_retry_exhaustion::<SeqForgedCountTopic>("sqs-seq-forged-seq-0", false, true).await;
-    assert_eq!(poison, 2);
+    assert_eq!(poison, 3);
     assert_eq!(later, 1, "the later message must be handled exactly once");
     assert!(
         elapsed < Duration::from_secs(15),
@@ -3394,7 +3524,7 @@ async fn sequenced_failall_exhausted_retry_cascades_to_later_message() {
     let (poison, later, _) =
         run_retry_exhaustion::<SeqForgedCountFailAllTopic>("sqs-seq-forged-fa-seq-0", false, false)
             .await;
-    assert_eq!(poison, 2);
+    assert_eq!(poison, 3);
     assert_eq!(later, 0, "a poisoned key must not handle later messages");
 }
 
