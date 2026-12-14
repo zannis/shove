@@ -173,7 +173,7 @@ impl NatsCoreClient {
     /// observes a terminal status: `connected == false` with
     /// `disconnected_since` set to the moment the shutdown began.
     pub async fn shutdown(&self) {
-        self.observer.close(std::time::Instant::now());
+        self.observer.close(&self.core.client);
         self.owner.observer_token.cancel();
         shutdown_core(&self.core).await;
     }

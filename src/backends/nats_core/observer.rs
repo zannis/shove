@@ -190,6 +190,14 @@ pub(crate) fn registry_len() -> usize {
     outages().len()
 }
 
+/// The client's `connects` counter and whether it is connected.
+fn snapshot(client: &async_nats::Client) -> (u64, bool) {
+    // state before connects: async-nats bumps connects before publishing Connected
+    let state_connected = client.connection_state() == State::Connected;
+    let connects = client.statistics().connects.load(Ordering::Acquire);
+    (connects, state_connected)
+}
+
 pub(crate) struct ConnectionObserver {
     id: u64,
     state: Mutex<ObserverState>,
@@ -241,9 +249,47 @@ impl ConnectionObserver {
             return;
         }
         let now = Instant::now();
-        // state before connects: async-nats bumps connects before publishing Connected
-        let state_connected = client.connection_state() == State::Connected;
-        let connects = client.statistics().connects.load(Ordering::Acquire);
+        let (connects, state_connected) = snapshot(client);
+        let next = self.apply(&mut state, now, connects, state_connected);
+        self.status.send_if_modified(|status| {
+            let changed = *status != next;
+            *status = next;
+            changed
+        });
+    }
+
+    /// Publishes the terminal status for an explicit shutdown, after one final
+    /// step against `client`. Later reconcile steps no-op, so it is never
+    /// reverted. Only the first call has an effect.
+    ///
+    /// Reconnects that complete before `shutdown()` starts are counted; later ones are not.
+    pub(crate) fn close(&self, client: &async_nats::Client) {
+        self.close_with(|| (Instant::now(), snapshot(client)));
+    }
+
+    /// `read` runs under the state lock, so no reconcile step lands between
+    /// the final snapshot and the freeze.
+    fn close_with(&self, read: impl FnOnce() -> (Instant, (u64, bool))) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (now, (connects, state_connected)) = read();
+        let mut next = self.apply(&mut state, now, connects, state_connected);
+        next.connected = false;
+        next.disconnected_since = Some(now);
+        self.status.send_modify(|status| *status = next);
+    }
+
+    /// Steps `state` and records the step's metrics. The caller holds the
+    /// state lock.
+    fn apply(
+        &self,
+        state: &mut ObserverState,
+        now: Instant,
+        connects: u64,
+        state_connected: bool,
+    ) -> ConnectionStatus {
         let next = step(*state, now, connects, state_connected);
         *state = next.state;
 
@@ -257,25 +303,7 @@ impl ConnectionObserver {
         }
         metrics::record_connection_gaps_unknown(next.unknown_gaps);
         update_outage(self.id, next.state.outage_start, now);
-        self.status.send_if_modified(|status| {
-            let changed = *status != next.state.status;
-            *status = next.state.status;
-            changed
-        });
-    }
-
-    /// Publishes the terminal status for an explicit shutdown: disconnected
-    /// since `since`. Later reconcile steps no-op, so it is never reverted.
-    /// Only the first call has an effect.
-    pub(crate) fn close(&self, since: Instant) {
-        let _state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.closed.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        self.status.send_modify(|status| {
-            status.connected = false;
-            status.disconnected_since = Some(since);
-        });
+        next.state.status
     }
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<ConnectionStatus> {
@@ -400,6 +428,56 @@ mod tests {
         let state = step(state, t0 + secs(52.0), 3, true).state;
         assert_eq!(state.status.last_gap, Some(secs(2.0)));
         assert_eq!(state.status.reconnects, 2);
+    }
+
+    #[test]
+    fn reconnect_just_before_shutdown_is_counted() {
+        #[cfg(feature = "metrics")]
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+        let t0 = Instant::now();
+        let observer = ConnectionObserver::new();
+        *observer.state.lock().unwrap() = connected_at(t0);
+
+        let close = || observer.close_with(|| (t0 + secs(1.0), (2, true)));
+        #[cfg(feature = "metrics")]
+        let snapshotter = {
+            let recorder = DebuggingRecorder::new();
+            let snapshotter = recorder.snapshotter();
+            ::metrics::with_local_recorder(&recorder, close);
+            snapshotter
+        };
+        #[cfg(not(feature = "metrics"))]
+        close();
+
+        let status = *observer.subscribe().borrow();
+        assert_eq!(status.reconnects, 1);
+        assert!(!status.connected);
+        assert_eq!(status.disconnected_since, Some(t0 + secs(1.0)));
+
+        #[cfg(feature = "metrics")]
+        {
+            let reconnected: u64 = snapshotter
+                .snapshot()
+                .into_vec()
+                .into_iter()
+                .filter_map(|(key, .., value)| {
+                    let key = key.key();
+                    let wanted = key.name() == "shove_connection_events_total"
+                        && key
+                            .labels()
+                            .any(|l| l.key() == "backend" && l.value() == "nats_core")
+                        && key
+                            .labels()
+                            .any(|l| l.key() == "event" && l.value() == "reconnected");
+                    match value {
+                        DebugValue::Counter(n) if wanted => Some(n),
+                        _ => None,
+                    }
+                })
+                .sum();
+            assert_eq!(reconnected, 1);
+        }
     }
 
     mod live {
