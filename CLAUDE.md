@@ -24,10 +24,17 @@ consumer groups, broadcast, topology, autoscaling) works across every backend.
   `consumer.rs`.
   NatsCore is the exception: it implements neither `HasCoordinatedGroups` nor
   `HasAutoscaling`, so it has neither `consumer_group.rs` nor `autoscaler.rs`.
-  It adds `guards.rs`, `observer.rs` and `batch.rs`.
+  It has no `constants.rs`/`headers.rs` and adds `session.rs` (the
+  subscription lifecycle and shutdown deadline), `guards.rs` (abort-safe discard
+  accounting), `observer.rs` (`ConnectionStatus` and the connection metrics) and
+  `batch.rs`.
 - The **sealed `Backend` trait** (`src/backend/mod.rs`) binds, for each marker
   type, that backend's client / publisher / consumer / topology / registry
-  types. Being sealed means external crates cannot add backends.
+  types. Being sealed means external crates cannot add backends. The one
+  registration hook is `Backend::check_registration`, which validates a topology
+  and the reconnect limit together; NatsCore uses it to refuse what core NATS
+  cannot honour. The autoscaler and queue-stats types and factories live on
+  `HasAutoscaling`, not on `Backend`.
 
 ### Backends, feature flags, marker types
 

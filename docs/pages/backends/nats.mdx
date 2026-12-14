@@ -1,5 +1,7 @@
 # NATS JetStream
 
+The marker is `NatsJetStream`. It was named `Nats` before 0.18.0; `Nats` remains as a deprecated alias, so existing code compiles with a warning. Replace `Broker::<Nats>`, `ConsumerOptions::<Nats>` and `shove::Nats` with `NatsJetStream`. The plain-NATS backend without JetStream is [Core NATS](/backends/nats-core).
+
 If NATS is already in your stack, this backend gives you everything you need: subject-routed messaging with per-key ordering, JetStream-backed durability, coordinated pull consumers, and pending-message autoscaling. Fast, simple, and lighter to operate than AMQP brokers.
 
 ## What you need
@@ -175,6 +177,8 @@ This is `RetryStrategy::InPlace`, implied by `external()`; [Outcomes](/concepts/
 A consumer attaches to the durable `{queue}-consumer` as it finds it, and creates it only when nothing has. JetStream stops redelivering a message after the durable's `max_deliver` deliveries and tells no consumer, so a message that is redelivered that often waits on the stream for good and is never dead-lettered. On an external stream a retry is a redelivery, and a message runs out of retries on delivery `max_retries + 1`, so a consumer refuses to attach, with a `ShoveError::Topology`, when `0 < max_deliver <= max_retries`. Any other cap draws a warning on attach, on every stream, naming the cap, since a `Defer`, an `ack_wait` expiry or a failed ack redelivers a message as well. Lift a cap in place with `nats consumer edit <stream> <durable> --max-deliver=-1`.
 
 That check covers a single consumer's attach and the attach of a group's workers. A consumer group upserts its durable at every registration from its own config, which sets no `max_deliver`, so registering a group lifts a cap the durable had, and a cap set afterwards is judged when a worker next attaches. The durables of FIFO shards and of a DLQ drain are attached without the check, so a cap on one of them goes unreported. A batch consumer is attached without it too, because `max_deliver` is the bound its redelivery runs to.
+
+On this backend `nats_subjects()` lists the subjects of the stream shove creates. On [Core NATS](/backends/nats-core) the same builder method sets the single subject a topic subscribes to.
 
 `external()` and `nats_stream_config()` are mutually exclusive - and both are incompatible with `nats_subjects()` and `sequenced()`, which configure stream *creation* that external mode skips. `build()` panics if they are combined.
 `nats_external_stream()` remains for one release as a deprecated alias of `external()`.

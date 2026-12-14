@@ -79,7 +79,7 @@ async fn main() -> Result<(), shove::ShoveError> {
 }
 ```
 
-Swap `InMemory` for `RabbitMq`, `Sqs`, `NatsJetStream`, `Kafka`, or `Redis` and the topic and handler stay identical. Per-backend setup: [Getting Started](https://shove.rs/getting-started).
+Swap `InMemory` for `RabbitMq`, `Sqs`, `NatsJetStream`, `NatsCore`, `Kafka`, or `Redis` and the topic and handler stay identical. Per-backend setup: [Getting Started](https://shove.rs/getting-started).
 
 ## Backends
 
@@ -87,13 +87,17 @@ Swap `InMemory` for `RabbitMq`, `Sqs`, `NatsJetStream`, `Kafka`, or `Redis` and 
 | -------------------- | --------------- | ---------- |
 | RabbitMQ             | `rabbitmq`      | `RabbitMq` |
 | AWS SNS+SQS          | `aws-sns-sqs`   | `Sqs`      |
-| NATS JetStream       | `nats`          | `NatsJetStream`     |
-| Core NATS            | `nats-core`     | `NatsCore` |
+| NATS JetStream       | `nats`          | `NatsJetStream` |
+| Core NATS            | `nats-core`     | `NatsCore`      |
 | Apache Kafka         | `kafka`         | `Kafka`    |
 | Redis/Valkey Streams | `redis-streams` | `Redis`    |
 | In-process           | `inmemory`      | `InMemory` |
 
-Core NATS (`NatsCore`) runs against a NATS server without JetStream and delivers at most once: nothing is stored, so a message published with no subscriber, or dropped by a slow one, is gone.
+Core NATS (`NatsCore`) runs against a NATS server without JetStream and delivers at most once: nothing is stored, so a message published with no subscriber, or dropped by a slow one, is gone. A `publish` that returns `Ok` means the client accepted the message on its connection; the server may not have received it. A topic can subscribe to a subject another system publishes with `TopologyBuilder::nats_subjects`. See [Core NATS](https://shove.rs/backends/nats-core).
+
+`NatsJetStream` was named `Nats` before 0.18.0. `Nats` remains as a deprecated alias, so existing code compiles with a warning; rename it to `NatsJetStream`.
+
+Entry points that only some backends can offer are gated by capability traits, so a missing one is a compile error. `consumer_group()` needs `HasCoordinatedGroups` (not `Sqs` or `NatsCore`), `broadcast_subscriber()` needs `HasBroadcast` (not `Sqs`), `batch_consumer()` needs `HasBatchConsumption`, and `autoscaler()`, `queue_stats_provider()` and `queue_depth_sampler()` need `HasAutoscaling` (not `NatsCore`). Generic code that calls the last three needs `B: HasAutoscaling`.
 
 `cargo add shove --features <flag>`. Need help choosing? [Choosing a backend](https://shove.rs/backends/choosing).
 
@@ -103,7 +107,7 @@ Configuring the tuning knobs from environment variables: [Environment Configurat
 
 ## Delivery
 
-At-least-once by default. Handlers return one of:
+At-least-once by default; `NatsCore` is at most once. Handlers return one of:
 
 - `Ack` — success
 - `Retry` — delayed retry through hold queues with escalating backoff

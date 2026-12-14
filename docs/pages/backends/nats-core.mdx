@@ -1,6 +1,6 @@
 # Core NATS
 
-`NatsCore` runs shove against a plain NATS server with JetStream disabled. It is the lightest backend shove has: nothing is stored, nothing is acknowledged by the server, and delivery is **at most once**. Reach for it when a lost message is cheaper than the machinery that would keep it, such as live prices, presence, or cache invalidation. If a message must survive a crash or a slow consumer, use [NATS JetStream](/backends/nats) instead.
+`NatsCore` runs shove against a plain NATS server with JetStream disabled. It is the lightest backend shove has: nothing is stored, nothing is acknowledged by the server, and delivery is **at most once**. Reach for it when a lost message is cheaper than the machinery that would keep it, such as live prices, presence, or cache invalidation. If a message must survive a crash or a slow consumer, use [NATS JetStream](/backends/nats) instead (marker `NatsJetStream`, formerly `Nats`).
 
 ## What you need
 
@@ -31,8 +31,8 @@ let broker = Broker::<NatsCore>::new(NatsCoreConfig::new("nats://localhost:4222"
 
 Delivery is at most once.
 
-- **A publish with no subscriber returns `Ok` and the message is gone.** That is how core NATS works, not an error.
-- **`publish` returning `Ok` means the client accepted the message for transmission on the connection it was submitted on.** It does not mean the message reached the socket or the server: under write backpressure it can still sit in the client's write buffer, and if the connection drops first it is lost. A reconnect, a flush failure or a flush timeout is reported as unconfirmed. There is no server confirmation and no de-duplication. Submission and flush together are bounded at 10 s: a client that cannot accept the message in time, as when its queue is full during an outage, reports it unconfirmed.
+- **A publish with no subscriber returns `Ok` and the message is gone.** Core NATS has no subscriber check, so this is not an error.
+- **`publish` returning `Ok` means the client accepted the message for transmission on the connection it was submitted on.** It does not mean the message reached the socket or the server: under write backpressure it can still sit in the client's write buffer, and if the connection drops first it is lost. A reconnect, a flush failure or a flush timeout is reported as unconfirmed. There is no server confirmation and no de-duplication. One 10 s deadline covers submission and flush together: a client that cannot accept the message in time, as when its queue is full during an outage, reports it unconfirmed.
 - **A reconnect detected mid-publish returns `ShoveError::Connection`**, as unconfirmed: the message may or may not have been delivered.
 - **A batch that fails during preparation** (encoding, or building headers) fails as a whole and is reported as unattempted.
 - **Subscriptions start at the tail.** A subscriber sees only messages published after the server installed its subscription.
@@ -47,9 +47,17 @@ Delivery is at most once.
 | `consumer_group()` | No. Core NATS has no coordinated-group primitive. |
 | `autoscaler()`, `queue_stats_provider()`, queue-depth sampler | No. The server keeps no backlog to read, so `NatsCore` does not implement `HasAutoscaling`. |
 
-The unavailable methods are compile errors on `Broker<NatsCore>`.
+The unavailable methods are compile errors on `Broker<NatsCore>`. `autoscaler()`, `queue_stats_provider()` and `queue_depth_sampler()` are gated by the `HasAutoscaling` capability trait. Generic code that calls them needs the bound:
 
-Sequenced topics, `nats_stream_config`, `external()`, a `nats_subjects` list that is not exactly one valid subject, and an explicit `with_max_reconnect_attempts` are refused with `ShoveError::Topology`, both at registration and at publish.
+```rust,no_run
+fn sample<B: shove::HasAutoscaling>(broker: &shove::Broker<B>) {
+    let _sampler = broker.queue_depth_sampler();
+}
+```
+
+Every other backend implements `HasAutoscaling`. Code generic over `B: Backend` that called these methods before this release must add `B: HasAutoscaling`; concrete `Broker<RabbitMq>` and similar callers are unaffected.
+
+Sequenced topics, `nats_stream_config`, `external()`, a `nats_subjects` list that is not exactly one entry and an explicit `with_max_reconnect_attempts` are refused with `ShoveError::Topology`, both at registration and at publish. So are an invalid subscribe subject, queue name or DLQ subject, and a DLQ subject that the topic's own subscription matches, which would re-deliver every dead letter to the topic. Choose the DLQ subject outside the subscription with `dlq_named()`.
 
 ## Publish
 
@@ -76,7 +84,9 @@ Registering a consumer, broadcast subscriber or batch consumer returns once its 
 
 ### Subscribing to existing subjects
 
-A topic subscribes to its queue name by default. To consume subjects another system publishes, set exactly one subject with `nats_subjects`. It may contain `*` or `>`:
+A topic subscribes to its queue name by default. To consume subjects another system publishes, set exactly one subject with `TopologyBuilder::nats_subjects`. It may contain `*` or `>`.
+
+`nats_subjects` has two meanings. On [NATS JetStream](/backends/nats) it lists the subjects of the stream shove creates. On NatsCore there is no stream, so the single entry is the subject the topic subscribes to.
 
 ```rust,no_run
 use shove::{RawBytesCodec, TopologyBuilder, define_topic};
@@ -96,6 +106,7 @@ Every replica that registers `BestBidAsk` subscribes to `markets-feed.market.EVE
 
 - **More than one subject is refused.** NatsCore subscribes to exactly one subject; declare one topic per subject.
 - **A wildcard subject cannot be published to.** `publish`, `publish_with_headers` and `publish_batch` refuse such a topic with `ShoveError::Topology` before sending anything. A concrete subject, with no `*` or `>` token, is published to as is.
+- **Names are validated at registration.** The queue name must be a valid queue group, the subject a valid NATS subject, and the DLQ subject a concrete one that the subscription does not match; otherwise registration fails with `ShoveError::Topology`.
 - **A separate queue gets a full copy.** The queue group is the queue name, so a deployment that needs every message alongside another one, such as a testnet bridge next to the mainnet one, declares its own topic with a different queue name and the same subject. Each queue group receives every message, and its members split them.
 
 ### Slow consumers
@@ -103,6 +114,14 @@ Every replica that registers `BestBidAsk` subscribes to `markets-feed.market.EVE
 Each subscription buffers up to `subscription_capacity` messages (default 65,536). When the buffer is full the client drops new messages, and shove counts each one as `shove_messages_discarded_total{reason="slow_consumer", topic="unknown"}`. The topic label is `unknown` because async-nats 0.52 cannot name the topic of a dropped message. The process keeps running and the consumer does not exit.
 
 Dropping a subscription frees every message still buffered in it, so shutdown cost grows with `subscription_capacity`. The default frees in milliseconds; a much larger capacity trades shutdown time for headroom.
+
+## Shutdown
+
+Every NatsCore consume path shuts down against one drain deadline, the handler timeout plus 5 s, fixed when shutdown is first observed. That single deadline covers subscription setup, the messages in flight, unsubscribing, and enqueueing and flushing dead letters. Whatever is still unfinished when it runs out is dropped.
+
+`Broker::close` shuts the client down and stops every NatsCore consumer, broadcast subscriber and batch consumer running on it. The client's own drain is bounded at 5 s, so `close` returns even while the server is unreachable. Afterwards `connection_status()` reports a terminal status: `connected` is `false` and `disconnected_since` holds the moment shutdown began.
+
+Messages that are buffered in a subscription, held for a `Retry` or `Defer`, still in a handler at the deadline, or lost to an abort are counted under `reason="timeout"`. The shutdown drain counts at most 4096 buffered messages per subscription, or `subscription_capacity` if that is smaller. Messages beyond the cap are not counted, so the counter is a lower bound. See [Shutdown & Exit Codes](/guides/shutdown) for the general model.
 
 ## Retry and Defer
 
@@ -117,7 +136,7 @@ See [Retries, Hold Queues & DLQs](/guides/retries) for the model.
 
 ## Dead letters
 
-`Reject` publishes the message to the DLQ subject, `QueueTopology::dlq()`. The copy is handed to the client and flushed, with submission and flush together bounded at 10 s, with no server confirmation and no guarantee it reached the socket. A topic with no DLQ drops the message, counted as discarded at once. For a DLQ copy, the discard counter works like this:
+`Reject` publishes the message to the DLQ subject, `QueueTopology::dlq()`. The copy is handed to the client and flushed under one 10 s deadline for submission and flush together, with no server confirmation and no guarantee it reached the socket. A topic with no DLQ drops the message, counted as discarded at once. For a DLQ copy, the discard counter works like this:
 
 - refused, or not accepted by the client within the bound, before it was enqueued: counted as discarded;
 - enqueued: not counted, whether or not the flush succeeds.
@@ -147,7 +166,21 @@ println!("connected={} reconnects={}", now.connected, now.reconnects);
 - `last_gap: Option<Duration>`: how long the last outage lasted.
 - `disconnected_since: Option<Instant>`: when the current outage began.
 
-Gap values are estimates, accurate to about 1 s. Messages published during a gap are lost to this process, so a consumer that needs them should re-sync after a reconnect. The matching metrics, all labelled `backend="nats_core"`, are in [Observability](/guides/observability#nats-core-connection-metrics).
+`ConnectionStatus` is `#[non_exhaustive]`, so match it with `..` and read its fields rather than constructing it.
+
+Reconnects are unlimited, so the client never gives up and no error surfaces. An application that should not run through a long outage reads `disconnected_since` itself and exits once the outage exceeds its own limit:
+
+```rust,no_run
+let status = broker.connection_status();
+let since = status.borrow().disconnected_since;
+if let Some(since) = since {
+    if since.elapsed() > Duration::from_secs(60) {
+        std::process::exit(1);
+    }
+}
+```
+
+Gap values are estimates, accurate to about 1 s. Messages published during a gap are lost to this process, so a consumer that needs them should re-sync after a reconnect. The four connection metrics, each labelled `backend="nats_core"`, are in [Observability](/guides/observability#nats-core-connection-metrics).
 
 ## Audit
 
@@ -155,8 +188,8 @@ The built-in `Audited` wrapper covers NatsCore single-message and broadcast cons
 
 ## Gotchas
 
-- **`messages_discarded_total` is a lower bound.** Slow-consumer drops that async-nats did not report, drops past the shutdown drain budget and the drain race window are not counted.
-- **Shutdown drops are counted** under `reason="timeout"`: every message still buffered, held for a `Retry` or `Defer`, or in a handler when the consumer shuts down or is aborted.
+- **`messages_discarded_total` is a lower bound.** Slow-consumer drops that async-nats did not report, drops past the shutdown drain cap of 4096 messages and the drain race window are not counted.
+- **Shutdown drops are counted** under `reason="timeout"`: every message still buffered (up to the drain cap), held for a `Retry` or `Defer`, or in a handler when the consumer shuts down or is aborted.
 - **No queue depth.** `shove_queue_backlog` and `shove_queue_inflight` have no NatsCore source.
 
 ## See also
