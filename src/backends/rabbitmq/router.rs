@@ -203,13 +203,7 @@ async fn reject_with(
             "rejecting message on queue with no DLQ configured — message will be discarded"
         );
     }
-    if let Err(e) = delivery
-        .nack(BasicNackOptions {
-            requeue: false,
-            ..BasicNackOptions::default()
-        })
-        .await
-    {
+    if let Err(e) = nack_discard(delivery).await {
         error!("failed to nack-reject delivery: {e}");
         // Unacknowledged: the broker requeues it when the channel closes.
         pending.survived();
@@ -226,6 +220,23 @@ async fn reject_with(
     }
     pending.confirm();
     Ok(())
+}
+
+/// Sends `basic.nack` without requeue. lapin answers `Ok(false)` and sends
+/// nothing when the acker is spent or its channel is closed, so only
+/// `Ok(true)` is a sent frame.
+async fn nack_discard(delivery: &Delivery) -> std::result::Result<(), String> {
+    match delivery
+        .nack(BasicNackOptions {
+            requeue: false,
+            ..BasicNackOptions::default()
+        })
+        .await
+    {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("no frame sent: the acker is spent or its channel is closed".into()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -525,6 +536,15 @@ mod tests {
             delivery.properties = BasicProperties::default().with_headers(h);
         }
         delivery
+    }
+
+    #[tokio::test]
+    async fn a_discard_nack_that_sends_no_frame_is_not_settled() {
+        let delivery = make_delivery(None);
+        assert!(nack_discard(&delivery).await.is_ok());
+        // The acker is spent, as it is on a closed channel: lapin returns
+        // `Ok(false)` and sends nothing.
+        assert!(nack_discard(&delivery).await.is_err());
     }
 
     #[test]
