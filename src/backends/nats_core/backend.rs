@@ -1,11 +1,13 @@
 //! Binds the `NatsCore` marker to the core NATS implementation types.
 
+use crate::backend::capability::HasBroadcast;
 use crate::backend::{Backend, sealed};
 use crate::error::Result;
 use crate::markers::NatsCore;
 use crate::topology::QueueTopology;
 
 use super::autoscaler::{NatsCoreAutoscalerBackend, NatsCoreStatsProvider};
+use super::broadcast::NatsCoreBroadcast;
 use super::client::{NatsCoreClient, NatsCoreConfig};
 use super::consumer::{NatsCoreConsumer, refuse_reconnect_limit};
 use super::publisher::NatsCorePublisher;
@@ -61,5 +63,13 @@ impl Backend for NatsCore {
 
     fn check_reconnect_limit(max_reconnect_attempts: Option<u32>) -> Result<()> {
         refuse_reconnect_limit(max_reconnect_attempts)
+    }
+}
+
+impl HasBroadcast for NatsCore {
+    type BroadcastImpl = NatsCoreBroadcast;
+
+    fn make_broadcast(client: &Self::Client) -> Self::BroadcastImpl {
+        NatsCoreBroadcast::new(client.clone())
     }
 }

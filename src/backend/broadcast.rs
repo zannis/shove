@@ -93,10 +93,6 @@ pub(crate) trait BroadcastImpl: Send + Sync {
     feature = "rabbitmq",
     feature = "redis-streams"
 ))]
-#[cfg_attr(
-    all(feature = "nats-core", not(feature = "nats")),
-    allow(dead_code, unused_imports)
-)]
 mod tail_only {
     use crate::backend::ConsumerOptionsInner;
     use crate::broadcast::BroadcastStart;
@@ -182,10 +178,6 @@ mod tail_only {
     feature = "rabbitmq",
     feature = "redis-streams"
 ))]
-#[cfg_attr(
-    all(feature = "nats-core", not(feature = "nats")),
-    allow(dead_code, unused_imports)
-)]
 pub(crate) use tail_only::refuse_start_other_than_tail;
 
 // Gated to the backends that actually call into it, for two reasons.
@@ -369,10 +361,6 @@ mod settling {
     feature = "rabbitmq",
     feature = "redis-streams"
 ))]
-#[cfg_attr(
-    all(feature = "nats-core", not(feature = "nats")),
-    allow(dead_code, unused_imports)
-)]
 pub(crate) use settling::BROADCAST_DEFER_DELAY;
 #[cfg(any(
     feature = "kafka",
@@ -380,8 +368,4 @@ pub(crate) use settling::BROADCAST_DEFER_DELAY;
     feature = "nats-core",
     feature = "redis-streams"
 ))]
-#[cfg_attr(
-    all(feature = "nats-core", not(feature = "nats")),
-    allow(dead_code, unused_imports)
-)]
 pub(crate) use settling::{BroadcastAction, settle_broadcast_outcome};

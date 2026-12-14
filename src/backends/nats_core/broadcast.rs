@@ -1,0 +1,261 @@
+//! Core NATS broadcast: one plain subscription per process, with no queue
+//! group, so every subscriber receives every message published after it
+//! subscribed.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_nats::Message;
+use futures_util::StreamExt;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+use crate::backend::broadcast::{
+    BROADCAST_DEFER_DELAY, BroadcastAction, refuse_start_other_than_tail, settle_broadcast_outcome,
+};
+use crate::backend::{BroadcastImpl, ConsumerOptionsInner};
+use crate::backends::nats_common::invoke::invoke_handler;
+use crate::error::{Result, ShoveError};
+use crate::handler::MessageHandler;
+use crate::metrics::{self, FailReason};
+use crate::routing::shutdown_drain_timeout;
+use crate::topic::Topic;
+
+use super::client::NatsCoreClient;
+use super::consumer::{
+    Unhandled, before, check_size, decode, message_metadata, refuse_reconnect_limit,
+    subscription_ended,
+};
+use super::guards::{DiscardGuard, DrainingSubscriber};
+use super::topology::validate_core_topology;
+
+/// Broadcasts over core NATS: at-most-once, with no replay.
+///
+/// Each subscription is a plain `subscribe` on the topic's subject, so every
+/// process receives every message published after it subscribed. Messages
+/// are handled one at a time, in arrival order; a `Defer` hands the same
+/// message back to the handler after one second.
+///
+/// Shutdown unsubscribes within the shutdown drain timeout. The message in
+/// the handler or waiting out a `Defer`, and the messages still buffered,
+/// are then dropped and counted as discarded under `reason="timeout"`,
+/// including when the task is aborted.
+#[derive(Clone)]
+pub struct NatsCoreBroadcast {
+    client: NatsCoreClient,
+}
+
+impl NatsCoreBroadcast {
+    pub fn new(client: NatsCoreClient) -> Self {
+        Self { client }
+    }
+}
+
+impl BroadcastImpl for NatsCoreBroadcast {
+    async fn run_broadcast<T, H>(
+        &self,
+        handler: H,
+        ctx: H::Context,
+        options: ConsumerOptionsInner,
+    ) -> Result<()>
+    where
+        T: Topic,
+        H: MessageHandler<T>,
+    {
+        let topology = T::topology();
+        let queue = topology.queue();
+        validate_core_topology(topology)?;
+        refuse_reconnect_limit(options.max_reconnect_attempts)?;
+
+        let subscriber = self
+            .client
+            .inner()
+            .subscribe(queue.to_string())
+            .await
+            .map_err(|e| {
+                ShoveError::Connection(format!("failed to subscribe to '{queue}': {e}"))
+            })?;
+        let topic: Arc<str> = Arc::from(queue);
+        let group = options.consumer_group.clone();
+        let mut subscriber = DrainingSubscriber::new(
+            subscriber,
+            Arc::clone(&topic),
+            group.clone(),
+            self.client.subscription_capacity(),
+        );
+        let drain_timeout = shutdown_drain_timeout(options.handler_timeout);
+        tracing::info!(queue, "NATS core broadcast subscription started");
+
+        let result = loop {
+            let next = tokio::select! {
+                biased;
+                _ = options.shutdown.cancelled() => break Ok(()),
+                next = subscriber.next() => next,
+            };
+            let Some(msg) = next else {
+                break subscription_ended(&self.client, queue);
+            };
+            let mut guard =
+                DiscardGuard::new(Arc::clone(&topic), group.clone(), FailReason::Timeout);
+            let delivery = deliver::<T, H>(&handler, &ctx, &msg, &options, &mut guard);
+            tokio::select! {
+                biased;
+                () = delivery => {}
+                () = shutdown_deadline(&options.shutdown, drain_timeout) => {
+                    tracing::warn!(queue, ?drain_timeout, "message still in flight at the shutdown deadline, dropping it");
+                }
+            }
+        };
+
+        let deadline = Instant::now().checked_add(drain_timeout);
+        match before(deadline, subscriber.unsubscribe()).await {
+            Some(Ok(())) => {}
+            Some(Err(e)) => tracing::debug!(error = %e, queue, "unsubscribe at shutdown failed"),
+            None => tracing::warn!(queue, "unsubscribe at shutdown timed out"),
+        }
+        result
+    }
+
+    fn check_options(queue: &str, options: &ConsumerOptionsInner) -> Result<()> {
+        refuse_start_other_than_tail(
+            "NatsCore",
+            queue,
+            options,
+            "core NATS delivers only messages published after subscribing",
+        )
+    }
+}
+
+/// Resolves `drain_timeout` after `shutdown` fires.
+async fn shutdown_deadline(shutdown: &CancellationToken, drain_timeout: Duration) {
+    shutdown.cancelled().await;
+    tokio::time::sleep(drain_timeout).await;
+}
+
+/// Hands `msg` to the handler until its outcome is terminal. `guard` counts
+/// the message as discarded unless it is settled, so a `Defer` cut short by
+/// shutdown counts it.
+async fn deliver<T, H>(
+    handler: &H,
+    ctx: &H::Context,
+    msg: &Message,
+    options: &ConsumerOptionsInner,
+    guard: &mut DiscardGuard,
+) where
+    T: Topic,
+    H: MessageHandler<T>,
+{
+    let queue = T::topology().queue();
+    let group = options.consumer_group.as_deref();
+    if let Err(unhandled) = check_size(queue, group, options, msg) {
+        discard_unhandled(queue, group, &unhandled, guard);
+        return;
+    }
+    loop {
+        let payload = match decode::<T>(queue, msg) {
+            Ok(payload) => payload,
+            Err(unhandled) => {
+                discard_unhandled(queue, group, &unhandled, guard);
+                return;
+            }
+        };
+        let outcome = invoke_handler(
+            handler.handle(payload, message_metadata(msg, 0), ctx),
+            options.handler_timeout,
+            options.handler_timeout_outcome.as_ref(),
+            queue,
+            group,
+        )
+        .await;
+        match settle_broadcast_outcome(&outcome, queue, group) {
+            BroadcastAction::Done => {
+                guard.disarm();
+                return;
+            }
+            BroadcastAction::Redeliver => {
+                tokio::select! {
+                    biased;
+                    _ = options.shutdown.cancelled() => return,
+                    _ = tokio::time::sleep(BROADCAST_DEFER_DELAY) => {}
+                }
+            }
+        }
+    }
+}
+
+/// Counts a message the handler never saw: broadcast has no DLQ, so it is gone.
+fn discard_unhandled(
+    queue: &str,
+    group: Option<&str>,
+    unhandled: &Unhandled,
+    guard: &mut DiscardGuard,
+) {
+    metrics::record_terminal(queue, group, unhandled.fail, false).confirm();
+    guard.disarm();
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+    use crate::backends::nats_core::test_support::{connect, start_server};
+    use crate::codec::RawBytesCodec;
+    use crate::metadata::MessageMetadata;
+    use crate::outcome::Outcome;
+    use crate::topology::TopologyBuilder;
+    use crate::{ShoveError, define_topic};
+
+    define_topic!(
+        External,
+        Vec<u8>,
+        TopologyBuilder::new("core-bcast-external")
+            .broadcast()
+            .external()
+            .build(),
+        codec = RawBytesCodec
+    );
+
+    define_topic!(
+        Plain,
+        Vec<u8>,
+        TopologyBuilder::new("core-bcast-plain").broadcast().build(),
+        codec = RawBytesCodec
+    );
+
+    struct Ack;
+
+    impl<T: Topic<Message = Vec<u8>>> MessageHandler<T> for Ack {
+        type Context = ();
+        async fn handle(&self, _: Vec<u8>, _: MessageMetadata, _: &()) -> Outcome {
+            Outcome::Ack
+        }
+    }
+
+    #[tokio::test]
+    async fn run_broadcast_directly_refuses_external_topology_and_reconnect_limit() {
+        let server = start_server().await;
+        let broadcast = NatsCoreBroadcast::new(connect(&server.url).await);
+        let options = || ConsumerOptionsInner::defaults_with_shutdown(CancellationToken::new());
+
+        let err = broadcast
+            .run_broadcast::<External, _>(Ack, (), options())
+            .await
+            .expect_err("an external topology is refused");
+        assert!(
+            matches!(&err, ShoveError::Topology(msg) if msg.contains("core-bcast-external")),
+            "{err:?}"
+        );
+
+        let mut limited = options();
+        limited.max_reconnect_attempts = Some(3);
+        let err = broadcast
+            .run_broadcast::<Plain, _>(Ack, (), limited)
+            .await
+            .expect_err("an explicit reconnect limit is refused");
+        assert!(
+            matches!(&err, ShoveError::Topology(msg) if msg.contains("with_max_reconnect_attempts")),
+            "{err:?}"
+        );
+    }
+}

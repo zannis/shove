@@ -132,7 +132,7 @@ impl NatsCoreConsumer {
                 next = subscriber.next() => next,
             };
             let Some(msg) = next else {
-                break self.subscription_ended(queue);
+                break subscription_ended(&self.client, queue);
             };
             let guard = DiscardGuard::new(Arc::clone(&topic), group.clone(), FailReason::Timeout);
             tasks.spawn(Arc::clone(&worker).process(msg, slot, guard));
@@ -238,7 +238,7 @@ impl NatsCoreConsumer {
                 next = subscriber.next() => next,
             };
             let Some(msg) = next else {
-                break self.subscription_ended(dlq);
+                break subscription_ended(&self.client, dlq);
             };
             metrics::record_message_size(queue, group, msg.payload.len());
             if let Err(e) = validate_message_size(msg.payload.len(), options.max_message_size) {
@@ -279,22 +279,62 @@ impl NatsCoreConsumer {
         }
         result
     }
+}
 
-    /// A subscription that ends on its own ends the consumer: cleanly when the
-    /// client was shut down, as an error otherwise.
-    fn subscription_ended(&self, subject: &str) -> Result<()> {
-        if self.client.shutdown_token().is_cancelled() {
-            return Ok(());
-        }
-        Err(ShoveError::Connection(format!(
-            "the subscription to '{subject}' ended"
-        )))
+/// A subscription that ends on its own ends the consumer: cleanly when the
+/// client was shut down, as an error otherwise.
+pub(super) fn subscription_ended(client: &NatsCoreClient, subject: &str) -> Result<()> {
+    if client.shutdown_token().is_cancelled() {
+        return Ok(());
     }
+    Err(ShoveError::Connection(format!(
+        "the subscription to '{subject}' ended"
+    )))
+}
+
+/// Why a message never reached the handler: the discard reason to count and
+/// the text a dead letter would carry.
+pub(super) struct Unhandled {
+    pub(super) fail: FailReason,
+    pub(super) reason: String,
+}
+
+/// Records the message's size, then refuses it over `max_message_size`.
+pub(super) fn check_size(
+    queue: &str,
+    group: Option<&str>,
+    options: &ConsumerOptionsInner,
+    msg: &Message,
+) -> std::result::Result<(), Unhandled> {
+    metrics::record_message_size(queue, group, msg.payload.len());
+    options
+        .validate_payload_message_size(msg.payload.len())
+        .map_err(|e| {
+            tracing::warn!(error = %e, queue, "oversized message");
+            Unhandled {
+                fail: FailReason::Oversize,
+                reason: e.to_string(),
+            }
+        })
+}
+
+/// Decodes the message's payload, or says why the handler never sees it.
+pub(super) fn decode<T: Topic>(
+    queue: &str,
+    msg: &Message,
+) -> std::result::Result<T::Message, Unhandled> {
+    <T::Codec as crate::Codec<T::Message>>::decode_owned(msg.payload.clone()).map_err(|e| {
+        tracing::error!(error = %e, queue, "failed to deserialize message");
+        Unhandled {
+            fail: FailReason::Deserialize,
+            reason: "deserialization_error".into(),
+        }
+    })
 }
 
 /// Runs `fut` until `deadline`: `None` when it ran out of time. No deadline,
 /// for a drain timeout past the clock's range, waits for as long as it takes.
-async fn before<F: Future>(deadline: Option<Instant>, fut: F) -> Option<F::Output> {
+pub(super) async fn before<F: Future>(deadline: Option<Instant>, fut: F) -> Option<F::Output> {
     match deadline {
         Some(deadline) => tokio::time::timeout_at(deadline, fut).await.ok(),
         None => Some(fut.await),
@@ -371,33 +411,19 @@ impl<T: Topic, H: MessageHandler<T>> Worker<T, H> {
         mut guard: DiscardGuard,
     ) {
         let queue = self.topology.queue();
-        metrics::record_message_size(queue, self.group(), msg.payload.len());
-
-        if let Err(e) = self
-            .options
-            .validate_payload_message_size(msg.payload.len())
-        {
-            tracing::warn!(error = %e, queue, "oversized message, dead-lettering");
-            self.settle_unhandled(&msg, &e.to_string(), FailReason::Oversize, &mut guard)
+        if let Err(unhandled) = check_size(queue, self.group(), &self.options, &msg) {
+            self.settle_unhandled(&msg, &unhandled.reason, unhandled.fail, &mut guard)
                 .await;
             return;
         }
 
         let mut retry_count = get_retry_count(&msg.headers);
         loop {
-            let payload = match <T::Codec as crate::Codec<T::Message>>::decode_owned(
-                msg.payload.clone(),
-            ) {
+            let payload = match decode::<T>(queue, &msg) {
                 Ok(payload) => payload,
-                Err(e) => {
-                    tracing::error!(error = %e, queue, "failed to deserialize message, dead-lettering");
-                    self.settle_unhandled(
-                        &msg,
-                        "deserialization_error",
-                        FailReason::Deserialize,
-                        &mut guard,
-                    )
-                    .await;
+                Err(unhandled) => {
+                    self.settle_unhandled(&msg, &unhandled.reason, unhandled.fail, &mut guard)
+                        .await;
                     return;
                 }
             };
@@ -590,7 +616,7 @@ fn header_u32(headers: &Option<HeaderMap>, name: &str) -> u32 {
 
 /// Core NATS reports no delivery count, position or timestamp, and never
 /// redelivers.
-fn message_metadata(msg: &Message, retry_count: u32) -> MessageMetadata {
+pub(super) fn message_metadata(msg: &Message, retry_count: u32) -> MessageMetadata {
     MessageMetadata {
         retry_count,
         delivery_id: header_str(&msg.headers, NATS_MESSAGE_ID.as_ref())

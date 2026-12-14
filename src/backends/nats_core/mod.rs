@@ -1,5 +1,6 @@
 mod autoscaler;
 mod backend;
+mod broadcast;
 mod client;
 mod consumer;
 mod guards;
@@ -10,6 +11,7 @@ mod topology;
 #[cfg(test)]
 mod test_support;
 
+pub use broadcast::NatsCoreBroadcast;
 pub use client::{NatsCoreClient, NatsCoreConfig};
 pub use consumer::NatsCoreConsumer;
 pub use observer::ConnectionStatus;
