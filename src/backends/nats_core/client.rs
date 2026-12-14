@@ -13,6 +13,7 @@ use crate::metrics::{self, FailReason};
 use super::observer::{ConnectionObserver, ConnectionStatus};
 
 const DEFAULT_SUBSCRIPTION_CAPACITY: usize = 65_536;
+const CLIENT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[must_use]
 #[derive(Debug)]
@@ -172,10 +173,18 @@ impl NatsCoreClient {
     /// Shuts the client down. Every `connection_status()` receiver then
     /// observes a terminal status: `connected == false` with
     /// `disconnected_since` set to the moment the shutdown began.
+    ///
+    /// Returns within a bounded time even while the server is unreachable:
+    /// the final drain gets 5 seconds to hand its command to the connection
+    /// task, which stops reading commands during an outage.
     pub async fn shutdown(&self) {
         self.observer.close(&self.core.client);
         self.owner.observer_token.cancel();
-        shutdown_core(&self.core).await;
+        if !shutdown_core(&self.core, Some(CLIENT_DRAIN_TIMEOUT)).await {
+            tracing::warn!(
+                "nats core client drain incomplete: the client could not hand over its drain command in time"
+            );
+        }
     }
 }
 
@@ -205,5 +214,37 @@ mod tests {
             Err(ShoveError::Validation(_))
         ));
         assert!(validate_subscription_capacity(Semaphore::MAX_PERMITS).is_ok());
+    }
+
+    #[tokio::test]
+    async fn client_shutdown_returns_while_the_server_is_down_and_the_command_channel_is_full() {
+        use crate::backends::nats_core::test_support::{connect, start_server, wait_disconnected};
+
+        let server = start_server().await;
+        let client = Arc::new(connect(&server.url).await);
+        server.container.stop().await.expect("stop the server");
+        wait_disconnected(&client).await;
+
+        let raw = client.inner().clone();
+        let fillers: Vec<_> = (0..70_000)
+            .map(|_| {
+                let raw = raw.clone();
+                tokio::spawn(async move { raw.publish("fill", "x".into()).await })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let started = tokio::time::Instant::now();
+        let limit = CLIENT_DRAIN_TIMEOUT + Duration::from_secs(1) + Duration::from_millis(500);
+        tokio::time::timeout(limit, client.shutdown())
+            .await
+            .expect("shutdown returns within the drain bound");
+        assert!(
+            started.elapsed() >= CLIENT_DRAIN_TIMEOUT,
+            "drain was not stuck"
+        );
+        for f in fillers {
+            f.abort();
+        }
     }
 }

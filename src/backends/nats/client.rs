@@ -70,6 +70,6 @@ impl NatsClient {
     }
 
     pub async fn shutdown(&self) {
-        shutdown_core(&self.core).await;
+        shutdown_core(&self.core, None).await;
     }
 }
