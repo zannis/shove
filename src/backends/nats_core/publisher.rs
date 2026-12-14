@@ -774,8 +774,7 @@ mod tests {
         let stats = client.inner().statistics();
         let before = stats.connects.load(Ordering::Acquire);
 
-        // Far more than the socket buffers hold, so the held relay keeps the
-        // batch from flushing until the connection is replaced.
+        // Exceeds the socket buffers, so the held relay keeps the batch pending.
         let total = 400_000;
         let batch: Vec<Vec<u8>> = (0..total).map(|_| vec![b'x'; 256]).collect();
         let mut publisher = NatsCorePublisher::new(client.clone());
