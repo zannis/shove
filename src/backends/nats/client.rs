@@ -69,7 +69,78 @@ impl NatsClient {
         ping_core(&self.core.client, timeout).await
     }
 
+    /// Shuts the client down. Returns within a bounded time even while the
+    /// server is unreachable: the final drain gets 5 seconds to hand its
+    /// command to the connection task, which stops reading commands during an
+    /// outage. A drain that misses the bound is logged and abandoned.
     pub async fn shutdown(&self) {
-        shutdown_core(&self.core, None).await;
+        if !shutdown_core(&self.core).await {
+            tracing::warn!(
+                "nats client drain incomplete: the client could not hand over its drain command in time"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backends::nats_common::connection::CLIENT_DRAIN_TIMEOUT;
+    use async_nats::connection::State;
+    use testcontainers::ImageExt;
+    use testcontainers::runners::AsyncRunner;
+    use testcontainers_modules::nats::{Nats as NatsContainer, NatsServerCmd};
+
+    #[tokio::test]
+    async fn jetstream_client_shutdown_returns_while_the_server_is_down_and_the_command_channel_is_full()
+     {
+        let container = NatsContainer::default()
+            .with_cmd(&NatsServerCmd::default().with_jetstream())
+            .start()
+            .await
+            .expect("start NATS container");
+        let host = container.get_host().await.expect("get host");
+        let port = container
+            .get_host_port_ipv4(4222)
+            .await
+            .expect("get NATS port");
+        let config = NatsConfig::new(format!("nats://{host}:{port}"));
+        let client = NatsClient::connect_with_retry(&config, 20)
+            .await
+            .expect("connect");
+        container.stop().await.expect("stop the server");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while client.core.client.connection_state() == State::Connected {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the client never noticed the server went away"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let raw = client.core.client.clone();
+        let fillers: Vec<_> = (0..70_000)
+            .map(|_| {
+                let raw = raw.clone();
+                tokio::spawn(async move {
+                    let _ = raw.publish("fill", "x".into()).await;
+                })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let started = tokio::time::Instant::now();
+        let limit = CLIENT_DRAIN_TIMEOUT + Duration::from_secs(1) + Duration::from_millis(500);
+        tokio::time::timeout(limit, client.shutdown())
+            .await
+            .expect("shutdown returns within the drain bound");
+        assert!(
+            started.elapsed() >= CLIENT_DRAIN_TIMEOUT,
+            "drain was not stuck"
+        );
+        for f in fillers {
+            f.abort();
+        }
     }
 }
