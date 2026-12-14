@@ -8,8 +8,7 @@ use bytes::Bytes;
 use futures_lite::StreamExt;
 use lapin::message::Delivery;
 use lapin::options::{
-    BasicAckOptions, BasicConsumeOptions, BasicNackOptions, BasicQosOptions, QueueBindOptions,
-    QueueDeclareOptions,
+    BasicAckOptions, BasicConsumeOptions, BasicQosOptions, QueueBindOptions, QueueDeclareOptions,
 };
 use lapin::types::{FieldTable, ShortString};
 use lapin::{Channel, Error as LapinError};
@@ -504,9 +503,9 @@ impl RabbitMqConsumer {
                 )
                 .await
             {
-                Ok(publisher) => {
-                    // Graceful shutdown — nack-requeue all pending buffered deliveries.
-                    nack_requeue_all_pending(&mut pending_deliveries, Some(&publisher)).await;
+                Ok(()) => {
+                    // The loop closed its channel, which requeued them.
+                    pending_deliveries.clear();
                     return Ok(());
                 }
                 Err(e) => {
@@ -561,7 +560,7 @@ impl RabbitMqConsumer {
         poisoned_keys: &mut HashSet<String>,
         shard_hold_queues: &[HoldQueue],
         pending_deliveries: &mut HashMap<String, VecDeque<ReceivedDelivery>>,
-    ) -> Result<ChannelPublisher>
+    ) -> Result<()>
     where
         T: SequencedTopic,
         H: MessageHandler<T>,
@@ -611,7 +610,7 @@ impl RabbitMqConsumer {
                         _timer,
                     } => {
                         if options.shutdown.is_cancelled() {
-                            // The shutdown arm nack-requeues it.
+                            // The shutdown arm leaves it to the channel close.
                             key_states.insert(
                                 key,
                                 KeyState::Waiting {
@@ -853,15 +852,13 @@ impl RabbitMqConsumer {
                     for (key, state) in key_states.drain() {
                         let (received, outcome_rx) = match state {
                             KeyState::InFlight { received, outcome_rx, .. } => (received, outcome_rx),
-                            // Nack-requeued, so the broker returns it ahead of
-                            // everything buffered behind it.
-                            KeyState::Waiting { received, .. } => {
+                            // Left un-acked for the channel close below.
+                            KeyState::Waiting { .. } => {
                                 debug!(
                                     queue,
                                     sequence_key = %key,
-                                    "requeuing a delivery waiting for its retry on shutdown"
+                                    "leaving a delivery waiting for its retry to the channel close"
                                 );
-                                router::nack_requeue(&received.delivery, &publisher).await.ok();
                                 continue;
                             }
                         };
@@ -901,13 +898,18 @@ impl RabbitMqConsumer {
                                 .await
                                 .ok();
                             }
-                            Outcome::Retry | Outcome::Defer => {
-                                router::nack_requeue(delivery, &publisher).await.ok();
-                            }
+                            Outcome::Retry | Outcome::Defer => {}
                         }
                     }
-                    // Pending deliveries are nack-requeued by the caller.
-                    return Ok(publisher);
+                    // Closing while the consumer is still registered makes the
+                    // broker requeue every un-acked delivery at its place before
+                    // a standby takes over. A per-delivery nack would be handed
+                    // back to this consumer, and dropping the stream cancels it
+                    // first, so a standby could get a later message for the key.
+                    if let Err(e) = publisher.close().await {
+                        warn!(queue, error = %e, "closing the shard channel on shutdown failed");
+                    }
+                    return Ok(());
                 }
 
                 Some(key) = completed_rx.recv() => {
@@ -1774,40 +1776,6 @@ async fn route_broadcast_outcome(
                 _ = shutdown.cancelled() => {}
             }
             router::nack_requeue(delivery, publisher).await
-        }
-    }
-}
-
-/// Nack-requeue all locally buffered deliveries (used on graceful shutdown).
-///
-/// In tx mode the channel is still open; we nack each delivery and commit to
-/// make it immediately visible in the queue. In non-tx mode a plain nack is
-/// sufficient (confirms are per-publish, not per-nack).
-async fn nack_requeue_all_pending(
-    pending_deliveries: &mut HashMap<String, VecDeque<ReceivedDelivery>>,
-    publisher: Option<&ChannelPublisher>,
-) {
-    for (key, deliveries) in pending_deliveries.drain() {
-        for received in deliveries {
-            debug!(
-                sequence_key = %key,
-                "nack-requeuing buffered delivery on shutdown"
-            );
-            if let Err(e) = received
-                .delivery
-                .nack(BasicNackOptions {
-                    requeue: true,
-                    ..BasicNackOptions::default()
-                })
-                .await
-            {
-                error!("failed to nack-requeue buffered delivery: {e}");
-            }
-            if let Some(pub_) = publisher
-                && let Err(e) = pub_.commit_if_tx().await
-            {
-                error!("tx_commit failed after nack-requeue on shutdown: {e}");
-            }
         }
     }
 }
@@ -3121,13 +3089,6 @@ mod tests {
         assert_eq!(count, 0);
         release_slot(&mut count);
         assert_eq!(count, 0);
-    }
-
-    #[tokio::test]
-    async fn nack_requeue_all_pending_handles_empty_map() {
-        let mut pending: HashMap<String, VecDeque<ReceivedDelivery>> = HashMap::new();
-        nack_requeue_all_pending(&mut pending, None).await;
-        assert!(pending.is_empty());
     }
 
     /// [`effective_batch_size`]: the wire-imposed clamp. A threshold above

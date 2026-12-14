@@ -7091,6 +7091,12 @@ in_place_topic!(
     [3]
 );
 in_place_topic!(
+    InPlaceStandbyOrders,
+    "test-in-place-standby",
+    SequenceFailure::Skip,
+    [3]
+);
+in_place_topic!(
     InPlaceUpgradeOrders,
     "test-in-place-upgrade",
     SequenceFailure::Skip,
@@ -7562,6 +7568,56 @@ async fn sequenced_shutdown_during_a_wait_keeps_the_waiting_message_first() {
 
     second_shutdown.cancel();
     second.await.unwrap().unwrap();
+    client.shutdown().await;
+    ctx.cleanup().await;
+}
+
+/// Shutdown while a key waits, with a standby consumer already registered on
+/// the shard: the standby takes over and still handles the waiting message
+/// before the ones buffered behind it.
+#[tokio::test]
+async fn sequenced_shutdown_during_a_wait_hands_the_waiting_message_to_a_standby_first() {
+    let ctx = TestContext::new().await;
+    let client = RabbitMqClient::connect(&ctx.rmq_config()).await.unwrap();
+    let b = ctx.broker_from(client.clone());
+    b.topology()
+        .declare::<InPlaceStandbyOrders>()
+        .await
+        .unwrap();
+    let publisher = b.publisher().await.unwrap();
+    let handler = InPlaceHandler::new(retry_first_handling_of(1));
+
+    let active_shutdown = CancellationToken::new();
+    let active = spawn_in_place_consumer::<InPlaceStandbyOrders>(
+        &client,
+        &handler,
+        active_shutdown.clone(),
+        5,
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let standby_shutdown = CancellationToken::new();
+    let standby = spawn_in_place_consumer::<InPlaceStandbyOrders>(
+        &client,
+        &handler,
+        standby_shutdown.clone(),
+        5,
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    publish_order::<InPlaceStandbyOrders>(&publisher, "ACC-STANDBY", 1).await;
+    handler.wait_handled(1, 30).await;
+    publish_order::<InPlaceStandbyOrders>(&publisher, "ACC-STANDBY", 2).await;
+    publish_order::<InPlaceStandbyOrders>(&publisher, "ACC-STANDBY", 3).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    active_shutdown.cancel();
+    active.await.unwrap().unwrap();
+
+    handler.wait_handled(4, 40).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(handler.order(), vec![1, 1, 2, 3]);
+
+    standby_shutdown.cancel();
+    standby.await.unwrap().unwrap();
     client.shutdown().await;
     ctx.cleanup().await;
 }

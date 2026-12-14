@@ -510,6 +510,12 @@ impl ChannelPublisher {
         self.channel.status().connected()
     }
 
+    /// Closes the channel. The broker requeues its un-acked deliveries at their
+    /// places and drops its consumers in the same step.
+    pub(crate) async fn close(&self) -> std::result::Result<(), lapin::Error> {
+        self.channel.close(200, "shutdown".into()).await
+    }
+
     /// Commit the current AMQP transaction if in tx mode; otherwise no-op.
     ///
     /// Call after every routing decision (publish + ack/nack) to make the
