@@ -20,7 +20,7 @@ use crate::backend::broadcast::refuse_start_other_than_tail;
 use crate::backend::{
     AutoscalerBackendImpl, Backend, BatchConsumerImpl, BatchConsumerOptionsInner, BroadcastImpl,
     ConsumerOptionsInner, QueueStatsProviderImpl, RegistryImpl, TopologyImpl,
-    capability::{HasBatchConsumption, HasBroadcast, HasCoordinatedGroups},
+    capability::{HasAutoscaling, HasBatchConsumption, HasBroadcast, HasCoordinatedGroups},
     sealed,
 };
 use crate::consumer_supervisor::{ShutdownTally, SupervisorOutcome};
@@ -154,6 +154,8 @@ impl BatchConsumerImpl for RedisConsumer {
         RedisConsumer::run_batch_with_inner::<T, H>(self, handler, ctx, options).await
     }
 }
+
+impl HasAutoscaling for Redis {}
 
 impl HasCoordinatedGroups for Redis {
     type ConsumerGroupConfig = RedisConsumerGroupConfig;

@@ -40,7 +40,8 @@ use tokio::sync::Mutex;
 use crate::autoscale_metrics::AutoscaleMetrics;
 use crate::backend::{
     AutoscalerBackendImpl, Backend, BatchConsumerImpl, BatchConsumerOptionsInner, ConsumerImpl,
-    ConsumerOptionsInner, QueueStatsProviderImpl, TopologyImpl, capability::HasBatchConsumption,
+    ConsumerOptionsInner, QueueStatsProviderImpl, TopologyImpl,
+    capability::{HasAutoscaling, HasBatchConsumption},
     sealed,
 };
 use crate::error::Result;
@@ -61,6 +62,8 @@ use super::topology::SnsTopologyDeclarer;
 // ---------------------------------------------------------------------------
 
 impl sealed::Sealed for Sqs {}
+
+impl HasAutoscaling for Sqs {}
 
 impl Backend for Sqs {
     type Config = SnsConfig;

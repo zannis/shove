@@ -277,6 +277,7 @@ impl<B: Backend, Ctx: Clone + Send + Sync + 'static> ConsumerSupervisor<B, Ctx> 
     {
         let queue = T::topology().queue();
         reject_broadcast::<T>("ConsumerSupervisor::register")?;
+        B::check_topology(T::topology())?;
         if T::topology().sequencing().is_some() {
             return Err(ShoveError::Topology(format!(
                 "topic '{queue}' has a sequencing config; `ConsumerSupervisor::register` \
@@ -284,6 +285,7 @@ impl<B: Backend, Ctx: Clone + Send + Sync + 'static> ConsumerSupervisor<B, Ctx> 
             )));
         }
         let inner = options.with_shutdown(self.shutdown.clone()).into_inner();
+        B::check_reconnect_limit(inner.max_reconnect_attempts)?;
         inner.refuse_broadcast_start(queue, "ConsumerSupervisor::register")?;
         if !self.registered.insert(queue) {
             return Err(ShoveError::Topology(format!(
@@ -344,6 +346,7 @@ impl<B: Backend, Ctx: Clone + Send + Sync + 'static> ConsumerSupervisor<B, Ctx> 
         H: MessageHandler<T, Context = Ctx>,
     {
         let queue = T::topology().queue();
+        B::check_topology(T::topology())?;
         if T::topology().sequencing().is_none() {
             return Err(ShoveError::Topology(format!(
                 "topic '{queue}' implements `SequencedTopic` but its topology has no \
@@ -353,6 +356,7 @@ impl<B: Backend, Ctx: Clone + Send + Sync + 'static> ConsumerSupervisor<B, Ctx> 
             )));
         }
         let inner = options.with_shutdown(self.shutdown.clone()).into_inner();
+        B::check_reconnect_limit(inner.max_reconnect_attempts)?;
         inner.refuse_broadcast_start(queue, "ConsumerSupervisor::register_fifo")?;
         if !self.registered.insert(queue) {
             return Err(ShoveError::Topology(format!(

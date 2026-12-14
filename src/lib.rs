@@ -15,7 +15,7 @@
 //!    ├─ .topology()             → TopologyDeclarer<B>
 //!    ├─ .publisher().await      → Publisher<B>
 //!    ├─ .consumer_supervisor()  → ConsumerSupervisor<B>   (all backends)
-//!    ├─ .autoscaler()           → B::AutoscalerImpl       (all backends)
+//!    ├─ .autoscaler()           → B::AutoscalerImpl       (backends with `HasAutoscaling`)
 //!    ├─ .consumer_group()       → ConsumerGroup<B>        (B: HasCoordinatedGroups)
 //!    ├─ .broadcast_subscriber() → BroadcastSubscriber<B>  (B: HasBroadcast)
 //!    └─ .batch_consumer()       → BatchConsumer<B>        (B: HasBatchConsumption)
@@ -219,7 +219,7 @@ pub(crate) mod supervision;
 pub use audit::{AuditHandler, AuditRecord, Audited};
 pub use autoscale_metrics::AutoscaleMetrics;
 pub use backend::{
-    Backend, capability::HasBatchConsumption, capability::HasBroadcast,
+    Backend, capability::HasAutoscaling, capability::HasBatchConsumption, capability::HasBroadcast,
     capability::HasCoordinatedGroups,
 };
 pub use batch::BatchFailure;

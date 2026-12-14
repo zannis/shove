@@ -314,20 +314,20 @@ fn check_entry(
     entry_point: &str,
 ) -> Result<()> {
     validate_core_topology(topology)?;
-    refuse_reconnect_limit(topology.queue(), options.max_reconnect_attempts)?;
+    refuse_reconnect_limit(options.max_reconnect_attempts)?;
     options.refuse_broadcast_start(topology.queue(), entry_point)
 }
 
 /// Refuses an explicit reconnect budget: async-nats restores a core
 /// subscription on every reconnect, so no consumer loop exists to bound.
-fn refuse_reconnect_limit(queue: &str, max_reconnect_attempts: Option<u32>) -> Result<()> {
+pub(super) fn refuse_reconnect_limit(max_reconnect_attempts: Option<u32>) -> Result<()> {
     match max_reconnect_attempts {
         None => Ok(()),
-        Some(limit) => Err(ShoveError::Topology(format!(
-            "topic '{queue}': `with_max_reconnect_attempts({limit})` does not apply to NatsCore, \
-             where the client restores every subscription on reconnect and no consumer loop \
-             reconnects on its own; drop the call"
-        ))),
+        Some(_) => Err(ShoveError::Topology(
+            "with_max_reconnect_attempts is not supported on NatsCore: async-nats reconnects the \
+             shared client in place, so a consumer has no reconnect loop to bound"
+                .into(),
+        )),
     }
 }
 

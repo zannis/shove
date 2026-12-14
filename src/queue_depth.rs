@@ -37,7 +37,7 @@ pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// ```rust,no_run
 /// # use std::time::Duration;
 /// # use tokio_util::sync::CancellationToken;
-/// # async fn example<B: shove::Backend>(broker: &shove::Broker<B>, shutdown: CancellationToken) {
+/// # async fn example<B: shove::HasAutoscaling>(broker: &shove::Broker<B>, shutdown: CancellationToken) {
 /// let sampler = broker
 ///     .queue_depth_sampler()
 ///     .watch("orders")

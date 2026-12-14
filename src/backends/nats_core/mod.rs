@@ -1,3 +1,5 @@
+mod autoscaler;
+mod backend;
 mod client;
 mod consumer;
 mod guards;

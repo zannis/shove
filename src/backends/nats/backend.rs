@@ -21,7 +21,7 @@ use crate::backend::broadcast::refuse_start_other_than_tail;
 use crate::backend::{
     AutoscalerBackendImpl, Backend, BatchConsumerImpl, BatchConsumerOptionsInner, BroadcastImpl,
     ConsumerImpl, ConsumerOptionsInner, QueueStatsProviderImpl, RegistryImpl, TopologyImpl,
-    capability::{HasBatchConsumption, HasBroadcast, HasCoordinatedGroups},
+    capability::{HasAutoscaling, HasBatchConsumption, HasBroadcast, HasCoordinatedGroups},
     sealed,
 };
 use crate::consumer_supervisor::{ShutdownTally, SupervisorOutcome};
@@ -89,6 +89,8 @@ impl Backend for Nats {
         client.ping(timeout).await
     }
 }
+
+impl HasAutoscaling for Nats {}
 
 impl HasCoordinatedGroups for Nats {
     type ConsumerGroupConfig = NatsConsumerGroupConfig;

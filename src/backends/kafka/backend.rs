@@ -20,7 +20,7 @@ use crate::autoscaler::AutoscalerConfig;
 use crate::backend::{
     AutoscalerBackendImpl, Backend, BatchConsumerImpl, BatchConsumerOptionsInner, BroadcastImpl,
     ConsumerImpl, ConsumerOptionsInner, QueueStatsProviderImpl, RegistryImpl, TopologyImpl,
-    capability::{HasBatchConsumption, HasBroadcast, HasCoordinatedGroups},
+    capability::{HasAutoscaling, HasBatchConsumption, HasBroadcast, HasCoordinatedGroups},
     sealed,
 };
 use crate::consumer_supervisor::{ShutdownTally, SupervisorOutcome};
@@ -92,6 +92,8 @@ impl Backend for Kafka {
         client.ping(timeout).await
     }
 }
+
+impl HasAutoscaling for Kafka {}
 
 impl HasCoordinatedGroups for Kafka {
     type ConsumerGroupConfig = KafkaConsumerGroupConfig;

@@ -3,6 +3,7 @@
 //! `Publisher<B>`, etc.) delegate through this.
 
 use crate::error::Result;
+use crate::topology::QueueTopology;
 
 pub(crate) mod autoscaler;
 pub(crate) mod batch_consumer;
@@ -70,6 +71,20 @@ pub trait Backend: sealed::Sealed + Sized + Send + Sync + 'static {
         client: &Self::Client,
         timeout: std::time::Duration,
     ) -> impl Future<Output = Result<()>> + Send;
+
+    /// Refuses a topology this backend cannot honour. Every consume
+    /// registration calls it before spawning, so skipping `declare()` cannot
+    /// bypass it.
+    fn check_topology(_topology: &QueueTopology) -> Result<()> {
+        Ok(())
+    }
+
+    /// Refuses an explicit `max_reconnect_attempts` this backend has no
+    /// reconnect loop to apply to. Every consume registration calls it before
+    /// spawning.
+    fn check_reconnect_limit(_max_reconnect_attempts: Option<u32>) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -142,6 +157,12 @@ mod bounds_smoke {
     fn _anchor_rabbitmq() {
         _require_backend::<RabbitMq>();
         _require_has_coordinated_groups::<RabbitMq>();
+    }
+
+    // NatsCore has no coordinated-group primitive either.
+    #[cfg(feature = "nats-core")]
+    fn _anchor_nats_core() {
+        _require_backend::<NatsCore>();
     }
 
     // SQS deliberately does NOT implement `HasCoordinatedGroups` — its

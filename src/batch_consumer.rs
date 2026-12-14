@@ -492,9 +492,10 @@ impl<B: HasBatchConsumption> BatchConsumer<B> {
         H: BatchMessageHandler<T>,
     {
         validate_batch_topic::<T>()?;
-        self.inner
-            .run_batch::<T, H>(handler, ctx, options.into_inner())
-            .await
+        B::check_topology(T::topology())?;
+        let options = options.into_inner();
+        B::check_reconnect_limit(options.max_reconnect_attempts)?;
+        self.inner.run_batch::<T, H>(handler, ctx, options).await
     }
 }
 

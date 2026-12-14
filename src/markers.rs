@@ -9,6 +9,72 @@ pub struct Kafka;
 #[cfg_attr(docsrs, doc(cfg(feature = "nats")))]
 pub struct Nats;
 
+/// Core NATS backend marker: NATS without JetStream, at most once.
+///
+/// Core NATS has no coordinated-group primitive, so competing consumers run
+/// through `Broker<NatsCore>::consumer_supervisor()` as one core queue
+/// group, and `consumer_group()` does not exist. The server keeps no backlog,
+/// so there is nothing for queue stats or an autoscaler to read, and
+/// `NatsCore` does not implement
+/// [`HasAutoscaling`](crate::backend::capability::HasAutoscaling). Each
+/// `compile_fail` doctest below pins one missing method: if someone adds the
+/// capability, it starts compiling and fails the build.
+///
+/// ```compile_fail
+/// # #[cfg(feature = "nats-core")]
+/// # async fn _x() -> shove::error::Result<()> {
+/// use shove::{Broker, NatsCore};
+/// use shove::nats_core::NatsCoreConfig;
+///
+/// let broker = Broker::<NatsCore>::new(NatsCoreConfig::new("nats://localhost:4222")).await?;
+/// // error: no method named `consumer_group` for `Broker<NatsCore>`
+/// let _ = broker.consumer_group();
+/// # Ok(())
+/// # }
+/// ```
+///
+/// ```compile_fail
+/// # #[cfg(feature = "nats-core")]
+/// # async fn _x() -> shove::error::Result<()> {
+/// use shove::{Broker, NatsCore};
+/// use shove::nats_core::NatsCoreConfig;
+///
+/// let broker = Broker::<NatsCore>::new(NatsCoreConfig::new("nats://localhost:4222")).await?;
+/// // error: no method named `autoscaler` for `Broker<NatsCore>`
+/// let _ = broker.autoscaler();
+/// # Ok(())
+/// # }
+/// ```
+///
+/// ```compile_fail
+/// # #[cfg(feature = "nats-core")]
+/// # async fn _x() -> shove::error::Result<()> {
+/// use shove::{Broker, NatsCore};
+/// use shove::nats_core::NatsCoreConfig;
+///
+/// let broker = Broker::<NatsCore>::new(NatsCoreConfig::new("nats://localhost:4222")).await?;
+/// // error: no method named `queue_stats_provider` for `Broker<NatsCore>`
+/// let _ = broker.queue_stats_provider();
+/// # Ok(())
+/// # }
+/// ```
+///
+/// The control for the three tests above: byte-identical except for the final
+/// method, which `Broker<NatsCore>` *does* have, so each failure above is
+/// pinned to its missing capability and not to rotted imports.
+///
+/// ```rust,no_run
+/// # #[cfg(feature = "nats-core")]
+/// # async fn _x() -> shove::error::Result<()> {
+/// use shove::{Broker, NatsCore};
+/// use shove::nats_core::NatsCoreConfig;
+///
+/// let broker = Broker::<NatsCore>::new(NatsCoreConfig::new("nats://localhost:4222")).await?;
+/// // The supported path for NatsCore: one core queue group.
+/// let _ = broker.consumer_supervisor();
+/// # Ok(())
+/// # }
+/// ```
 #[cfg(feature = "nats-core")]
 #[cfg_attr(docsrs, doc(cfg(feature = "nats-core")))]
 pub struct NatsCore;
