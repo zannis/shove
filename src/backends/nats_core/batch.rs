@@ -3,6 +3,7 @@
 
 use std::future::Future;
 use std::pin::pin;
+use std::time::Duration;
 
 use async_nats::Message;
 use tokio::time::Instant;
@@ -39,11 +40,12 @@ use super::topology::{subscribe_subject, validate_core_topology};
 /// enters a batch: it is dead-lettered, or dropped when the topic has no DLQ.
 ///
 /// `Ack` retires the batch. `Reject` enqueues each message's dead-letter copy
-/// on the DLQ subject and flushes it, bounded at 10 s, with no server
-/// confirmation, or drops them when the topic has no DLQ. `Retry` and `Defer` hand the
-/// same batch, metadata unchanged, back to the handler after the batch
-/// redelivery backoff, with no retry budget; the batch is held in memory
-/// meanwhile, while the subscription goes unread.
+/// on the DLQ subject and flushes them once, the enqueues and the flush
+/// bounded together at 10 s, with no server confirmation, or drops them when
+/// the topic has no DLQ. `Retry` and `Defer` hand the same batch, metadata
+/// unchanged, back to the handler after the batch redelivery backoff, with no
+/// retry budget; the batch is held in memory meanwhile, while the
+/// subscription goes unread.
 ///
 /// Shutdown unsubscribes and lets a handler call in flight finish, within the
 /// shutdown drain timeout: the handler timeout plus 5 s. A batch still held
@@ -52,11 +54,16 @@ use super::topology::{subscribe_subject, validate_core_topology};
 #[derive(Clone)]
 pub struct NatsCoreBatchConsumer {
     client: NatsCoreClient,
+    /// How long a rejected batch's dead letters wait to be enqueued and flushed.
+    pub(crate) dlq_flush_timeout: Duration,
 }
 
 impl NatsCoreBatchConsumer {
     pub fn new(client: NatsCoreClient) -> Self {
-        Self { client }
+        Self {
+            client,
+            dlq_flush_timeout: PUBLISH_FLUSH_TIMEOUT,
+        }
     }
 }
 
@@ -113,7 +120,7 @@ impl BatchConsumerImpl for NatsCoreBatchConsumer {
             client: &self.client,
             topology,
             group: options.consumer_group.as_deref(),
-            flush_timeout: PUBLISH_FLUSH_TIMEOUT,
+            flush_timeout: self.dlq_flush_timeout,
         };
         // `with_max_batch_size` refuses zero; a batch of one is the floor regardless.
         let max_batch_size = options.max_batch_size.max(1);
@@ -273,6 +280,8 @@ where
         BatchSettlement::DeadLetter => {
             let has_dlq = topology.dlq().is_some();
             tracing::warn!(queue, dlq = topology.dlq(), batch_size, "batch rejected");
+            let deadline = dead_letters.deadline();
+            let mut enqueued = false;
             for mut entry in held.drain(..) {
                 let pending = metrics::record_terminal(
                     queue,
@@ -280,9 +289,12 @@ where
                     FailReason::Rejected,
                     has_dlq,
                 );
-                dead_letters
-                    .dead_letter(&entry.msg, "rejected", pending, &mut entry.guard)
+                enqueued |= dead_letters
+                    .enqueue(&entry.msg, "rejected", pending, &mut entry.guard, deadline)
                     .await;
+            }
+            if enqueued {
+                dead_letters.flush(deadline).await;
             }
             Settled::Done
         }
@@ -557,6 +569,105 @@ mod tests {
             0,
             "a dead letter refused by a closed client is not counted again by its guard"
         );
+    }
+
+    #[cfg(feature = "metrics")]
+    define_topic!(
+        StalledDlq,
+        Vec<u8>,
+        TopologyBuilder::new("core-batch-stalled").dlq().build(),
+        codec = RawBytesCodec
+    );
+
+    #[cfg(feature = "metrics")]
+    #[tokio::test]
+    async fn rejected_batch_flushes_once_within_one_deadline() {
+        use crate::backends::nats_core::test_support::fill;
+        use crate::backends::nats_core::test_support::totals::{discarded, install};
+
+        const BATCH: usize = 5;
+        let bound = Duration::from_secs(2);
+        let margin = Duration::from_secs(1);
+        let totals = install();
+        let server = start_server().await;
+        let client = connect(&server.url).await;
+        let (raw, _) = subscribe(&server.url, "unused").await;
+        let handler = Gated::new(Outcome::Reject);
+        let mut consumer = NatsCoreBatchConsumer::new(client.clone());
+        consumer.dlq_flush_timeout = bound;
+        let mut opts = options(BATCH);
+        opts.handler_timeout = None;
+        let run = tokio::spawn({
+            let handler = handler.clone();
+            async move {
+                BatchConsumerImpl::run_batch::<StalledDlq, _>(&consumer, handler, (), opts).await
+            }
+        });
+
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        while !handler.ready.load(Ordering::Acquire) {
+            assert!(tokio::time::Instant::now() < deadline, "never subscribed");
+            raw.publish("core-batch-stalled", PROBE.to_vec().into())
+                .await
+                .unwrap();
+            raw.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(AGE + QUIET).await;
+        for i in 0..BATCH {
+            raw.publish("core-batch-stalled", format!("m{i}").into())
+                .await
+                .unwrap();
+        }
+        raw.flush().await.unwrap();
+        wait_until("the handler holds the batch", || {
+            !handler.batches.lock().unwrap().is_empty()
+        })
+        .await;
+        assert_eq!(handler.batches.lock().unwrap()[0].len(), BATCH);
+
+        // A paused broker keeps the TCP connection open while the client's
+        // command channel, write buffer and socket fill up.
+        server.container.pause().await.expect("pause the server");
+        let fillers = fill(&client, 6_000);
+        let full_by = tokio::time::Instant::now() + TIMEOUT;
+        while tokio::time::timeout(
+            Duration::from_millis(200),
+            client.inner().publish("fill", "x".into()),
+        )
+        .await
+        .is_ok()
+        {
+            assert!(
+                tokio::time::Instant::now() < full_by,
+                "the command channel never filled"
+            );
+        }
+
+        let start = tokio::time::Instant::now();
+        handler.gate.add_permits(1);
+        wait_until("every dead letter of the batch is settled", || {
+            discarded(&totals, &[("reason", "rejected")]) == BATCH as u64
+        })
+        .await;
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed >= bound,
+            "the dead letters waited for the stalled client: {elapsed:?}"
+        );
+        assert!(
+            elapsed <= bound + margin,
+            "a rejected batch of {BATCH} took {elapsed:?}, past one {bound:?} deadline"
+        );
+        tokio::time::sleep(QUIET).await;
+        assert_eq!(discarded(&totals, &[]), BATCH as u64);
+
+        run.abort();
+        for f in fillers {
+            f.abort();
+        }
+        let _ = server.container.unpause().await;
     }
 
     define_topic!(
