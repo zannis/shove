@@ -1578,10 +1578,9 @@ mod tests {
     async fn dead_letter_submission_and_flush_share_one_deadline() {
         use bytes::Bytes;
 
-        use crate::backends::nats_core::test_support::{
-            next, start_server, subscribe,
-            totals::{discarded, install},
-        };
+        #[cfg(feature = "metrics")]
+        use crate::backends::nats_core::test_support::totals::{discarded, install};
+        use crate::backends::nats_core::test_support::{next, start_server, subscribe};
 
         /// Queues enough 4 KiB publishes to fill the client's command
         /// channel, its write buffer and the socket's.

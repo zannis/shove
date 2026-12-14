@@ -73,6 +73,7 @@ define_topic!(
 );
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "metrics"), allow(dead_code))]
 struct Invalidate {
     key: u64,
 }
