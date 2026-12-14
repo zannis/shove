@@ -754,10 +754,12 @@ mod tests {
         subscribe, wait_disconnected,
     };
     use crate::codec::RawBytesCodec;
+    use crate::markers::NatsCore;
     use crate::metadata::{DeadMessageMetadata, MessageMetadata};
     use crate::outcome::Outcome;
     use crate::routing::shutdown_drain_timeout;
     use crate::topology::{SequenceFailure, TopologyBuilder};
+    use crate::{Broker, ConsumerOptions, SupervisorOutcome};
     use crate::{define_sequenced_topic, define_topic};
 
     const PROBE: &[u8] = b"probe";
@@ -2203,5 +2205,39 @@ mod tests {
         for f in fillers {
             f.abort();
         }
+    }
+
+    /// async-nats ends a subscription without a disconnect only when the
+    /// client is drained or closed; no server-side action ends one. Draining
+    /// the client under the consumer, with shove's own shutdown never asked
+    /// for, is that end.
+    #[tokio::test]
+    async fn supervisor_returns_when_a_subscription_ends_without_a_shutdown() {
+        let server = start_server().await;
+        let client = connect(&server.url).await;
+        let (raw, _) = subscribe(&server.url, "unused").await;
+        let handler = Probe::always(Outcome::Ack);
+        let mut supervisor = Broker::<NatsCore>::from_client(client.clone()).consumer_supervisor();
+        supervisor
+            .register::<AckTopic, _>(handler.clone(), ConsumerOptions::new())
+            .expect("register");
+        let run = tokio::spawn(supervisor.run_until_timeout(std::future::pending(), TIMEOUT));
+        wait_ready(&raw, "core-con-ack", &[&handler]).await;
+
+        client.inner().drain().await.expect("drain the client");
+
+        let outcome = tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .expect("the supervisor returns without a signal")
+            .expect("the supervisor task does not panic");
+        assert!(!client.shutdown_token().is_cancelled());
+        assert_eq!(
+            outcome,
+            SupervisorOutcome {
+                errors: 1,
+                panics: 0,
+                timed_out: false,
+            }
+        );
     }
 }

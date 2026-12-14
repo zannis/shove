@@ -24,8 +24,8 @@ std::process::exit(outcome.exit_code());
 
 What happens step by step:
 
-1. `run_until_timeout` starts the group's consumer tasks and blocks until either `signal_future` resolves or the group's internal `CancellationToken` is cancelled.
-2. When `signal_future` resolves, the shutdown token is cancelled. Consumers stop accepting new deliveries from the broker.
+1. `run_until_timeout` starts the group's consumer tasks and blocks until either `signal_future` resolves or the group's internal `CancellationToken` is cancelled. On a `ConsumerSupervisor` it also stops waiting when any registered consumer task ends on its own, such as one that failed for good, and counts that task's error or panic in the outcome.
+2. Then the shutdown token is cancelled. Consumers stop accepting new deliveries from the broker.
 3. Already-in-flight handlers are given up to `drain_timeout` to complete naturally.
 4. Any handler still running at the deadline is abandoned — the tokio task is aborted (not gracefully cancelled). The broker will eventually redeliver those messages.
 5. `run_until_timeout` returns a `SupervisorOutcome` describing what happened.
