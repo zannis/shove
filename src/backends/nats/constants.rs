@@ -1,4 +1,4 @@
-pub(super) use crate::backends::nats_common::headers::RETRY_COUNT_HEADER;
+pub(super) use crate::backends::nats_common::headers::{RETRY_COUNT_HEADER, SEQUENCE_KEY_HEADER};
 pub(super) const DEATH_REASON_HEADER: &str = "Shove-Death-Reason";
 pub(super) const ORIGINAL_QUEUE_HEADER: &str = "Shove-Original-Queue";
 pub(super) const DEATH_COUNT_HEADER: &str = "Shove-Death-Count";
@@ -7,15 +7,6 @@ pub(super) const DEATH_COUNT_HEADER: &str = "Shove-Death-Count";
 /// trusted only when the message stored under the copy's id carries the same
 /// value and payload.
 pub(super) const COPY_OF_HEADER: &str = "Shove-Copy-Of";
-/// Sequence key of a message on a sequenced topic.
-///
-/// The shard is already encoded in the subject (`{queue}.shard.{n}`), but a
-/// shard carries many keys, so `SequenceFailure::FailAll` needs the key itself
-/// to poison one sequence without taking out the whole shard. Messages
-/// published before this header existed simply carry no key and are therefore
-/// never poisoned — `FailAll` degrades to `Skip` for them rather than
-/// mis-poisoning.
-pub(super) const SEQUENCE_KEY_HEADER: &str = "Shove-Sequence-Key";
 
 /// The `max_ack_pending` of a durable shove creates when no budget was set:
 /// unbounded, because every worker bounds its own in-flight messages.

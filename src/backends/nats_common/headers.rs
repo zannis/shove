@@ -7,6 +7,15 @@ use async_nats::header::{HeaderName, HeaderValue};
 use crate::error::{Result, ShoveError};
 
 pub(crate) const RETRY_COUNT_HEADER: &str = "Shove-Retry-Count";
+/// Sequence key of a message on a sequenced topic.
+///
+/// The shard is already encoded in the subject (`{queue}.shard.{n}`), but a
+/// shard carries many keys, so `SequenceFailure::FailAll` needs the key itself
+/// to poison one sequence without taking out the whole shard. Messages
+/// published before this header existed simply carry no key and are therefore
+/// never poisoned — `FailAll` degrades to `Skip` for them rather than
+/// mis-poisoning.
+pub(crate) const SEQUENCE_KEY_HEADER: &str = "Shove-Sequence-Key";
 
 /// `value` as a NATS header value, or a `Validation` error naming `header`
 /// when it holds a CR or LF, so invalid header data is refused here rather

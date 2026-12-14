@@ -67,7 +67,6 @@ impl NatsCoreClient {
         Ok(Self { core })
     }
 
-    #[allow(dead_code)]
     pub(crate) fn inner(&self) -> &async_nats::Client {
         &self.core.client
     }

@@ -348,7 +348,9 @@ pub mod nats {
 #[cfg_attr(docsrs, doc(cfg(feature = "nats-core")))]
 pub mod nats_core {
     pub use crate::backends::nats_common::connection::NatsConfig;
-    pub use crate::backends::nats_core::{NatsCoreClient, NatsCoreConfig};
+    pub use crate::backends::nats_core::{
+        NatsCoreClient, NatsCoreConfig, NatsCorePublisher, NatsCoreTopologyDeclarer,
+    };
     pub use crate::markers::NatsCore;
 }
 
