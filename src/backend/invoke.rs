@@ -168,6 +168,19 @@ mod guarded_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn no_limit_waits_as_long_as_the_call_runs() {
+        let call = guarded(
+            async {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                7
+            },
+            None,
+        )
+        .await;
+        assert!(matches!(call, Guarded::Done(7)));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_call_past_its_limit_is_cut_off() {
         let limit = Duration::from_secs(5);
         let call = guarded(std::future::pending::<()>(), Some(limit)).await;

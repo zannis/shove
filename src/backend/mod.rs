@@ -10,9 +10,13 @@ pub(crate) mod batch_consumer;
 pub(crate) mod broadcast;
 pub mod capability;
 pub(crate) mod consumer;
+#[cfg(any(feature = "kafka", feature = "nats", feature = "nats-core"))]
+pub(crate) mod invoke;
 pub(crate) mod options_inner;
 pub(crate) mod publisher;
 pub(crate) mod registry;
+#[cfg(any(feature = "kafka", feature = "nats", feature = "nats-core"))]
+pub(crate) mod shutdown;
 pub(crate) mod topology;
 
 pub(crate) use autoscaler::{AutoscalerBackendImpl, QueueStatsProviderImpl};
