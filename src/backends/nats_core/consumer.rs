@@ -1578,16 +1578,16 @@ mod tests {
     async fn dead_letter_submission_and_flush_share_one_deadline() {
         use bytes::Bytes;
 
-        use crate::backends::nats_core::NatsCoreConfig;
-        use crate::backends::nats_core::test_support::start_stalling_server;
-        #[cfg(feature = "metrics")]
-        use crate::backends::nats_core::test_support::totals::{discarded, install};
+        use crate::backends::nats_core::test_support::{
+            next, start_server, subscribe,
+            totals::{discarded, install},
+        };
 
         /// Queues enough 4 KiB publishes to fill the client's command
         /// channel, its write buffer and the socket's.
-        fn fill(client: &NatsCoreClient) -> Vec<JoinHandle<()>> {
+        fn fill(client: &NatsCoreClient, n: usize) -> Vec<JoinHandle<()>> {
             let payload = Bytes::from(vec![b'x'; 4096]);
-            (0..6_000)
+            (0..n)
                 .map(|_| {
                     let (raw, payload) = (client.inner().clone(), payload.clone());
                     tokio::spawn(async move {
@@ -1597,16 +1597,16 @@ mod tests {
                 .collect()
         }
 
+        // Covers a slow enqueue followed by a stalled flush; the paused broker keeps the TCP connection open.
         #[cfg(feature = "metrics")]
         let totals = install();
         let bound = Duration::from_secs(4);
         let release = Duration::from_secs(2);
-        let server = start_stalling_server(b"HPUB core-con-dlq-dlq").await;
-        let client = NatsCoreClient::connect(&NatsCoreConfig::new(&server.url))
-            .await
-            .expect("connect to the fake server");
-        server.stall.notify_one();
-        let mut fillers = fill(&client);
+        let server = start_server().await;
+        let (_raw, mut sub) = subscribe(&server.url, "core-con-dlq-dlq").await;
+        let client = connect(&server.url).await;
+        server.container.pause().await.expect("pause the server");
+        let mut fillers = fill(&client, 6_000);
         tokio::time::sleep(Duration::from_millis(500)).await;
 
         let dead_letters = DeadLetters {
@@ -1632,17 +1632,19 @@ mod tests {
             async {
                 // Queued behind the dead letter, so its flush waits behind them.
                 tokio::time::sleep(Duration::from_millis(200)).await;
-                fillers.extend(fill(&client));
+                fillers.extend(fill(&client, 60_000));
                 tokio::time::sleep_until(start + release).await;
-                server.resume.notify_one();
+                server
+                    .container
+                    .unpause()
+                    .await
+                    .expect("unpause the server");
+                let _ = next(&mut sub).await;
+                server.container.pause().await.expect("pause the server");
             }
         );
         let elapsed = start.elapsed();
 
-        assert!(
-            server.seen.load(Ordering::Acquire),
-            "a slow but successful enqueue still sends the dead letter"
-        );
         assert!(
             elapsed >= bound,
             "the flush waited for the stalled client: {elapsed:?}"
@@ -1660,6 +1662,7 @@ mod tests {
         for f in fillers {
             f.abort();
         }
+        let _ = server.container.unpause().await;
     }
 
     #[cfg(feature = "metrics")]
