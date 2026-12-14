@@ -7821,6 +7821,7 @@ async fn retry_budget_is_one_attempt_plus_max_retries_on_a_plain_consumer() {
     ctx.cleanup().await;
 }
 
+#[cfg(feature = "rabbitmq-transactional")]
 #[tokio::test]
 async fn retry_budget_is_one_attempt_plus_max_retries_on_an_exactly_once_consumer() {
     let ctx = TestContext::new().await;
