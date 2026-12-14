@@ -76,9 +76,9 @@ shove::metrics::set_prefix("billing_shove");
 | `shove_autoscaler_active_consumers` | gauge | `consumer_group` |
 | `shove_backend_errors_total` | counter | `backend`, `kind` |
 | `shove_connection_events_total` | counter | `backend`, `event` |
-| `shove_connection_gap_seconds` | histogram | none |
-| `shove_connection_gaps_unknown_total` | counter | none |
-| `shove_connection_outage_seconds` | gauge | none |
+| `shove_connection_gap_seconds` | histogram | `backend` |
+| `shove_connection_gaps_unknown_total` | counter | `backend` |
+| `shove_connection_outage_seconds` | gauge | `backend` |
 
 **Label values:**
 
@@ -137,9 +137,9 @@ If you want *retired-without-ack*, the counter you want is `shove_messages_disca
 Core NATS stores nothing, so a message published while a client is disconnected is lost to it. These four series, emitted by NatsCore only, tell you when that window opened and how long it lasted:
 
 - `shove_connection_events_total{backend,event}` counts `disconnected`, `reconnected` and `server_error` events.
-- `shove_connection_gap_seconds` is a histogram of completed outage lengths.
-- `shove_connection_gaps_unknown_total` counts reconnects whose outage length could not be measured, because the disconnect was never observed or several reconnects fell between two observations.
-- `shove_connection_outage_seconds` is a gauge holding the longest current outage across clients, and `0` while all are connected.
+- `shove_connection_gap_seconds{backend}` is a histogram of completed outage lengths.
+- `shove_connection_gaps_unknown_total{backend}` counts reconnects whose outage length could not be measured, because the disconnect was never observed or several reconnects fell between two observations.
+- `shove_connection_outage_seconds{backend}` is a gauge holding the backend's longest current outage across its clients, and `0` while all are connected.
 
 Gap lengths are estimates, accurate to about 1 s. `Broker::<NatsCore>::connection_status()` exposes the same state in process.
 

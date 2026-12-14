@@ -123,7 +123,7 @@ println!("connected={} reconnects={}", now.connected, now.reconnects);
 - `last_gap: Option<Duration>`: how long the last outage lasted.
 - `disconnected_since: Option<Instant>`: when the current outage began.
 
-Gap values are estimates, accurate to about 1 s. Messages published during a gap are lost to this process, so a consumer that needs them should re-sync after a reconnect. The matching metrics are in [Observability](/guides/observability#nats-core-connection-metrics).
+Gap values are estimates, accurate to about 1 s. Messages published during a gap are lost to this process, so a consumer that needs them should re-sync after a reconnect. The matching metrics, all labelled `backend="nats_core"`, are in [Observability](/guides/observability#nats-core-connection-metrics).
 
 ## Audit
 

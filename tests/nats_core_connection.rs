@@ -96,16 +96,23 @@ mod metrics {
 
     const OUTAGE: &str = "shove_connection_outage_seconds";
 
-    /// The gauge's value as last set since the previous read: the debugging
-    /// recorder zeroes a gauge each time a snapshot reads it.
+    /// The NatsCore series of the gauge, as last set since the previous read:
+    /// the debugging recorder zeroes a gauge each time a snapshot reads it.
     fn gauge(snapshotter: &Snapshotter, name: &str) -> Option<f64> {
         snapshotter
             .snapshot()
             .into_vec()
             .into_iter()
-            .find_map(|(key, .., value)| match value {
-                DebugValue::Gauge(v) if key.key().name() == name => Some(v.into_inner()),
-                _ => None,
+            .find_map(|(key, .., value)| {
+                let key = key.key();
+                let wanted = key.name() == name
+                    && key
+                        .labels()
+                        .any(|l| l.key() == "backend" && l.value() == "nats_core");
+                match value {
+                    DebugValue::Gauge(v) if wanted => Some(v.into_inner()),
+                    _ => None,
+                }
             })
     }
 

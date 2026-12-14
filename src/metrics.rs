@@ -280,8 +280,9 @@ impl FailReason {
     }
 }
 
-/// Backend identifier label values used in `backend_errors_total`.
-#[derive(Debug, Clone, Copy)]
+/// Backend identifier label values used in `backend_errors_total` and the
+/// `connection_*` metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(dead_code)]
 pub(crate) enum BackendLabel {
     InMemory,
@@ -972,36 +973,48 @@ pub(crate) fn record_connection_events(_: BackendLabel, _: ConnectionEvent, _: u
 
 #[cfg(feature = "metrics")]
 #[allow(dead_code)] // Callers gated behind backend features.
-pub(crate) fn record_connection_gap(gap: std::time::Duration) {
-    ::metrics::histogram!(names().connection_gap_seconds.as_str()).record(gap.as_secs_f64());
+pub(crate) fn record_connection_gap(backend: BackendLabel, gap: std::time::Duration) {
+    ::metrics::histogram!(
+        names().connection_gap_seconds.as_str(),
+        "backend" => backend.as_str(),
+    )
+    .record(gap.as_secs_f64());
 }
 
 #[cfg(not(feature = "metrics"))]
 #[allow(dead_code)] // Callers gated behind backend features.
-pub(crate) fn record_connection_gap(_: std::time::Duration) {}
+pub(crate) fn record_connection_gap(_: BackendLabel, _: std::time::Duration) {}
 
 #[cfg(feature = "metrics")]
 #[allow(dead_code)] // Callers gated behind backend features.
-pub(crate) fn record_connection_gaps_unknown(count: u64) {
+pub(crate) fn record_connection_gaps_unknown(backend: BackendLabel, count: u64) {
     if count == 0 {
         return;
     }
-    ::metrics::counter!(names().connection_gaps_unknown_total.as_str()).increment(count);
+    ::metrics::counter!(
+        names().connection_gaps_unknown_total.as_str(),
+        "backend" => backend.as_str(),
+    )
+    .increment(count);
 }
 
 #[cfg(not(feature = "metrics"))]
 #[allow(dead_code)] // Callers gated behind backend features.
-pub(crate) fn record_connection_gaps_unknown(_: u64) {}
+pub(crate) fn record_connection_gaps_unknown(_: BackendLabel, _: u64) {}
 
 #[cfg(feature = "metrics")]
 #[allow(dead_code)] // Callers gated behind backend features.
-pub(crate) fn record_connection_outage(seconds: f64) {
-    ::metrics::gauge!(names().connection_outage_seconds.as_str()).set(seconds);
+pub(crate) fn record_connection_outage(backend: BackendLabel, seconds: f64) {
+    ::metrics::gauge!(
+        names().connection_outage_seconds.as_str(),
+        "backend" => backend.as_str(),
+    )
+    .set(seconds);
 }
 
 #[cfg(not(feature = "metrics"))]
 #[allow(dead_code)] // Callers gated behind backend features.
-pub(crate) fn record_connection_outage(_: f64) {}
+pub(crate) fn record_connection_outage(_: BackendLabel, _: f64) {}
 
 #[cfg(test)]
 mod tests {

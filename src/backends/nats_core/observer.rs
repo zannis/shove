@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 use crate::metrics::{self, BackendLabel, ConnectionEvent};
 
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
+const BACKEND: BackendLabel = BackendLabel::NatsCore;
 
 /// The connection health of a [`NatsCoreClient`](super::NatsCoreClient).
 ///
@@ -145,17 +146,22 @@ pub(crate) fn step(
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
-/// Each live client's `outage_start`, keyed by client id, so the outage gauge
-/// holds the longest current outage across every client in the process.
-static OUTAGES: LazyLock<Mutex<HashMap<u64, Option<Instant>>>> = LazyLock::new(Mutex::default);
+type Outages = HashMap<BackendLabel, HashMap<u64, Option<Instant>>>;
 
-fn outages() -> MutexGuard<'static, HashMap<u64, Option<Instant>>> {
+/// Each live client's `outage_start`, keyed by backend and client id, so the
+/// outage gauge holds each backend's longest current outage across every
+/// client in the process.
+static OUTAGES: LazyLock<Mutex<Outages>> = LazyLock::new(Mutex::default);
+
+fn outages() -> MutexGuard<'static, Outages> {
     OUTAGES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn longest_outage(entries: &HashMap<u64, Option<Instant>>, now: Instant) -> f64 {
+fn longest_outage(entries: &Outages, backend: BackendLabel, now: Instant) -> f64 {
     entries
-        .values()
+        .get(&backend)
+        .into_iter()
+        .flat_map(HashMap::values)
         .flatten()
         .map(|start| now.saturating_duration_since(*start))
         .max()
@@ -163,31 +169,38 @@ fn longest_outage(entries: &HashMap<u64, Option<Instant>>, now: Instant) -> f64 
         .as_secs_f64()
 }
 
-fn register(id: u64) {
-    outages().insert(id, None);
+fn register(backend: BackendLabel, id: u64) {
+    outages().entry(backend).or_default().insert(id, None);
 }
 
-/// Updates `id`'s entry, if it is still registered, and sets the gauge.
-/// Returns the value set.
-fn update_outage(id: u64, outage_start: Option<Instant>, now: Instant) -> f64 {
+/// Updates `id`'s entry, if it is still registered, and sets `backend`'s
+/// gauge. Returns the value set.
+fn update_outage(
+    backend: BackendLabel,
+    id: u64,
+    outage_start: Option<Instant>,
+    now: Instant,
+) -> f64 {
     let mut entries = outages();
-    if let Some(entry) = entries.get_mut(&id) {
+    if let Some(entry) = entries.get_mut(&backend).and_then(|ids| ids.get_mut(&id)) {
         *entry = outage_start;
     }
-    let longest = longest_outage(&entries, now);
-    metrics::record_connection_outage(longest);
+    let longest = longest_outage(&entries, backend, now);
+    metrics::record_connection_outage(backend, longest);
     longest
 }
 
-fn retire(id: u64) {
+fn retire(backend: BackendLabel, id: u64) {
     let mut entries = outages();
-    entries.remove(&id);
-    metrics::record_connection_outage(longest_outage(&entries, Instant::now()));
+    if let Some(ids) = entries.get_mut(&backend) {
+        ids.remove(&id);
+    }
+    metrics::record_connection_outage(backend, longest_outage(&entries, backend, Instant::now()));
 }
 
 #[cfg(test)]
 pub(crate) fn registry_len() -> usize {
-    outages().len()
+    outages().values().map(HashMap::len).sum()
 }
 
 /// The client's `connects` counter and whether it is connected.
@@ -225,18 +238,12 @@ impl ConnectionObserver {
     pub(crate) fn on_event(&self, event: &async_nats::Event) {
         match event {
             async_nats::Event::Disconnected => {
-                metrics::record_connection_events(
-                    BackendLabel::NatsCore,
-                    ConnectionEvent::Disconnected,
-                    1,
-                );
+                metrics::record_connection_events(BACKEND, ConnectionEvent::Disconnected, 1);
                 self.wake.notify_one();
             }
-            async_nats::Event::ServerError(_) => metrics::record_connection_events(
-                BackendLabel::NatsCore,
-                ConnectionEvent::ServerError,
-                1,
-            ),
+            async_nats::Event::ServerError(_) => {
+                metrics::record_connection_events(BACKEND, ConnectionEvent::ServerError, 1)
+            }
             async_nats::Event::Connected => self.wake.notify_one(),
             _ => {}
         }
@@ -293,16 +300,12 @@ impl ConnectionObserver {
         let next = step(*state, now, connects, state_connected);
         *state = next.state;
 
-        metrics::record_connection_events(
-            BackendLabel::NatsCore,
-            ConnectionEvent::Reconnected,
-            next.reconnected,
-        );
+        metrics::record_connection_events(BACKEND, ConnectionEvent::Reconnected, next.reconnected);
         if let Some(gap) = next.known_gap {
-            metrics::record_connection_gap(gap);
+            metrics::record_connection_gap(BACKEND, gap);
         }
-        metrics::record_connection_gaps_unknown(next.unknown_gaps);
-        update_outage(self.id, next.state.outage_start, now);
+        metrics::record_connection_gaps_unknown(BACKEND, next.unknown_gaps);
+        update_outage(BACKEND, self.id, next.state.outage_start, now);
         next.state.status
     }
 
@@ -323,7 +326,7 @@ impl ConnectionObserver {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             *state = ObserverState::new(client.statistics().connects.load(Ordering::Acquire));
         }
-        register(self.id);
+        register(BACKEND, self.id);
         self.reconcile(&client);
 
         let observer = Arc::clone(self);
@@ -339,7 +342,7 @@ impl ConnectionObserver {
                 }
                 observer.reconcile(&client);
             }
-            retire(observer.id);
+            retire(BACKEND, observer.id);
         })
     }
 }
@@ -361,17 +364,23 @@ mod tests {
     fn ongoing_outage_is_visible_to_a_reader_that_attaches_midway() {
         let t0 = Instant::now();
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        register(id);
+        register(BACKEND, id);
 
         let state = step(connected_at(t0), t0, 1, false).state;
         let state = step(state, t0 + secs(5.0), 1, false).state;
         assert_eq!(state.status.disconnected_since, Some(t0));
         assert!(!state.status.connected);
-        assert_eq!(update_outage(id, state.outage_start, t0 + secs(5.0)), 5.0);
+        assert_eq!(
+            update_outage(BACKEND, id, state.outage_start, t0 + secs(5.0)),
+            5.0
+        );
 
         let state = step(state, t0 + secs(6.0), 2, true).state;
         assert_eq!(state.status.disconnected_since, None);
-        assert_eq!(update_outage(id, state.outage_start, t0 + secs(6.0)), 0.0);
+        assert_eq!(
+            update_outage(BACKEND, id, state.outage_start, t0 + secs(6.0)),
+            0.0
+        );
     }
 
     #[test]
@@ -592,7 +601,7 @@ mod tests {
             const OUTAGE: &str = "shove_connection_outage_seconds";
 
             fn outage(totals: &Totals) -> Option<f64> {
-                gauge(totals, OUTAGE, &[])
+                gauge(totals, OUTAGE, &[("backend", "nats_core")])
             }
 
             /// Stops the server and waits until the client's outage shows in
