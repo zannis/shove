@@ -19,7 +19,7 @@ use crate::backend::batch_consumer::{
 };
 use crate::backends::nats_common::headers::get_retry_count;
 use crate::backends::nats_common::shutdown::cancelled_by_either;
-use crate::error::{Result, ShoveError};
+use crate::error::Result;
 use crate::handler::BatchMessageHandler;
 use crate::metadata::MessageMetadata;
 use crate::metrics::{self, FailReason};
@@ -29,7 +29,7 @@ use crate::topic::{NotSequenced, Topic};
 use super::client::NatsCoreClient;
 use super::consumer::{
     DeadLetters, before, check_size, decode, message_metadata, refuse_reconnect_limit,
-    subscription_ended,
+    subscribe_unless_shut_down, subscription_ended,
 };
 use super::guards::{DiscardGuard, DrainingSubscriber};
 use super::publisher::PUBLISH_FLUSH_TIMEOUT;
@@ -109,14 +109,11 @@ impl BatchConsumerImpl for NatsCoreBatchConsumer {
         options.shutdown = merged;
         let queue = topology.queue();
 
-        let subscriber = self
-            .client
-            .inner()
-            .queue_subscribe(queue.to_string(), queue.to_string())
-            .await
-            .map_err(|e| {
-                ShoveError::Connection(format!("failed to subscribe to '{queue}': {e}"))
-            })?;
+        let Some(subscriber) =
+            subscribe_unless_shut_down(&self.client, &options.shutdown, queue, Some(queue)).await?
+        else {
+            return Ok(());
+        };
         let topic: Arc<str> = Arc::from(queue);
         let group = options.consumer_group.clone();
         let mut subscriber = DrainingSubscriber::new(
@@ -373,6 +370,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::*;
+    use crate::ShoveError;
     #[cfg(feature = "metrics")]
     use crate::backends::nats_core::test_support::{QUIET, TIMEOUT, subscribe};
     use crate::backends::nats_core::test_support::{connect, start_server};
@@ -386,6 +384,7 @@ mod tests {
 
     const PROBE: &[u8] = b"probe";
     const AGE: Duration = Duration::from_millis(200);
+    const QUIET_START: Duration = Duration::from_millis(200);
 
     define_topic!(
         External,
@@ -659,6 +658,39 @@ mod tests {
         #[cfg(feature = "metrics")]
         {
             assert_eq!(discarded(&totals, &[("reason", "timeout")]), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn run_batch_returns_when_cancelled_while_subscribing_during_an_outage() {
+        use crate::backends::nats_core::test_support::fill_command_channel_during_outage;
+
+        let server = start_server().await;
+        let client = connect(&server.url).await;
+        let fillers = fill_command_channel_during_outage(&server, &client).await;
+
+        let options = options(10);
+        let token = options.shutdown.clone();
+        let consumer = NatsCoreBatchConsumer::new(client.clone());
+        let run = tokio::spawn(async move {
+            BatchConsumerImpl::run_batch::<Plain, _>(
+                &consumer,
+                Gated::new(Outcome::Ack),
+                (),
+                options,
+            )
+            .await
+        });
+        tokio::time::sleep(QUIET_START).await;
+        token.cancel();
+
+        tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .expect("cancelling stops a batch consumer that is still subscribing")
+            .expect("the consumer task does not panic")
+            .expect("the consumer stops cleanly");
+        for f in fillers {
+            f.abort();
         }
     }
 }

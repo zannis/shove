@@ -3,12 +3,10 @@
 //! subscribed.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_nats::Message;
 use futures_util::StreamExt;
 use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
 
 use crate::backend::broadcast::{
     BROADCAST_DEFER_DELAY, BroadcastAction, refuse_start_other_than_tail, settle_broadcast_outcome,
@@ -16,7 +14,7 @@ use crate::backend::broadcast::{
 use crate::backend::{BroadcastImpl, ConsumerOptionsInner};
 use crate::backends::nats_common::invoke::invoke_handler;
 use crate::backends::nats_common::shutdown::cancelled_by_either;
-use crate::error::{Result, ShoveError};
+use crate::error::Result;
 use crate::handler::MessageHandler;
 use crate::metrics::{self, FailReason};
 use crate::routing::shutdown_drain_timeout;
@@ -25,7 +23,7 @@ use crate::topic::Topic;
 use super::client::NatsCoreClient;
 use super::consumer::{
     Unhandled, before, check_size, decode, message_metadata, refuse_reconnect_limit,
-    subscription_ended,
+    subscribe_unless_shut_down, subscription_ended,
 };
 use super::guards::{DiscardGuard, DrainingSubscriber};
 use super::topology::validate_core_topology;
@@ -37,10 +35,13 @@ use super::topology::validate_core_topology;
 /// are handled one at a time, in arrival order; a `Defer` hands the same
 /// message back to the handler after one second.
 ///
-/// Shutdown unsubscribes within the shutdown drain timeout. The message in
-/// the handler or waiting out a `Defer`, and the messages still buffered,
-/// are then dropped and counted as discarded under `reason="timeout"`,
-/// including when the task is aborted.
+/// Shutdown gets one drain deadline, the shutdown drain timeout from the
+/// moment it is observed. The message in the handler or waiting out a
+/// `Defer` may finish within it, and the unsubscribe gets what is left of it.
+/// Whatever is still unfinished at the deadline, and the messages still
+/// buffered, are dropped and counted as discarded under `reason="timeout"`,
+/// including when the task is aborted. Cancelling while the subscribe is
+/// still waiting for the server returns at once.
 #[derive(Clone)]
 pub struct NatsCoreBroadcast {
     client: NatsCoreClient,
@@ -71,14 +72,11 @@ impl BroadcastImpl for NatsCoreBroadcast {
             cancelled_by_either(&options.shutdown, &self.client.shutdown_token());
         options.shutdown = merged;
 
-        let subscriber = self
-            .client
-            .inner()
-            .subscribe(queue.to_string())
-            .await
-            .map_err(|e| {
-                ShoveError::Connection(format!("failed to subscribe to '{queue}': {e}"))
-            })?;
+        let Some(subscriber) =
+            subscribe_unless_shut_down(&self.client, &options.shutdown, queue, None).await?
+        else {
+            return Ok(());
+        };
         let topic: Arc<str> = Arc::from(queue);
         let group = options.consumer_group.clone();
         let mut subscriber = DrainingSubscriber::new(
@@ -90,6 +88,7 @@ impl BroadcastImpl for NatsCoreBroadcast {
         let drain_timeout = shutdown_drain_timeout(options.handler_timeout);
         tracing::info!(queue, "NATS core broadcast subscription started");
 
+        let mut shutdown_deadline = None;
         let result = loop {
             let next = tokio::select! {
                 biased;
@@ -102,16 +101,23 @@ impl BroadcastImpl for NatsCoreBroadcast {
             let mut guard =
                 DiscardGuard::new(Arc::clone(&topic), group.clone(), FailReason::Timeout);
             let delivery = deliver::<T, H>(&handler, &ctx, &msg, &options, &mut guard);
+            tokio::pin!(delivery);
             tokio::select! {
                 biased;
-                () = delivery => {}
-                () = shutdown_deadline(&options.shutdown, drain_timeout) => {
-                    tracing::warn!(queue, ?drain_timeout, "message still in flight at the shutdown deadline, dropping it");
+                () = &mut delivery => {}
+                () = options.shutdown.cancelled() => {
+                    let limit = Instant::now().checked_add(drain_timeout);
+                    shutdown_deadline = Some(limit);
+                    if before(limit, delivery).await.is_none() {
+                        tracing::warn!(queue, ?drain_timeout, "message still in flight at the shutdown deadline, dropping it");
+                    }
+                    break Ok(());
                 }
             }
         };
 
-        let deadline = Instant::now().checked_add(drain_timeout);
+        let deadline =
+            shutdown_deadline.unwrap_or_else(|| Instant::now().checked_add(drain_timeout));
         match before(deadline, subscriber.unsubscribe()).await {
             Some(Ok(())) => {}
             Some(Err(e)) => tracing::debug!(error = %e, queue, "unsubscribe at shutdown failed"),
@@ -128,12 +134,6 @@ impl BroadcastImpl for NatsCoreBroadcast {
             "core NATS delivers only messages published after subscribing",
         )
     }
-}
-
-/// Resolves `drain_timeout` after `shutdown` fires.
-async fn shutdown_deadline(shutdown: &CancellationToken, drain_timeout: Duration) {
-    shutdown.cancelled().await;
-    tokio::time::sleep(drain_timeout).await;
 }
 
 /// Hands `msg` to the handler until its outcome is terminal. `guard` counts
@@ -200,7 +200,8 @@ fn discard_unhandled(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use tokio_util::sync::CancellationToken;
 
@@ -329,6 +330,72 @@ mod tests {
         #[cfg(feature = "metrics")]
         {
             assert!(discarded(&totals, &[("reason", "timeout")]) >= 1);
+        }
+    }
+
+    define_topic!(
+        Blocking,
+        Vec<u8>,
+        TopologyBuilder::new("core-bcast-block").broadcast().build(),
+        codec = RawBytesCodec
+    );
+
+    #[derive(Clone, Default)]
+    struct BlockForever(Arc<AtomicBool>);
+
+    impl<T: Topic<Message = Vec<u8>>> MessageHandler<T> for BlockForever {
+        type Context = ();
+        async fn handle(&self, _: Vec<u8>, _: MessageMetadata, _: &()) -> Outcome {
+            self.0.store(true, Ordering::Release);
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn broadcast_shutdown_meets_one_drain_deadline_with_a_blocked_handler() {
+        use crate::backends::nats_core::test_support::fill_command_channel_during_outage;
+
+        let server = start_server().await;
+        let client = connect(&server.url).await;
+        let raw = async_nats::connect(&server.url).await.expect("raw connect");
+        let handler = BlockForever::default();
+        let options = ConsumerOptionsInner::defaults_with_shutdown(CancellationToken::new());
+        let token = options.shutdown.clone();
+        let drain = shutdown_drain_timeout(options.handler_timeout);
+        let broadcast = NatsCoreBroadcast::new(client.clone());
+        let run = tokio::spawn({
+            let handler = handler.clone();
+            async move {
+                broadcast
+                    .run_broadcast::<Blocking, _>(handler, (), options)
+                    .await
+            }
+        });
+
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        while !handler.0.load(Ordering::Acquire) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the handler never started"
+            );
+            raw.publish("core-bcast-block", "m".into())
+                .await
+                .expect("raw publish");
+            raw.flush().await.expect("raw flush");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let fillers = fill_command_channel_during_outage(&server, &client).await;
+
+        token.cancel();
+        let started = tokio::time::Instant::now();
+        tokio::time::timeout(drain + Duration::from_secs(2), run)
+            .await
+            .expect("shutdown meets one drain deadline, not two")
+            .expect("the consumer task does not panic")
+            .expect("the subscription stops cleanly");
+        assert!(started.elapsed() >= drain, "the handler was not blocking");
+        for f in fillers {
+            f.abort();
         }
     }
 }

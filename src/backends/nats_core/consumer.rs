@@ -80,14 +80,11 @@ impl NatsCoreConsumer {
             cancelled_by_either(&options.shutdown, &self.client.shutdown_token());
         options.shutdown = merged;
 
-        let subscriber = self
-            .client
-            .inner()
-            .queue_subscribe(queue.to_string(), queue.to_string())
-            .await
-            .map_err(|e| {
-                ShoveError::Connection(format!("failed to subscribe to '{queue}': {e}"))
-            })?;
+        let Some(subscriber) =
+            subscribe_unless_shut_down(&self.client, &options.shutdown, queue, Some(queue)).await?
+        else {
+            return Ok(());
+        };
         let topic: Arc<str> = Arc::from(queue);
         let group = options.consumer_group.clone();
         let mut subscriber = DrainingSubscriber::new(
@@ -231,12 +228,11 @@ impl NatsCoreConsumer {
             )));
         }
 
-        let mut subscriber = self
-            .client
-            .inner()
-            .queue_subscribe(dlq.to_string(), dlq.to_string())
-            .await
-            .map_err(|e| ShoveError::Connection(format!("failed to subscribe to '{dlq}': {e}")))?;
+        let Some(mut subscriber) =
+            subscribe_unless_shut_down(&self.client, &options.shutdown, dlq, Some(dlq)).await?
+        else {
+            return Ok(());
+        };
         let group = options.consumer_group.as_deref();
         tracing::info!(dlq, "NATS core DLQ consumer started");
 
@@ -379,6 +375,35 @@ pub(super) async fn before<F: Future>(deadline: Option<Instant>, fut: F) -> Opti
     match deadline {
         Some(deadline) => tokio::time::timeout_at(deadline, fut).await.ok(),
         None => Some(fut.await),
+    }
+}
+
+/// Subscribes to `subject` in the queue group `group` (a plain subscription
+/// for `None`), or gives up with `None` once `shutdown` fires: a full command
+/// channel makes the subscribe wait for the server.
+pub(super) async fn subscribe_unless_shut_down(
+    client: &NatsCoreClient,
+    shutdown: &CancellationToken,
+    subject: &str,
+    group: Option<&str>,
+) -> Result<Option<async_nats::Subscriber>> {
+    let subscribe = async {
+        match group {
+            Some(group) => {
+                client
+                    .inner()
+                    .queue_subscribe(subject.to_string(), group.to_string())
+                    .await
+            }
+            None => client.inner().subscribe(subject.to_string()).await,
+        }
+    };
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => Ok(None),
+        subscribed = subscribe => subscribed.map(Some).map_err(|e| {
+            ShoveError::Connection(format!("failed to subscribe to '{subject}': {e}"))
+        }),
     }
 }
 
@@ -2055,6 +2080,34 @@ mod tests {
                 .expect("the consumer task does not panic")
                 .expect("a client shutdown ends the consumer cleanly");
             assert_eq!(discarded(&totals), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn run_and_run_dlq_return_when_cancelled_while_subscribing_during_an_outage() {
+        use crate::backends::nats_core::test_support::fill_command_channel_during_outage;
+
+        let server = start_server().await;
+        let client = connect(&server.url).await;
+        let fillers = fill_command_channel_during_outage(&server, &client).await;
+
+        let (run_options, token) = options();
+        let run = spawn_run::<DlqTopic>(&client, Probe::always(Outcome::Ack), run_options);
+        let (dlq_options, dlq_token) = options();
+        let run_dlq = spawn_run_dlq::<DlqTopic>(&client, Probe::always(Outcome::Ack), dlq_options);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        token.cancel();
+        dlq_token.cancel();
+
+        for (name, task) in [("run", run), ("run_dlq", run_dlq)] {
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap_or_else(|_| panic!("cancelling stops {name} while it is subscribing"))
+                .expect("the consumer task does not panic")
+                .expect("the consumer stops cleanly");
+        }
+        for f in fillers {
+            f.abort();
         }
     }
 }

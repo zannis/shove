@@ -149,6 +149,27 @@ pub(super) async fn wait_disconnected(client: &NatsCoreClient) {
     }
 }
 
+/// Stops the server and fills the client's command channel (it holds 2048)
+/// with queued publishes, so the next command waits for room.
+pub(super) async fn fill_command_channel_during_outage(
+    server: &Server,
+    client: &NatsCoreClient,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    server.container.stop().await.expect("stop the server");
+    wait_disconnected(client).await;
+    let raw = client.inner().clone();
+    let fillers = (0..70_000)
+        .map(|_| {
+            let raw = raw.clone();
+            tokio::spawn(async move {
+                let _ = raw.publish("fill", "x".into()).await;
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    fillers
+}
+
 /// Waits until `client` refuses a publish: after `shutdown`, the client takes
 /// publishes until its connection task has stopped.
 #[cfg(feature = "metrics")]
