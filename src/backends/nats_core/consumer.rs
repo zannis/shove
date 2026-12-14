@@ -8,12 +8,12 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
+use crate::backend::invoke::{Guarded, guarded, invoke_handler};
 use crate::backend::{ConsumerImpl, ConsumerOptionsInner};
 use crate::backends::nats_common::headers::{
     DEATH_COUNT_HEADER, DEATH_REASON_HEADER, ORIGINAL_QUEUE_HEADER, RETRY_COUNT_HEADER,
     extract_string_headers, get_retry_count, header_str, header_u32, header_value,
 };
-use crate::backends::nats_common::invoke::{Guarded, guarded, invoke_handler};
 use crate::consumer::validate_message_size;
 use crate::error::{Result, ShoveError};
 use crate::handler::MessageHandler;
