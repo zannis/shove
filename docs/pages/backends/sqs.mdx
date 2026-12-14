@@ -116,7 +116,7 @@ Batching on SQS therefore amortises a sink's per-flush cost (one DB transaction,
 
 Whole-batch `Retry`/`Defer` redelivers by resetting every buffered message's visibility timeout to the shared escalating backoff's next delay, rather than deleting and re-sending — topology `hold_queues` do not apply to batch redelivery. `Reject` resets visibility to 0 immediately and relies entirely on the queue's AWS-side redrive policy (`maxReceiveCount`) to move the batch to a DLQ; shove never publishes to a DLQ itself on this backend, so until redrive fires, the handler will keep re-seeing the same rejected batch on the next flush.
 
-While a batch accumulates and while its handler runs, shove keeps the batch's messages hidden (see [Held messages](#held-messages)), so `max_batch_age` and the batch handler's run time are not limited by the queue's `VisibilityTimeout`.
+While a batch accumulates and while its handler runs, shove keeps the batch's messages hidden (see [Held messages](#held-messages)), so `max_batch_age` and the batch handler's run time are not limited by the queue's `VisibilityTimeout`, up to SQS's 12-hour visibility cap.
 
 ## Held messages
 
@@ -131,10 +131,11 @@ The extension costs two kinds of `ChangeMessageVisibilityBatch` request. The per
 
 The extension is best-effort. It runs between the consumer's own SQS calls, so it keeps held messages hidden while those calls return within roughly half the queue's visibility timeout. A consumer whose calls stall for longer than that can still see a held message redelivered, which the at-least-once contract already allows. The same window applies when a buffered message is dispatched: shove does not re-validate its receipt handle first, so between a failed or late extension and the next heartbeat's stale-handle drop, a message that another consumer has since received can also be handled here. On a sequenced topic that is a rare duplicate or overlap for the key, not a loss.
 
-Two limits apply:
+Three limits apply:
 
 - A handler that is running for a single message, on a standard or a sequenced consumer, is not extended. A handler that outlasts the queue's `VisibilityTimeout` is redelivered to another consumer as before, so keep `with_handler_timeout` below it.
 - A queue with a `VisibilityTimeout` of 0 hides nothing, so there is nothing to extend, and shove logs a warning at start.
+- SQS caps a message's visibility at 12 hours from the moment it was received, and extending it does not restart that clock. A message held for longer turns visible at that point and is redelivered, and each extension that would pass the cap is refused and counted as a failed request.
 
 A sequenced or batch consumer fails to start when it cannot read the queue's attributes, which needs `sqs:GetQueueAttributes` on the queue. The IAM list under [Gotchas](#gotchas) already includes it.
 
