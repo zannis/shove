@@ -8134,7 +8134,8 @@ async fn sequenced_key_of_a_returning_delivery_comes_from_its_payload_not_a_head
     ctx.cleanup().await;
 }
 
-async fn close_all_connections(ctx: &TestContext) {
+/// The names of this test's connections, once the management API lists them.
+async fn list_connections(ctx: &TestContext) -> Vec<String> {
     let http = reqwest::Client::new();
     // The management API reports connections on its stats interval.
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -8161,8 +8162,17 @@ async fn close_all_connections(ctx: &TestContext) {
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
     };
-    for connection in connections {
-        let name = connection["name"].as_str().unwrap().to_string();
+    connections
+        .iter()
+        .map(|c| c["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// Closes `names` at once. List them beforehand with [`list_connections`]: the
+/// management API reports connections only on its stats interval.
+async fn close_connections(ctx: &TestContext, names: &[String]) {
+    let http = reqwest::Client::new();
+    for name in names {
         let mut url = reqwest::Url::parse(&ctx.mgmt_url).unwrap();
         url.path_segments_mut()
             .unwrap()
@@ -8194,12 +8204,13 @@ async fn sequenced_connection_loss_during_a_wait_redelivers_in_order_without_ove
     let shutdown = CancellationToken::new();
     let consumer =
         spawn_in_place_consumer::<InPlaceRestartOrders>(&client, &handler, shutdown.clone(), 5);
+    let connections = list_connections(&ctx).await;
     publish_order::<InPlaceRestartOrders>(&publisher, "ACC-LOSS", 1).await;
     handler.wait_handled(1, 30).await;
     publish_order::<InPlaceRestartOrders>(&publisher, "ACC-LOSS", 2).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
 
-    close_all_connections(&ctx).await;
+    close_connections(&ctx, &connections).await;
 
     handler.wait_handled(3, 60).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -8351,10 +8362,11 @@ async fn sequenced_connection_loss_during_a_handler_keeps_the_key_held() {
     let shutdown = CancellationToken::new();
     let consumer =
         spawn_in_place_consumer::<InPlaceSkipOrders>(&client, &handler, shutdown.clone(), 5);
+    let connections = list_connections(&ctx).await;
     publish_order::<InPlaceSkipOrders>(&publisher, "ACC-INFLIGHT", 1).await;
     publish_order::<InPlaceSkipOrders>(&publisher, "ACC-INFLIGHT", 2).await;
     handler.wait_handled(1, 30).await;
-    close_all_connections(&ctx).await;
+    close_connections(&ctx, &connections).await;
 
     handler.wait_handled(3, 60).await;
     tokio::time::sleep(Duration::from_secs(5)).await;

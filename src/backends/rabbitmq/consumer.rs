@@ -803,9 +803,8 @@ impl RabbitMqConsumer {
                         .await?;
                     }
                 }
-                // `route_ack` and `route_reject` log a failed frame and return Ok, so
-                // a closed channel is the sign it failed. The delivery is then still
-                // un-acked and the key must stay held until the redelivery.
+                // A failed frame errors above; a channel closed in the meantime still
+                // leaves the delivery un-acked, so the key stays held until redelivery.
                 ensure_channel_open(&publisher, queue)?;
                 release_slot(&mut in_flight_count);
 

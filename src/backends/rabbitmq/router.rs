@@ -13,9 +13,14 @@ use crate::metrics;
 use crate::routing::hold_index;
 use crate::topology::QueueTopology;
 
+/// Acks `delivery`. A frame that was not sent is a connection error, so the
+/// caller reconnects and the broker redelivers the delivery.
 pub(crate) async fn route_ack(delivery: &Delivery, publisher: &ChannelPublisher) -> Result<()> {
-    if let Err(e) = delivery.ack(BasicAckOptions::default()).await {
+    if let Err(e) = ack_sent(delivery).await {
         error!("failed to ack delivery: {e}");
+        return Err(ShoveError::Connection(format!(
+            "failed to ack delivery: {e}"
+        )));
     }
     if let Err(e) = publisher.commit_if_tx().await {
         error!("tx_commit failed after ack: {e}");
@@ -139,7 +144,7 @@ pub(crate) async fn route_defer(
 /// the queue's dead-letter exchange — or, with no DLX bound, drops it.
 ///
 /// The terminal metric is recorded here rather than at the call sites. This
-/// consumer hand-rolls its retry-budget checks at a dozen-odd places (standard,
+/// consumer gives up on deliveries at a dozen-odd places (standard,
 /// sharded, concurrent-sequenced, buffered-pending,
 /// FailAll cascade, pre-handler rejects), and instrumenting them individually
 /// is how the discard counter came to miss half of them. Every path that gives
@@ -151,7 +156,8 @@ pub(crate) async fn route_defer(
 /// durable. A nack that fails on a closing channel leaves the delivery
 /// unacknowledged, so the broker requeues it on close and the message is very
 /// much still alive; counting a discard there would report data loss during
-/// precisely the connection failure an operator is trying to diagnose.
+/// precisely the connection failure an operator is trying to diagnose. Such a
+/// nack is a connection error, so the caller reconnects instead of moving on.
 pub(crate) async fn route_reject(
     delivery: &Delivery,
     topology: &QueueTopology,
@@ -207,7 +213,9 @@ async fn reject_with(
         error!("failed to nack-reject delivery: {e}");
         // Unacknowledged: the broker requeues it when the channel closes.
         pending.survived();
-        return Ok(());
+        return Err(ShoveError::Connection(format!(
+            "failed to nack-reject delivery: {e}"
+        )));
     }
     if let Err(e) = publisher.commit_if_tx().await {
         error!("tx_commit failed after reject: {e}");
@@ -220,6 +228,15 @@ async fn reject_with(
     }
     pending.confirm();
     Ok(())
+}
+
+/// Sends `basic.ack`. Only `Ok(true)` is a sent frame; see [`nack_discard`].
+async fn ack_sent(delivery: &Delivery) -> std::result::Result<(), String> {
+    match delivery.ack(BasicAckOptions::default()).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("no frame sent: the acker is spent or its channel is closed".into()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// Sends `basic.nack` without requeue. lapin answers `Ok(false)` and sends
@@ -536,6 +553,13 @@ mod tests {
             delivery.properties = BasicProperties::default().with_headers(h);
         }
         delivery
+    }
+
+    #[tokio::test]
+    async fn an_ack_that_sends_no_frame_is_not_settled() {
+        let delivery = make_delivery(None);
+        assert!(ack_sent(&delivery).await.is_ok());
+        assert!(ack_sent(&delivery).await.is_err());
     }
 
     #[tokio::test]
