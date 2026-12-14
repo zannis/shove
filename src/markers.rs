@@ -104,7 +104,7 @@ pub const Nats: NatsJetStream = NatsJetStream;
 /// does not compile.
 ///
 /// ```compile_fail
-/// # #[cfg(all(feature = "nats-core", feature = "inmemory"))]
+/// # #[cfg(feature = "nats-core")]
 /// # fn _x(client: &<shove::NatsCore as shove::Backend>::Client) {
 /// use shove::{Backend, HasAutoscaling, NatsCore as B};
 ///
