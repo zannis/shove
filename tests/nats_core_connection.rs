@@ -8,7 +8,7 @@ use std::time::Duration;
 use shove::nats_core::{ConnectionStatus, NatsCoreClient, NatsCoreConfig};
 use testcontainers::core::ContainerPort;
 use testcontainers::runners::AsyncRunner;
-use testcontainers::{ContainerAsync, ImageExt};
+use testcontainers::{ContainerAsync, ContainerRequest, ImageExt};
 use testcontainers_modules::nats::{Nats as NatsContainer, NatsServerCmd};
 use tokio::sync::watch;
 
@@ -23,17 +23,82 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// A server without JetStream, bound to a fixed host port so it can restart.
+/// A server without JetStream, on a host port Docker picks.
 async fn start_server() -> (ContainerAsync<NatsContainer>, String) {
-    let port = free_port();
-    let container = NatsContainer::default()
-        .with_cmd(&NatsServerCmd::default())
-        .with_mapped_port(port, ContainerPort::Tcp(4222))
-        .start()
-        .await
-        .expect("start NATS container");
-    let host = container.get_host().await.expect("get host");
-    (container, format!("nats://{host}:{port}"))
+    start_reachable(|| {
+        (
+            NatsContainer::default().with_cmd(&NatsServerCmd::default()),
+            None,
+        )
+    })
+    .await
+}
+
+/// A server without JetStream on a fixed host port, so a restart keeps its
+/// address.
+async fn start_pinned_server() -> (ContainerAsync<NatsContainer>, String) {
+    start_reachable(|| {
+        let port = free_port();
+        let request = NatsContainer::default()
+            .with_cmd(&NatsServerCmd::default())
+            .with_mapped_port(port, ContainerPort::Tcp(4222));
+        (request, Some(port))
+    })
+    .await
+}
+
+const START_ATTEMPTS: u32 = 5;
+
+/// Starts a container from `request`, which names its host port when it pins
+/// one, until one's NATS port accepts connections. Under load a picked free
+/// port can be taken before Docker binds it, and Docker can publish a port
+/// that refuses every connection; both are retried on a new container.
+async fn start_reachable(
+    mut request: impl FnMut() -> (ContainerRequest<NatsContainer>, Option<u16>),
+) -> (ContainerAsync<NatsContainer>, String) {
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        let (request, pinned) = request();
+        let container = match request.start().await {
+            Ok(container) => container,
+            Err(e) if attempt < START_ATTEMPTS && lost_port_race(&e) => continue,
+            Err(e) => panic!("start NATS container: {e:?}"),
+        };
+        let host = container.get_host().await.expect("get host").to_string();
+        let port = match pinned {
+            Some(port) => port,
+            None => container
+                .get_host_port_ipv4(4222)
+                .await
+                .expect("get NATS port"),
+        };
+        if accepts_connections(&host, port).await {
+            return (container, format!("nats://{host}:{port}"));
+        }
+        assert!(
+            attempt < START_ATTEMPTS,
+            "no container's NATS port accepted a connection in {START_ATTEMPTS} starts"
+        );
+    }
+}
+
+fn lost_port_race(e: &testcontainers::TestcontainersError) -> bool {
+    let e = format!("{e:?}");
+    e.contains("address already in use") || e.contains("port is already allocated")
+}
+
+async fn accepts_connections(host: &str, port: u16) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(_)) =
+            tokio::time::timeout_at(deadline, tokio::net::TcpStream::connect((host, port))).await
+        {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
 }
 
 async fn connect(url: &str) -> NatsCoreClient {
@@ -68,7 +133,7 @@ async fn status_starts_connected_with_zero_reconnects() {
 
 #[tokio::test]
 async fn container_restart_is_counted_with_a_known_gap() {
-    let (container, url) = start_server().await;
+    let (container, url) = start_pinned_server().await;
     let client = connect(&url).await;
     let mut status = client.connection_status();
 
@@ -123,7 +188,7 @@ mod metrics {
         recorder.install().expect("install debugging recorder");
 
         let (_healthy_server, healthy_url) = start_server().await;
-        let (down_server, down_url) = start_server().await;
+        let (down_server, down_url) = start_pinned_server().await;
         let healthy = connect(&healthy_url).await;
         let down = connect(&down_url).await;
         let mut down_status = down.connection_status();
