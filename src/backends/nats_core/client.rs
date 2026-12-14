@@ -92,27 +92,25 @@ pub struct NatsCoreClient {
 
 impl NatsCoreClient {
     pub async fn connect(config: &NatsCoreConfig) -> Result<Self> {
-        validate_subscription_capacity(config.subscription_capacity)?;
-        let observer = Arc::new(ConnectionObserver::new());
-        let core = connect_core(
-            &config.connection,
-            event_hook(&observer),
-            Some(config.subscription_capacity),
-        )
-        .await?;
-        Ok(Self::observed(core, config.subscription_capacity, observer))
+        Self::open(config, None).await
     }
 
     pub async fn connect_with_retry(config: &NatsCoreConfig, max_attempts: u32) -> Result<Self> {
+        Self::open(config, Some(max_attempts)).await
+    }
+
+    /// Connects once, or up to `max_attempts` times.
+    async fn open(config: &NatsCoreConfig, max_attempts: Option<u32>) -> Result<Self> {
         validate_subscription_capacity(config.subscription_capacity)?;
         let observer = Arc::new(ConnectionObserver::new());
-        let core = connect_core_with_retry(
-            &config.connection,
-            event_hook(&observer),
-            Some(config.subscription_capacity),
-            max_attempts,
-        )
-        .await?;
+        let hook = event_hook(&observer);
+        let capacity = Some(config.subscription_capacity);
+        let core = match max_attempts {
+            None => connect_core(&config.connection, hook, capacity).await?,
+            Some(attempts) => {
+                connect_core_with_retry(&config.connection, hook, capacity, attempts).await?
+            }
+        };
         Ok(Self::observed(core, config.subscription_capacity, observer))
     }
 

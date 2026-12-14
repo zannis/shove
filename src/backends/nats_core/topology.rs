@@ -4,8 +4,6 @@ use crate::error::Result;
 use crate::topic::Topic;
 use crate::topology::QueueTopology;
 
-use super::client::NatsCoreClient;
-
 /// Refuses a topology core NATS cannot honour, with `ShoveError::Topology`:
 /// sequencing, a JetStream stream config or subject list, and `external()`.
 /// DLQ and hold-queue options are accepted.
@@ -54,15 +52,7 @@ fn refusal(queue: &str, reason: &str) -> ShoveError {
 
 /// The NatsCore declarer: core NATS has nothing to create, so `declare()`
 /// only validates the topology.
-pub struct NatsCoreTopologyDeclarer {
-    _private: (),
-}
-
-impl NatsCoreTopologyDeclarer {
-    pub fn new(_client: NatsCoreClient) -> Self {
-        Self { _private: () }
-    }
-}
+pub struct NatsCoreTopologyDeclarer;
 
 impl TopologyImpl for NatsCoreTopologyDeclarer {
     async fn declare<T: Topic>(&self) -> Result<()> {

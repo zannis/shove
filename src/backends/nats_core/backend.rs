@@ -35,8 +35,8 @@ impl Backend for NatsCore {
         NatsCoreConsumer::new(client.clone())
     }
 
-    fn make_declarer(client: &Self::Client) -> Self::TopologyImpl {
-        NatsCoreTopologyDeclarer::new(client.clone())
+    fn make_declarer(_client: &Self::Client) -> Self::TopologyImpl {
+        NatsCoreTopologyDeclarer
     }
 
     async fn close(client: &Self::Client) {
