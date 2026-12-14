@@ -3877,10 +3877,15 @@ mod held_batch_tests {
     }
 }
 
+/// Against a real LocalStack container. The sequenced loop's release on a
+/// receive error has no test here: LocalStack, like SQS, keeps a released FIFO
+/// message hidden while the running message holds its group, so neither the
+/// queue's counts nor a redelivery can show the release.
 #[cfg(test)]
 mod localstack_tests {
     use super::*;
     use crate::TopologyBuilder;
+    use aws_config::timeout::TimeoutConfig;
     use aws_sdk_sqs::types::QueueAttributeName;
     use std::sync::OnceLock;
     use testcontainers::ContainerAsync;
@@ -3889,7 +3894,7 @@ mod localstack_tests {
     use testcontainers_modules::localstack::LocalStack;
 
     struct Broker {
-        _container: ContainerAsync<LocalStack>,
+        container: ContainerAsync<LocalStack>,
         endpoint: String,
     }
 
@@ -3916,13 +3921,17 @@ mod localstack_tests {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         Broker {
-            _container: container,
+            container,
             endpoint,
         }
     }
 
-    #[allow(clippy::absolute_paths)]
     fn client(endpoint: &str) -> aws_sdk_sqs::Client {
+        client_with(endpoint, TimeoutConfig::builder().build())
+    }
+
+    #[allow(clippy::absolute_paths)]
+    fn client_with(endpoint: &str, timeouts: TimeoutConfig) -> aws_sdk_sqs::Client {
         aws_sdk_sqs::Client::from_conf(
             aws_sdk_sqs::config::Config::builder()
                 .behavior_version(aws_config::BehaviorVersion::latest())
@@ -3932,6 +3941,7 @@ mod localstack_tests {
                 ))
                 .endpoint_url(endpoint)
                 .retry_config(aws_config::retry::RetryConfig::disabled())
+                .timeout_config(timeouts)
                 .build(),
         )
     }
@@ -4070,6 +4080,92 @@ mod localstack_tests {
             wait_for(&sqs, &queue_url, Duration::from_secs(5), (1, 0)).await,
             (1, 0),
             "the running handler's message was not acked"
+        );
+    }
+
+    struct Accumulated;
+    impl Topic for Accumulated {
+        type Message = String;
+        type Codec = crate::JsonCodec;
+        fn topology() -> &'static QueueTopology {
+            static T: OnceLock<QueueTopology> = OnceLock::new();
+            T.get_or_init(|| TopologyBuilder::new("batch-receive-error").build())
+        }
+    }
+    impl NotSequenced for Accumulated {}
+
+    struct NeverFlushed;
+    impl BatchMessageHandler<Accumulated> for NeverFlushed {
+        type Context = ();
+        async fn handle_batch(&self, _: Vec<(String, MessageMetadata)>, _: &()) -> Outcome {
+            Outcome::Ack
+        }
+    }
+
+    /// A receive fails while a batch accumulates: its messages are back on the
+    /// queue as soon as the broker answers again, long before the queue's 30s
+    /// visibility timeout. Pausing the broker makes the in-flight receive hit
+    /// the client's 2s operation timeout; the broker comes back 3s in, while
+    /// the release that follows the failure is still inside its own 2s.
+    #[tokio::test]
+    async fn a_receive_error_releases_the_accumulated_batch() {
+        let broker = start_localstack().await;
+        let setup = client(&broker.endpoint);
+        let queue_url = create_queue(&setup, "batch-receive-error", false).await;
+        for body in ["a", "b"] {
+            setup
+                .send_message()
+                .queue_url(&queue_url)
+                .message_body(format!("\"{body}\""))
+                .send()
+                .await
+                .expect("send");
+        }
+        let sqs = client_with(
+            &broker.endpoint,
+            TimeoutConfig::builder()
+                .operation_timeout(Duration::from_secs(2))
+                .build(),
+        );
+        let options = crate::BatchConsumerOptions::<crate::Sqs>::new()
+            .with_max_batch_size(10)
+            .with_max_batch_age(Duration::from_secs(60))
+            .into_inner();
+        let url = queue_url.clone();
+        let run = tokio::spawn(async move {
+            run_batch_loop::<Accumulated, NeverFlushed>(
+                &sqs,
+                &url,
+                Accumulated::topology(),
+                &Arc::new(NeverFlushed),
+                &Arc::new(()),
+                &options,
+                None,
+            )
+            .await
+        });
+
+        assert_eq!(
+            wait_for(&setup, &queue_url, Duration::from_secs(5), (0, 2)).await,
+            (0, 2),
+            "the batch did not take both messages"
+        );
+        broker.container.pause().await.expect("pause LocalStack");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        broker
+            .container
+            .unpause()
+            .await
+            .expect("unpause LocalStack");
+
+        assert_eq!(
+            wait_for(&setup, &queue_url, Duration::from_secs(5), (2, 0)).await,
+            (2, 0),
+            "the accumulated batch was not released on the receive error"
+        );
+        assert!(
+            run.await.is_ok_and(|r| r.is_err()),
+            "the loop did not report the receive error"
         );
     }
 }
