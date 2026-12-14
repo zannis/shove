@@ -7,17 +7,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use futures_util::StreamExt;
 use shove::nats_core::{NatsCoreClient, NatsCoreConfig};
 use shove::{
     Broker, ConsumerOptions, MessageHandler, MessageMetadata, NatsCore, Outcome, RawBytesCodec,
-    SequenceFailure, SequencedTopic, ShoveError, TopologyBuilder, define_sequenced_topic,
-    define_topic,
+    SequenceFailure, SequencedTopic, ShoveError, SupervisorOutcome, TopologyBuilder,
+    define_sequenced_topic, define_topic,
 };
 use testcontainers::core::ContainerPort;
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, ImageExt};
 use testcontainers_modules::nats::{Nats as NatsContainer, NatsServerCmd};
 use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const QUIET: Duration = Duration::from_millis(300);
@@ -58,6 +61,43 @@ define_sequenced_topic!(
     TopologyBuilder::new("core-sup-seq")
         .sequenced(SequenceFailure::Skip)
         .allow_message_loss()
+        .build(),
+    codec = RawBytesCodec
+);
+
+define_topic!(
+    BboBridge,
+    Vec<u8>,
+    TopologyBuilder::new("bbo-bridge")
+        .nats_subjects(["markets-feed.market.BBO.>"])
+        .build(),
+    codec = RawBytesCodec
+);
+
+define_topic!(
+    SplitA,
+    Vec<u8>,
+    TopologyBuilder::new("q-a")
+        .nats_subjects(["split-feed.market.>"])
+        .build(),
+    codec = RawBytesCodec
+);
+
+define_topic!(
+    SplitB,
+    Vec<u8>,
+    TopologyBuilder::new("q-b")
+        .nats_subjects(["split-feed.market.>"])
+        .build(),
+    codec = RawBytesCodec
+);
+
+define_topic!(
+    WildDead,
+    Vec<u8>,
+    TopologyBuilder::new("core-sup-wild-dead")
+        .nats_subjects(["wild-dead-feed.*"])
+        .dlq()
         .build(),
     codec = RawBytesCodec
 );
@@ -103,23 +143,10 @@ async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
 struct Recorder {
     probes: Arc<AtomicUsize>,
     payloads: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    reject: bool,
 }
 
-impl MessageHandler<Orders> for Recorder {
-    type Context = ();
-    async fn handle(&self, msg: Vec<u8>, _: MessageMetadata, _: &()) -> Outcome {
-        self.record(msg)
-    }
-}
-
-impl MessageHandler<Restarted> for Recorder {
-    type Context = ();
-    async fn handle(&self, msg: Vec<u8>, _: MessageMetadata, _: &()) -> Outcome {
-        self.record(msg)
-    }
-}
-
-impl MessageHandler<Sequenced> for Recorder {
+impl<T: shove::Topic<Message = Vec<u8>>> MessageHandler<T> for Recorder {
     type Context = ();
     async fn handle(&self, msg: Vec<u8>, _: MessageMetadata, _: &()) -> Outcome {
         self.record(msg)
@@ -127,13 +154,24 @@ impl MessageHandler<Sequenced> for Recorder {
 }
 
 impl Recorder {
+    fn rejecting() -> Self {
+        Self {
+            reject: true,
+            ..Self::default()
+        }
+    }
+
     fn record(&self, msg: Vec<u8>) -> Outcome {
         if msg == PROBE {
             self.probes.fetch_add(1, Ordering::SeqCst);
-        } else {
-            self.payloads.lock().unwrap().push(msg);
+            return Outcome::Ack;
         }
-        Outcome::Ack
+        self.payloads.lock().unwrap().push(msg);
+        if self.reject {
+            Outcome::Reject
+        } else {
+            Outcome::Ack
+        }
     }
 
     fn payloads(&self) -> Vec<Vec<u8>> {
@@ -316,6 +354,176 @@ async fn consumption_resumes_after_a_server_restart() {
         .expect("the supervisor stops in time")
         .expect("the supervisor task does not panic");
     assert_eq!((outcome.errors, outcome.panics), (0, 0));
+}
+
+/// Publishes probes on `subject` from a raw client until every handler has
+/// seen one.
+async fn wait_raw_subscribed(raw: &async_nats::Client, subject: &str, handlers: &[&Recorder]) {
+    let deadline = Instant::now() + TIMEOUT;
+    while handlers
+        .iter()
+        .any(|h| h.probes.load(Ordering::SeqCst) == 0)
+    {
+        assert!(Instant::now() < deadline, "a subscription never went live");
+        raw.publish(subject.to_string(), PROBE.to_vec().into())
+            .await
+            .expect("publish a probe");
+        raw.flush().await.expect("flush");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn stop_supervisor(token: CancellationToken, run: JoinHandle<SupervisorOutcome>) {
+    token.cancel();
+    let outcome = tokio::time::timeout(TIMEOUT, run)
+        .await
+        .expect("the supervisor stops in time")
+        .expect("the supervisor task does not panic");
+    assert_eq!((outcome.errors, outcome.panics), (0, 0));
+}
+
+fn sorted(mut payloads: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    payloads.sort();
+    payloads
+}
+
+#[tokio::test]
+async fn wildcard_subject_topic_receives_every_matching_subject() {
+    let (_server, url) = start_server().await;
+    let broker = broker(&url).await;
+    let raw = async_nats::connect(&url).await.expect("raw connect");
+    let handler = Recorder::default();
+    let mut supervisor = broker.consumer_supervisor();
+    supervisor
+        .register::<BboBridge, _>(handler.clone(), ConsumerOptions::new())
+        .expect("a single-subject topic is accepted");
+    let token = supervisor.cancellation_token();
+    let run = tokio::spawn(supervisor.run_until_timeout(std::future::pending(), TIMEOUT));
+
+    wait_raw_subscribed(&raw, "markets-feed.market.BBO.probe", &[&handler]).await;
+    for (subject, payload) in [
+        ("markets-feed.market.BBO.m1", "m1"),
+        ("markets-feed.market.BBO.m2", "m2"),
+        ("bbo-bridge", "queue-name"),
+    ] {
+        raw.publish(subject, payload.into()).await.expect("publish");
+    }
+    raw.flush().await.expect("flush");
+    wait_until("both market messages are handled", || {
+        handler.payloads().len() >= 2
+    })
+    .await;
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(
+        sorted(handler.payloads()),
+        vec![b"m1".to_vec(), b"m2".to_vec()],
+        "every matching subject is handled, and the queue name is not subscribed"
+    );
+
+    stop_supervisor(token, run).await;
+}
+
+#[tokio::test]
+async fn wildcard_subject_queue_group_splits_and_a_second_queue_gets_a_full_copy() {
+    let (_server, url) = start_server().await;
+    let raw = async_nats::connect(&url).await.expect("raw connect");
+    let (a1, a2, b) = (
+        Recorder::default(),
+        Recorder::default(),
+        Recorder::default(),
+    );
+    let mut runs = Vec::new();
+    // One broker per consumer, as separate replicas would have.
+    let mut brokers = Vec::new();
+    for (handler, full_copy) in [(&a1, false), (&a2, false), (&b, true)] {
+        let broker = broker(&url).await;
+        let mut supervisor = broker.consumer_supervisor();
+        if full_copy {
+            supervisor
+                .register::<SplitB, _>(handler.clone(), ConsumerOptions::new())
+                .expect("register");
+        } else {
+            supervisor
+                .register::<SplitA, _>(handler.clone(), ConsumerOptions::new())
+                .expect("register");
+        }
+        let token = supervisor.cancellation_token();
+        runs.push((
+            token,
+            tokio::spawn(supervisor.run_until_timeout(std::future::pending(), TIMEOUT)),
+        ));
+        brokers.push(broker);
+    }
+
+    wait_raw_subscribed(&raw, "split-feed.market.probe", &[&a1, &a2, &b]).await;
+    let sent: Vec<Vec<u8>> = (0..50).map(|i| format!("m{i:02}").into_bytes()).collect();
+    for (i, payload) in sent.iter().enumerate() {
+        raw.publish(format!("split-feed.market.{i}"), payload.clone().into())
+            .await
+            .expect("publish");
+    }
+    raw.flush().await.expect("flush");
+    wait_until("queue A and queue B each handle every message", || {
+        a1.payloads().len() + a2.payloads().len() >= sent.len() && b.payloads().len() >= sent.len()
+    })
+    .await;
+    tokio::time::sleep(QUIET).await;
+
+    let mut union = a1.payloads();
+    union.extend(a2.payloads());
+    assert_eq!(
+        sorted(union),
+        sent,
+        "queue A's two members split the messages with no duplicates"
+    );
+    assert_eq!(sorted(b.payloads()), sent, "queue B gets a full copy");
+
+    for (token, run) in runs {
+        stop_supervisor(token, run).await;
+    }
+}
+
+#[tokio::test]
+async fn wildcard_subject_dead_letters_go_to_the_queue_dlq() {
+    assert_eq!(
+        <WildDead as shove::Topic>::topology().dlq(),
+        Some("core-sup-wild-dead-dlq")
+    );
+    let (_server, url) = start_server().await;
+    let broker = broker(&url).await;
+    let raw = async_nats::connect(&url).await.expect("raw connect");
+    let mut dlq = raw
+        .subscribe("core-sup-wild-dead-dlq")
+        .await
+        .expect("subscribe to the DLQ");
+    raw.flush().await.expect("flush");
+    let handler = Recorder::rejecting();
+    let mut supervisor = broker.consumer_supervisor();
+    supervisor
+        .register::<WildDead, _>(handler.clone(), ConsumerOptions::new())
+        .expect("register");
+    let token = supervisor.cancellation_token();
+    let run = tokio::spawn(supervisor.run_until_timeout(std::future::pending(), TIMEOUT));
+
+    wait_raw_subscribed(&raw, "wild-dead-feed.probe", &[&handler]).await;
+    raw.publish("wild-dead-feed.m1", "doomed".into())
+        .await
+        .expect("publish");
+    raw.flush().await.expect("flush");
+
+    let dead = tokio::time::timeout(TIMEOUT, dlq.next())
+        .await
+        .expect("a dead letter arrives in time")
+        .expect("the DLQ subscription is open");
+    assert_eq!(dead.payload.as_ref(), b"doomed");
+    let original_queue = dead
+        .headers
+        .as_ref()
+        .and_then(|h| h.get("Shove-Original-Queue"))
+        .map(|v| v.as_str().to_string());
+    assert_eq!(original_queue.as_deref(), Some("core-sup-wild-dead"));
+
+    stop_supervisor(token, run).await;
 }
 
 #[cfg(feature = "metrics")]

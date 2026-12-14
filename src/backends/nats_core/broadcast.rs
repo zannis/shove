@@ -20,7 +20,7 @@ use super::consumer::{
 };
 use super::guards::DiscardGuard;
 use super::session::{Session, Subscription, sleep_unless_shut_down};
-use super::topology::validate_core_topology;
+use super::topology::{subscribe_subject, validate_core_topology};
 
 /// Broadcasts over core NATS: at-most-once, with no replay.
 ///
@@ -63,7 +63,7 @@ impl BroadcastImpl for NatsCoreBroadcast {
         validate_core_topology(topology)?;
         refuse_reconnect_limit(options.max_reconnect_attempts)?;
         let subscription = Subscription {
-            subject: queue,
+            subject: subscribe_subject(topology),
             queue_group: None,
             topic: queue,
             group: options.consumer_group.clone(),

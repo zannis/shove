@@ -8,7 +8,7 @@ use bytes::Bytes;
 use tokio::time::Instant;
 
 use crate::backend::PublisherImpl;
-use crate::backends::nats_common::publish::{build_headers, resolve_subject_and_key};
+use crate::backends::nats_common::publish::build_headers;
 use crate::batch::BatchReport;
 use crate::error::{Result, ShoveError};
 use crate::publisher_internal::validate_headers;
@@ -16,7 +16,7 @@ use crate::topic::Topic;
 
 use super::client::NatsCoreClient;
 use super::session;
-use super::topology::validate_core_topology;
+use super::topology::publish_subject;
 
 // Bounds submission and flush together. async-nats 0.52's default request
 // timeout (`options.rs:116`).
@@ -119,15 +119,17 @@ impl NatsCorePublisher {
             .load(Ordering::Acquire)
     }
 
+    /// `validate_core_topology` refuses sequencing, so no message carries a
+    /// sequence key.
     fn prepare<T: Topic>(
+        subject: &str,
         message: &T::Message,
         extra: Option<&HashMap<String, String>>,
     ) -> Result<Prepared> {
         let payload = <T::Codec as crate::Codec<T::Message>>::encode_bytes(message)?;
-        let (subject, seq_key) = resolve_subject_and_key::<T>(T::topology(), message);
-        let headers = build_headers(extra, seq_key.as_deref())?;
+        let headers = build_headers(extra, None)?;
         Ok(Prepared {
-            subject,
+            subject: subject.to_string(),
             headers,
             payload,
         })
@@ -143,8 +145,8 @@ impl NatsCorePublisher {
     }
 
     pub async fn publish<T: Topic>(&self, message: &T::Message) -> Result<()> {
-        validate_core_topology(T::topology())?;
-        let prepared = Self::prepare::<T>(message, None)?;
+        let subject = publish_subject(T::topology())?;
+        let prepared = Self::prepare::<T>(subject, message, None)?;
         self.publish_one(prepared).await
     }
 
@@ -153,9 +155,9 @@ impl NatsCorePublisher {
         message: &T::Message,
         extra_headers: HashMap<String, String>,
     ) -> Result<()> {
-        validate_core_topology(T::topology())?;
+        let subject = publish_subject(T::topology())?;
         validate_headers(&extra_headers, &[])?;
-        let prepared = Self::prepare::<T>(message, Some(&extra_headers))?;
+        let prepared = Self::prepare::<T>(subject, message, Some(&extra_headers))?;
         self.publish_one(prepared).await
     }
 
@@ -174,12 +176,13 @@ impl NatsCorePublisher {
         messages: &[T::Message],
     ) -> BatchReport {
         let total = messages.len();
-        if let Err(e) = validate_core_topology(T::topology()) {
-            return BatchReport::wholly_unattempted(total, e);
-        }
+        let subject = match publish_subject(T::topology()) {
+            Ok(subject) => subject,
+            Err(e) => return BatchReport::wholly_unattempted(total, e),
+        };
         let prepared: Result<Vec<Prepared>> = messages
             .iter()
-            .map(|message| Self::prepare::<T>(message, None))
+            .map(|message| Self::prepare::<T>(subject, message, None))
             .collect();
         let prepared = match prepared {
             Ok(p) => p,
@@ -362,6 +365,33 @@ mod tests {
         codec = RawBytesCodec
     );
 
+    define_topic!(
+        WildcardSubject,
+        Vec<u8>,
+        TopologyBuilder::new("core-pub-wild")
+            .nats_subjects(["core-pub-wild.feed.>"])
+            .build(),
+        codec = RawBytesCodec
+    );
+
+    define_topic!(
+        StarSubject,
+        Vec<u8>,
+        TopologyBuilder::new("core-pub-star")
+            .nats_subjects(["core-pub-star.*.feed"])
+            .build(),
+        codec = RawBytesCodec
+    );
+
+    define_topic!(
+        ConcreteSubject,
+        Vec<u8>,
+        TopologyBuilder::new("core-pub-concrete")
+            .nats_subjects(["core-pub-concrete.feed.orders"])
+            .build(),
+        codec = RawBytesCodec
+    );
+
     fn max_payload(client: &NatsCoreClient) -> usize {
         client.inner().server_info().max_payload
     }
@@ -487,6 +517,78 @@ mod tests {
 
         assert_nothing_more(&mut sub).await;
         assert_nothing_more(&mut plain_sub).await;
+    }
+
+    async fn assert_publish_refused<T: Topic<Message = Vec<u8>>>(publisher: &NatsCorePublisher) {
+        let queue = T::topology().queue();
+        let wildcard = |err: &ShoveError| {
+            matches!(err, ShoveError::Topology(msg)
+                if msg.contains(queue) && msg.contains("wildcard subject cannot be published to"))
+        };
+        let err = publisher
+            .publish::<T>(&b"x".to_vec())
+            .await
+            .expect_err("a wildcard subject is refused");
+        assert!(wildcard(&err), "got {err:?}");
+
+        let err = publisher
+            .publish_with_headers::<T>(&b"x".to_vec(), HashMap::new())
+            .await
+            .expect_err("a wildcard subject is refused");
+        assert!(wildcard(&err), "got {err:?}");
+
+        let outcome = publisher
+            .publish_batch_report::<T>(&[b"a".to_vec(), b"b".to_vec()])
+            .await
+            .resolve(2);
+        match &outcome.result {
+            Err(err) => assert!(wildcard(err), "got {err:?}"),
+            Ok(()) => panic!("a wildcard subject batch is refused"),
+        }
+        assert_eq!(outcome.succeeded, 0);
+    }
+
+    #[tokio::test]
+    async fn publish_to_a_wildcard_subject_topic_is_refused() {
+        let server = start_server().await;
+        let client = connect(&server.url).await;
+        let (_raw, mut feed) = subscribe(&server.url, ">").await;
+        let publisher = NatsCorePublisher::new(client);
+
+        assert_publish_refused::<WildcardSubject>(&publisher).await;
+        assert_publish_refused::<StarSubject>(&publisher).await;
+
+        assert_nothing_more(&mut feed).await;
+    }
+
+    #[tokio::test]
+    async fn publish_to_a_concrete_subject_topic_uses_that_subject() {
+        let server = start_server().await;
+        let client = connect(&server.url).await;
+        let (raw, mut subject_sub) = subscribe(&server.url, "core-pub-concrete.feed.orders").await;
+        let mut queue_sub = sub_on(&raw, "core-pub-concrete").await;
+        let publisher = NatsCorePublisher::new(client);
+
+        publisher
+            .publish::<ConcreteSubject>(&b"one".to_vec())
+            .await
+            .expect("publish");
+        publisher
+            .publish_with_headers::<ConcreteSubject>(&b"two".to_vec(), HashMap::new())
+            .await
+            .expect("publish with headers");
+        publisher
+            .publish_batch_report::<ConcreteSubject>(&[b"three".to_vec()])
+            .await
+            .resolve(1)
+            .result
+            .expect("publish a batch");
+
+        for expected in [b"one".as_slice(), b"two", b"three"] {
+            assert_eq!(next(&mut subject_sub).await.payload.as_ref(), expected);
+        }
+        assert_nothing_more(&mut subject_sub).await;
+        assert_nothing_more(&mut queue_sub).await;
     }
 
     /// Like JetStream, a batch is prepared up front: one message that cannot

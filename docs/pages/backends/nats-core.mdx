@@ -49,7 +49,7 @@ Delivery is at most once.
 
 The unavailable methods are compile errors on `Broker<NatsCore>`.
 
-Sequenced topics, `nats_stream_config`, `nats_subjects`, `external()` and an explicit `with_max_reconnect_attempts` are refused with `ShoveError::Topology`, both at registration and at publish.
+Sequenced topics, `nats_stream_config`, `external()`, a `nats_subjects` list that is not exactly one valid subject, and an explicit `with_max_reconnect_attempts` are refused with `ShoveError::Topology`, both at registration and at publish.
 
 ## Publish
 
@@ -73,6 +73,30 @@ let outcome = supervisor.run_until_timeout(signal, drain_timeout).await;
 Every consumer of a topic joins the topic's queue group, so the server hands each message to one of them. `PREFETCH_COUNT` (`ConsumerOptions::with_prefetch_count`) means the maximum number of concurrent handlers on NatsCore.
 
 Registering a consumer, broadcast subscriber or batch consumer returns once its task is spawned, **not** once the server has installed the subscription. Messages published before then are not delivered to it. An application that needs the first messages should re-sync after startup.
+
+### Subscribing to existing subjects
+
+A topic subscribes to its queue name by default. To consume subjects another system publishes, set exactly one subject with `nats_subjects`. It may contain `*` or `>`:
+
+```rust,no_run
+use shove::{RawBytesCodec, TopologyBuilder, define_topic};
+
+define_topic!(
+    BestBidAsk,
+    Vec<u8>,
+    TopologyBuilder::new("cds-bridge-best-bid-ask")
+        .nats_subjects(["markets-feed.market.EVENT_TYPE_BEST_BID_ASK.>"])
+        .dlq()
+        .build(),
+    codec = RawBytesCodec
+);
+```
+
+Every replica that registers `BestBidAsk` subscribes to `markets-feed.market.EVENT_TYPE_BEST_BID_ASK.>` in the queue group `cds-bridge-best-bid-ask`, so each per-market message reaches one replica. The queue name stays the base of derived names: dead letters go to `cds-bridge-best-bid-ask-dlq` and carry `Shove-Original-Queue: cds-bridge-best-bid-ask`. They do not record the subject the message arrived on.
+
+- **More than one subject is refused.** NatsCore subscribes to exactly one subject; declare one topic per subject.
+- **A wildcard subject cannot be published to.** `publish`, `publish_with_headers` and `publish_batch` refuse such a topic with `ShoveError::Topology` before sending anything. A concrete subject, with no `*` or `>` token, is published to as is.
+- **A separate queue gets a full copy.** The queue group is the queue name, so a deployment that needs every message alongside another one, such as a testnet bridge next to the mainnet one, declares its own topic with a different queue name and the same subject. Each queue group receives every message, and its members split them.
 
 ### Slow consumers
 

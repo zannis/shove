@@ -28,7 +28,7 @@ use super::consumer::{
 use super::guards::DiscardGuard;
 use super::publisher::PUBLISH_FLUSH_TIMEOUT;
 use super::session::{Session, Subscription, sleep_unless_shut_down};
-use super::topology::validate_core_topology;
+use super::topology::{subscribe_subject, validate_core_topology};
 
 /// Consumes over core NATS in batches: at-most-once, accumulated in process.
 ///
@@ -93,7 +93,7 @@ impl BatchConsumerImpl for NatsCoreBatchConsumer {
         refuse_reconnect_limit(options.max_reconnect_attempts)?;
         let queue = topology.queue();
         let subscription = Subscription {
-            subject: queue,
+            subject: subscribe_subject(topology),
             queue_group: Some(queue),
             topic: queue,
             group: options.consumer_group.clone(),
@@ -382,12 +382,11 @@ mod tests {
         codec = RawBytesCodec
     );
 
-    #[cfg(feature = "nats")]
     define_topic!(
         SubjectsConfigured,
         Vec<u8>,
         TopologyBuilder::new("core-batch-subjects")
-            .nats_subjects(["core-batch-subjects.>"])
+            .nats_subjects(["core-batch-subjects.a", "core-batch-subjects.b"])
             .build(),
         codec = RawBytesCodec
     );
@@ -473,15 +472,16 @@ mod tests {
                 matches!(&err, ShoveError::Topology(msg) if msg.contains("core-batch-stream")),
                 "{err:?}"
             );
-            let err = consumer
-                .run_batch::<SubjectsConfigured, _>(handler.clone(), (), options(10))
-                .await
-                .expect_err("NATS stream subjects are refused");
-            assert!(
-                matches!(&err, ShoveError::Topology(msg) if msg.contains("core-batch-subjects")),
-                "{err:?}"
-            );
         }
+
+        let err = consumer
+            .run_batch::<SubjectsConfigured, _>(handler.clone(), (), options(10))
+            .await
+            .expect_err("more than one NATS subject is refused");
+        assert!(
+            matches!(&err, ShoveError::Topology(msg) if msg.contains("core-batch-subjects")),
+            "{err:?}"
+        );
 
         let mut limited = options(10);
         limited.max_reconnect_attempts = Some(3);

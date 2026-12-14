@@ -34,6 +34,12 @@ pub const Nats: NatsJetStream = NatsJetStream;
 /// every tail-start subscription), so an application that needs the first
 /// messages should re-sync after startup.
 ///
+/// A topic subscribes to its queue name unless
+/// [`TopologyBuilder::nats_subjects`](crate::TopologyBuilder::nats_subjects)
+/// sets exactly one subject, which may contain `*` or `>`. The queue name
+/// stays the queue group and the base of the DLQ name. A topic whose subject
+/// has a wildcard cannot be published to.
+///
 /// Core NATS has no coordinated-group primitive, so competing consumers run
 /// through `Broker<NatsCore>::consumer_supervisor()` as one core queue
 /// group, and `consumer_group()` does not exist. The server keeps no backlog,

@@ -10,12 +10,14 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use shove::nats_core::{NatsCoreClient, NatsCoreConfig};
 use shove::{
-    BroadcastStart, Broker, ConsumerOptions, MessageHandler, MessageMetadata, NatsCore, Outcome,
-    RawBytesCodec, ShoveError, TopologyBuilder, define_topic,
+    BatchConsumerOptions, BatchMessageHandler, BroadcastStart, Broker, ConsumerOptions,
+    MessageHandler, MessageMetadata, NatsCore, Outcome, RawBytesCodec, ShoveError, TopologyBuilder,
+    define_topic,
 };
 use testcontainers::ImageExt;
 use testcontainers::runners::AsyncRunner;
 use testcontainers_modules::nats::{Nats as NatsContainer, NatsServerCmd};
+use tokio_util::sync::CancellationToken;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const QUIET: Duration = Duration::from_millis(300);
@@ -48,6 +50,25 @@ define_topic!(
     TailOnly,
     Vec<u8>,
     TopologyBuilder::new("core-bcast-tail").broadcast().build(),
+    codec = RawBytesCodec
+);
+
+define_topic!(
+    BroadcastSubject,
+    Vec<u8>,
+    TopologyBuilder::new("core-bcast-subject")
+        .nats_subjects(["core-bcast-subject-feed.>"])
+        .broadcast()
+        .build(),
+    codec = RawBytesCodec
+);
+
+define_topic!(
+    BatchSubject,
+    Vec<u8>,
+    TopologyBuilder::new("core-batch-subject")
+        .nats_subjects(["core-batch-subject-feed.*"])
+        .build(),
     codec = RawBytesCodec
 );
 
@@ -136,7 +157,17 @@ macro_rules! counting_handler {
         }
     )*};
 }
-counting_handler!(FanOut, Retried, Deferred, TailOnly);
+counting_handler!(FanOut, Retried, Deferred, TailOnly, BroadcastSubject);
+
+impl BatchMessageHandler<BatchSubject> for Counting {
+    type Context = ();
+    async fn handle_batch(&self, messages: Vec<(Vec<u8>, MessageMetadata)>, _: &()) -> Outcome {
+        for (msg, _) in messages {
+            Counting::handle(self, &msg);
+        }
+        Outcome::Ack
+    }
+}
 
 /// Publishes probes until every handler has seen one: core NATS drops a
 /// message published before the subscription reaches the server.
@@ -503,4 +534,100 @@ mod metrics {
             "the handler saw neither message"
         );
     }
+}
+
+/// Probes `probe_subject` from a raw client until `handler` sees a probe,
+/// then publishes one message to `subject` and one to `queue`.
+async fn probe_then_publish(
+    raw: &async_nats::Client,
+    handler: &Counting,
+    probe_subject: &'static str,
+    subject: &'static str,
+    queue: &'static str,
+) {
+    let deadline = Instant::now() + TIMEOUT;
+    while handler.probes.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "{probe_subject} never subscribed"
+        );
+        raw.publish(probe_subject, PROBE.to_vec().into())
+            .await
+            .expect("publish a probe");
+        raw.flush().await.expect("flush");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    raw.publish(subject, "on-subject".into())
+        .await
+        .expect("publish");
+    raw.publish(queue, "on-queue".into())
+        .await
+        .expect("publish");
+    raw.flush().await.expect("flush");
+}
+
+#[tokio::test]
+async fn broadcast_and_batch_honour_the_subject() {
+    let (_server, url) = start_server().await;
+    let broker = broker(&url).await;
+    let raw = async_nats::connect(&url).await.expect("raw connect");
+
+    let broadcast = Counting::default();
+    let mut subscriber = broker.broadcast_subscriber();
+    subscriber
+        .subscribe::<BroadcastSubject, _>(broadcast.clone(), ConsumerOptions::new())
+        .expect("subscribe");
+    let broadcast_token = subscriber.cancellation_token();
+    let broadcast_run = tokio::spawn(subscriber.run_until_timeout(std::future::pending(), TIMEOUT));
+
+    let batch = Counting::default();
+    let batch_token = CancellationToken::new();
+    let batch_consumer = broker.batch_consumer();
+    let options = BatchConsumerOptions::new()
+        .with_max_batch_size(10)
+        .with_max_batch_age(Duration::from_millis(50))
+        .with_shutdown(batch_token.clone());
+    let batch_handler = batch.clone();
+    let batch_run = tokio::spawn(async move {
+        batch_consumer
+            .run::<BatchSubject, _>(batch_handler, (), options)
+            .await
+    });
+
+    probe_then_publish(
+        &raw,
+        &broadcast,
+        "core-bcast-subject-feed.probe",
+        "core-bcast-subject-feed.a.b",
+        "core-bcast-subject",
+    )
+    .await;
+    probe_then_publish(
+        &raw,
+        &batch,
+        "core-batch-subject-feed.probe",
+        "core-batch-subject-feed.a",
+        "core-batch-subject",
+    )
+    .await;
+    wait_until("both paths handle the subject's message", || {
+        broadcast.payloads() >= 1 && batch.payloads() >= 1
+    })
+    .await;
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(broadcast.payloads(), 1, "broadcast reads the subject only");
+    assert_eq!(batch.payloads(), 1, "batch reads the subject only");
+
+    broadcast_token.cancel();
+    let outcome = tokio::time::timeout(TIMEOUT, broadcast_run)
+        .await
+        .expect("the subscriber stops in time")
+        .expect("the subscriber task does not panic");
+    assert_eq!((outcome.errors, outcome.panics), (0, 0));
+    batch_token.cancel();
+    tokio::time::timeout(TIMEOUT, batch_run)
+        .await
+        .expect("the batch consumer stops in time")
+        .expect("the batch task does not panic")
+        .expect("the batch consumer stops cleanly");
 }

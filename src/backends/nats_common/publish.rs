@@ -4,9 +4,12 @@ use async_nats::HeaderMap;
 use async_nats::header::NATS_MESSAGE_ID;
 use uuid::{Builder, Uuid};
 
+#[cfg(feature = "nats")]
 use crate::QueueTopology;
 use crate::error::Result;
+#[cfg(feature = "nats")]
 use crate::publisher_internal::shard_for_key;
+#[cfg(feature = "nats")]
 use crate::topic::Topic;
 
 use super::headers::{SEQUENCE_KEY_HEADER, header_name, header_value};
@@ -34,6 +37,7 @@ fn new_message_id() -> Uuid {
 /// The key is returned (not just hashed into the subject) because the
 /// consumer needs it to implement `SequenceFailure::FailAll` — the subject
 /// only identifies the shard, and a shard holds many keys.
+#[cfg(feature = "nats")]
 pub(crate) fn resolve_subject_and_key<T: Topic>(
     topology: &'static QueueTopology,
     message: &T::Message,

@@ -28,7 +28,7 @@ use super::client::NatsCoreClient;
 use super::guards::DiscardGuard;
 use super::publisher::PUBLISH_FLUSH_TIMEOUT;
 use super::session::{Session, Subscription, before, sleep_unless_shut_down};
-use super::topology::validate_core_topology;
+use super::topology::{subscribe_subject, validate_core_topology};
 
 /// Consumes over core NATS: at-most-once, with `Retry` and `Defer` carried
 /// out in process.
@@ -74,7 +74,7 @@ impl NatsCoreConsumer {
         let queue = topology.queue();
         check_entry(topology, &options, "NatsCoreConsumer::run")?;
         let subscription = Subscription {
-            subject: queue,
+            subject: subscribe_subject(topology),
             queue_group: Some(queue),
             topic: queue,
             group: options.consumer_group.clone(),
