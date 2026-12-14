@@ -170,11 +170,15 @@ jobs:
       # Unmaintained, no fix available:
       # RUSTSEC-2026-0440 astral-tokio-tar, dev-only via testcontainers (latest 0.28 still uses it).
       # RUSTSEC-2026-0441 pin-utils via aws-smithy-http 0.63; 0.64 needs an AWS SDK above MSRV 1.91.
+      # RUSTSEC-2026-0543 chrono, unmaintained with no patched version; direct dependency and used by aws-msk-iam-sasl-signer.
+      # RUSTSEC-2026-0620 curve25519-dalek 4.1.3 via async-nats -> nkeys 0.4; the AVX-512 backend it affects is nightly-only on 4.x, and CI builds on stable.
       - name: RustSec audit
         run: >-
           cargo audit --deny warnings
           --ignore RUSTSEC-2026-0440
           --ignore RUSTSEC-2026-0441
+          --ignore RUSTSEC-2026-0620
+          --ignore RUSTSEC-2026-0543
 
   coverage:
     runs-on: ubuntu-latest
