@@ -9,6 +9,10 @@ pub struct Kafka;
 #[cfg_attr(docsrs, doc(cfg(feature = "nats")))]
 pub struct Nats;
 
+#[cfg(feature = "nats-core")]
+#[cfg_attr(docsrs, doc(cfg(feature = "nats-core")))]
+pub struct NatsCore;
+
 #[cfg(feature = "rabbitmq")]
 #[cfg_attr(docsrs, doc(cfg(feature = "rabbitmq")))]
 pub struct RabbitMq;

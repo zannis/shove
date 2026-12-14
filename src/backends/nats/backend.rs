@@ -31,11 +31,12 @@ use crate::markers::Nats;
 use crate::topic::{NotSequenced, SequencedTopic, Topic};
 
 use super::autoscaler::{JetStreamStatsProvider, NatsAutoscalerBackend, NatsQueueStatsProvider};
-use super::client::{NatsClient, NatsConfig};
+use super::client::NatsClient;
 use super::consumer::NatsConsumer;
 use super::consumer_group::{NatsConsumerGroupConfig, NatsConsumerGroupRegistry};
 use super::publisher::NatsPublisher;
 use super::topology::NatsTopologyDeclarer;
+use crate::backends::nats_common::connection::NatsConfig;
 
 // ---------------------------------------------------------------------------
 // Marker bindings

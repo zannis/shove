@@ -1,9 +1,8 @@
 use std::collections::HashMap;
-use std::str::FromStr;
 use std::time::Duration;
 
 use async_nats::HeaderMap;
-use async_nats::header::{HeaderName, HeaderValue, NATS_MESSAGE_ID};
+use async_nats::header::{HeaderValue, NATS_MESSAGE_ID};
 use async_nats::jetstream;
 use async_nats::jetstream::ErrorCode;
 use async_nats::jetstream::context::{PublishError, PublishErrorKind};
@@ -24,6 +23,7 @@ use crate::{QueueTopology, ShoveError};
 
 use super::client::NatsClient;
 use super::constants::{COPY_OF_HEADER, SEQUENCE_KEY_HEADER};
+use crate::backends::nats_common::headers::{header_name, header_value};
 
 const MAX_PUBLISH_ATTEMPTS: u32 = 3;
 
@@ -278,23 +278,6 @@ fn is_same_copy(stored: &StoredMessage<'_>, sent: &SentCopy<'_>) -> bool {
     stored.subject == sent.subject
         && stored.headers.get(COPY_OF_HEADER).map(HeaderValue::as_str) == Some(sent.origin)
         && stored.payload == sent.payload
-}
-
-/// `value` as a NATS header value, or a `Validation` error naming `header`
-/// when it holds a CR or LF, so invalid header data is refused here rather
-/// than reaching the client.
-pub(super) fn header_value(header: &str, value: &str) -> Result<HeaderValue> {
-    HeaderValue::from_str(value).map_err(|e| {
-        ShoveError::Validation(format!("header {header:?} cannot carry this value: {e}"))
-    })
-}
-
-/// `name` as a NATS header name, or a `Validation` error when it holds a
-/// colon, whitespace, a control or a non-ASCII character, so an invalid name
-/// is refused here rather than reaching the client.
-fn header_name(name: &str) -> Result<HeaderName> {
-    HeaderName::from_str(name)
-        .map_err(|e| ShoveError::Validation(format!("{name:?} cannot be a header name: {e}")))
 }
 
 #[derive(Clone)]

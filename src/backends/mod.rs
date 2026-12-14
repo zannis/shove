@@ -10,6 +10,13 @@ pub mod sns;
 #[cfg_attr(docsrs, doc(cfg(feature = "nats")))]
 pub mod nats;
 
+#[cfg(any(feature = "nats", feature = "nats-core"))]
+#[cfg_attr(
+    all(feature = "nats-core", not(feature = "nats")),
+    allow(dead_code, unused_imports)
+)]
+pub(crate) mod nats_common;
+
 #[cfg(feature = "kafka")]
 #[cfg_attr(docsrs, doc(cfg(feature = "kafka")))]
 pub mod kafka;

@@ -1,4 +1,4 @@
-pub(super) const RETRY_COUNT_HEADER: &str = "Shove-Retry-Count";
+pub(super) use crate::backends::nats_common::headers::RETRY_COUNT_HEADER;
 pub(super) const DEATH_REASON_HEADER: &str = "Shove-Death-Reason";
 pub(super) const ORIGINAL_QUEUE_HEADER: &str = "Shove-Original-Queue";
 pub(super) const DEATH_COUNT_HEADER: &str = "Shove-Death-Count";

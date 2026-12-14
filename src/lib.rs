@@ -196,16 +196,22 @@ mod backends;
     feature = "inmemory",
     feature = "rabbitmq",
     feature = "nats",
+    feature = "nats-core",
     feature = "kafka",
     feature = "pub-aws-sns",
     feature = "aws-sns-sqs",
     feature = "redis-streams"
 ))]
+#[cfg_attr(
+    all(feature = "nats-core", not(feature = "nats")),
+    allow(dead_code, unused_imports)
+)]
 pub(crate) mod retry;
 #[cfg(any(
     feature = "inmemory",
     feature = "rabbitmq",
     feature = "nats",
+    feature = "nats-core",
     feature = "kafka",
     feature = "redis-streams",
     feature = "aws-sns-sqs"
