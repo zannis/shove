@@ -19,7 +19,7 @@ consumer groups, broadcast, topology, autoscaling) works across every backend.
 - **Per-backend implementations** live in `src/backends/<name>/`. Each backend
   has the same file layout: `backend.rs`, `client.rs`, `consumer.rs`,
   `consumer_group.rs`, `publisher.rs`, `topology.rs`, `autoscaler.rs`, plus
-  `constants.rs`/`headers.rs`. NATS and Redis put their ephemeral broadcast
+  `constants.rs`/`headers.rs`. NATS, NatsCore and Redis put their ephemeral broadcast
   loop in a `broadcast.rs`; Kafka, RabbitMQ and InMemory keep theirs in
   `consumer.rs`.
 - The **sealed `Backend` trait** (`src/backend/mod.rs`) binds, for each marker
@@ -57,7 +57,7 @@ backends that have the underlying broker primitive. SQS implements only
   (`src/consumer_supervisor.rs`), which is N parallel independent pollers.
 - `HasBroadcast` gates `Broker::broadcast_subscriber` — each process gets its
   own ephemeral subscription, so every instance receives every message. Kafka,
-  RabbitMQ, NATS, InMemory and Redis implement it. SQS is excluded
+  RabbitMQ, NATS, NatsCore, InMemory and Redis implement it. SQS is excluded
   **permanently**, not pending: per-process fan-out there needs a real queue
   plus an SNS subscription whose lifecycle shove does not manage, and a leaked
   queue costs money forever.
@@ -94,7 +94,7 @@ there rather than restating the table in a third place.
   `route_outcome`, so a retry/DLQ fix applied to Kafka's `route_outcome`
   still misses the sequenced loop.
 - **Broadcast outcome settling** — `src/backend/broadcast.rs::settle_broadcast_outcome`,
-  shared by the Kafka, NATS and Redis broadcast loops. It does **not** go
+  shared by the Kafka, NATS, NatsCore and Redis broadcast loops. It does **not** go
   through `route_outcome`, so a retry/discard fix applied to every backend's
   `route_outcome` still misses broadcast. RabbitMQ settles broadcast through
   its own router (an AMQP delivery must be nacked on the channel it arrived
