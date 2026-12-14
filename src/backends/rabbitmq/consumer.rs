@@ -856,8 +856,10 @@ impl RabbitMqConsumer {
                     // the backstop at Retry — see its docs.
                     let drain_timeout = shutdown_drain_timeout(options.handler_timeout);
                     for (key, state) in key_states.drain() {
-                        let (received, outcome_rx) = match state {
-                            KeyState::InFlight { received, outcome_rx, .. } => (received, outcome_rx),
+                        let (received, outcome_rx, retry_count) = match state {
+                            KeyState::InFlight { received, outcome_rx, retry_count } => {
+                                (received, outcome_rx, retry_count)
+                            }
                             // Left un-acked for the channel close below.
                             KeyState::Waiting { .. } => {
                                 debug!(
@@ -889,22 +891,34 @@ impl RabbitMqConsumer {
                             ?outcome,
                             "draining in-flight message on shutdown"
                         );
-                        match outcome {
+                        let dead_letter = match adjust_outcome_for_fifo(outcome) {
                             Outcome::Ack => {
                                 router::route_ack(delivery, &publisher).await.ok();
+                                None
                             }
-                            Outcome::Reject => {
-                                router::route_reject(
-                                    delivery,
-                                    topology,
-                                    &publisher,
-                                    group.as_deref(),
-                                    metrics::FailReason::Rejected,
-                                )
-                                .await
-                                .ok();
-                            }
-                            Outcome::Retry | Outcome::Defer => {}
+                            Outcome::Reject => Some(metrics::FailReason::Rejected),
+                            Outcome::Retry | Outcome::Defer => match next_in_place_retry(
+                                retry_count,
+                                options.max_retries,
+                                shard_hold_queues,
+                            ) {
+                                InPlaceRetry::Exhausted => {
+                                    Some(metrics::FailReason::MaxRetriesExceeded)
+                                }
+                                // Left un-acked for the channel close below.
+                                InPlaceRetry::Wait { .. } => None,
+                            },
+                        };
+                        if let Some(reason) = dead_letter {
+                            router::route_reject(
+                                delivery,
+                                topology,
+                                &publisher,
+                                group.as_deref(),
+                                reason,
+                            )
+                            .await
+                            .ok();
                         }
                     }
                     // Closing while the consumer is still registered makes the

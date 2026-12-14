@@ -82,7 +82,7 @@ When `management` is `None`, `Broker::queue_stats_provider().snapshot(...)` and 
 
 ## Sequenced delivery
 
-Messages for the same key stay in order. RabbitMQ enforces per-key ordering via a consistent-hash exchange and single-active-consumer (SAC) sub-queues. When you declare a sequenced topic, shove provisions a consistent-hash exchange (`{queue}-seq-hash`) and N sub-queues each configured with SAC and `prefetch=1`. The publisher routes each message by `T::sequence_key()`; the consumer processes one message at a time per shard, which guarantees that messages for the same key are never processed concurrently.
+Messages for the same key stay in order. RabbitMQ enforces per-key ordering via a consistent-hash exchange and single-active-consumer (SAC) sub-queues. When you declare a sequenced topic, shove provisions a consistent-hash exchange (`{queue}-seq-hash`) and N sub-queues each configured with SAC. The publisher routes each message by `T::sequence_key()`. The consumer takes up to `prefetch_count` deliveries from its shard and runs one message at a time per key, so messages for the same key are never processed concurrently while different keys on the shard run side by side.
 
 The shard count is configurable via `routing_shards(N)` in `TopologyBuilder` (default 8). More shards increase parallelism across different keys at the cost of more queues on the broker.
 

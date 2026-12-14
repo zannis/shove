@@ -7155,6 +7155,13 @@ define_topic!(
         .build()
 );
 
+in_place_topic!(
+    InPlaceLastAttemptOrders,
+    "test-in-place-last-attempt",
+    SequenceFailure::Skip,
+    [1]
+);
+
 type Script = Arc<dyn Fn(u32, u32, &MessageMetadata) -> Outcome + Send + Sync>;
 
 #[derive(Clone, Debug)]
@@ -7902,6 +7909,56 @@ async fn retry_budget_is_one_attempt_plus_max_retries_on_a_sequenced_consumer() 
 
     shutdown.cancel();
     consumer.await.unwrap().unwrap();
+    dlq.abort();
+    client.shutdown().await;
+    ctx.cleanup().await;
+}
+
+/// A shutdown while the last permitted attempt runs: its `Retry` exhausts the
+/// budget, so the message is dead-lettered rather than left for a restart.
+#[tokio::test]
+async fn sequenced_shutdown_during_the_last_attempt_dead_letters_its_retry() {
+    let ctx = TestContext::new().await;
+    let client = RabbitMqClient::connect(&ctx.rmq_config()).await.unwrap();
+    let b = ctx.broker_from(client.clone());
+    b.topology()
+        .declare::<InPlaceLastAttemptOrders>()
+        .await
+        .unwrap();
+    let publisher = b.publisher().await.unwrap();
+    let handler = always_retry().busy_for(Duration::from_secs(1));
+
+    let dlq = spawn_in_place_dlq::<InPlaceLastAttemptOrders>(&client, &handler);
+    let first_shutdown = CancellationToken::new();
+    let first = spawn_in_place_consumer::<InPlaceLastAttemptOrders>(
+        &client,
+        &handler,
+        first_shutdown.clone(),
+        0,
+    );
+    publish_order::<InPlaceLastAttemptOrders>(&publisher, "ACC-LAST", 1).await;
+    handler.wait_handled(1, 30).await;
+    first_shutdown.cancel();
+    first.await.unwrap().unwrap();
+
+    let second_shutdown = CancellationToken::new();
+    let second = spawn_in_place_consumer::<InPlaceLastAttemptOrders>(
+        &client,
+        &handler,
+        second_shutdown.clone(),
+        0,
+    );
+    handler.wait_dead(1, 30).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        handler.order(),
+        vec![1],
+        "the spent message is not handled again"
+    );
+    assert_eq!(handler.dead(), vec![1]);
+
+    second_shutdown.cancel();
+    second.await.unwrap().unwrap();
     dlq.abort();
     client.shutdown().await;
     ctx.cleanup().await;
