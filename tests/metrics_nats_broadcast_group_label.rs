@@ -51,7 +51,7 @@ use testcontainers_modules::nats::{Nats as NatsContainer, NatsServerCmd};
 use shove::broker::Broker;
 use shove::consumer::ConsumerOptions;
 use shove::handler::MessageHandler;
-use shove::markers::Nats;
+use shove::markers::NatsJetStream;
 use shove::metadata::MessageMetadata;
 use shove::nats::{NatsClient, NatsConfig};
 use shove::outcome::Outcome;
@@ -161,7 +161,7 @@ async fn a_broadcast_subscription_labels_every_series_with_its_configured_group(
         NatsClient::connect_with_retry(&NatsConfig::new(format!("nats://{host}:{port}")), 30)
             .await
             .expect("connect to NATS");
-    let broker = Broker::<Nats>::from_client(client.clone());
+    let broker = Broker::<NatsJetStream>::from_client(client.clone());
 
     broker
         .topology()
@@ -176,7 +176,7 @@ async fn a_broadcast_subscription_labels_every_series_with_its_configured_group(
     subscriber
         .subscribe::<CacheInvalidations, _>(
             handler.clone(),
-            ConsumerOptions::<Nats>::new().with_consumer_group(GROUP),
+            ConsumerOptions::<NatsJetStream>::new().with_consumer_group(GROUP),
         )
         .expect("subscribe");
 

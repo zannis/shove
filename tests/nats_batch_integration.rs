@@ -1,5 +1,5 @@
 //! Integration tests for the NATS JetStream batch consumer
-//! (`Broker::<Nats>::batch_consumer()`).
+//! (`Broker::<NatsJetStream>::batch_consumer()`).
 //!
 //! These cover what only a real server exercises: the size- and age-triggered
 //! flush boundaries of the pull-batch request, per-message ack retirement on
@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use shove::BatchConsumerOptions;
 use shove::broker::Broker;
 use shove::handler::{BatchMessageHandler, MessageHandler};
-use shove::markers::Nats;
+use shove::markers::NatsJetStream;
 use shove::metadata::{DeadMessageMetadata, MessageMetadata};
 use shove::nats::{NatsClient, NatsConfig, NatsConsumer};
 use shove::outcome::Outcome;
@@ -268,8 +268,8 @@ impl TestBroker {
         }
     }
 
-    fn broker(&self) -> Broker<Nats> {
-        Broker::<Nats>::from_client(self.client.clone())
+    fn broker(&self) -> Broker<NatsJetStream> {
+        Broker::<NatsJetStream>::from_client(self.client.clone())
     }
 
     fn client(&self) -> NatsClient {
@@ -277,7 +277,7 @@ impl TestBroker {
     }
 }
 
-async fn publish_seq<T>(broker: &Broker<Nats>, range: std::ops::Range<u32>)
+async fn publish_seq<T>(broker: &Broker<NatsJetStream>, range: std::ops::Range<u32>)
 where
     T: Topic<Message = BatchMessage>,
 {
@@ -2793,7 +2793,7 @@ async fn a_batch_consumer_pulls_again_once_its_connection_comes_back() {
         NatsClient::connect_with_retry(&NatsConfig::new(format!("nats://{host}:{port}")), 10)
             .await
             .expect("failed to connect to NATS");
-    let broker = Broker::<Nats>::from_client(client.clone());
+    let broker = Broker::<NatsJetStream>::from_client(client.clone());
     broker.topology().declare::<ReconnectTopic>().await.unwrap();
 
     let handler = RecordingBatchHandler::new();

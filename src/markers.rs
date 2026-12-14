@@ -5,9 +5,26 @@
 #[cfg_attr(docsrs, doc(cfg(feature = "kafka")))]
 pub struct Kafka;
 
+/// NATS JetStream backend marker.
 #[cfg(feature = "nats")]
 #[cfg_attr(docsrs, doc(cfg(feature = "nats")))]
-pub struct Nats;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NatsJetStream;
+
+#[cfg(feature = "nats")]
+#[deprecated(
+    since = "0.18.0",
+    note = "renamed to `NatsJetStream`; `NatsCore` is the core-NATS (no JetStream) backend"
+)]
+pub type Nats = NatsJetStream;
+
+#[cfg(feature = "nats")]
+#[deprecated(
+    since = "0.18.0",
+    note = "renamed to `NatsJetStream`; `NatsCore` is the core-NATS (no JetStream) backend"
+)]
+#[allow(non_upper_case_globals)]
+pub const Nats: NatsJetStream = NatsJetStream;
 
 /// Core NATS backend marker: NATS without JetStream, at most once.
 ///

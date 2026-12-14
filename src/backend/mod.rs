@@ -149,8 +149,8 @@ mod bounds_smoke {
 
     #[cfg(feature = "nats")]
     fn _anchor_nats() {
-        _require_backend::<Nats>();
-        _require_has_coordinated_groups::<Nats>();
+        _require_backend::<NatsJetStream>();
+        _require_has_coordinated_groups::<NatsJetStream>();
     }
 
     #[cfg(feature = "rabbitmq")]

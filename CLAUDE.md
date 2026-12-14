@@ -32,7 +32,7 @@ consumer groups, broadcast, topology, autoscaling) works across every backend.
 |---|---|---|---|
 | RabbitMQ | `rabbitmq` | `RabbitMq` | `rabbitmq` |
 | AWS SNS+SQS | `aws-sns-sqs` (publisher-only: `pub-aws-sns`) | `Sqs` | `sns` |
-| NATS JetStream | `nats` | `Nats` | `nats` |
+| NATS JetStream | `nats` | `NatsJetStream` | `nats` |
 | Core NATS (no JetStream; at most once) | `nats-core` | `NatsCore` | `nats_core` |
 | Apache Kafka | `kafka` (+ `kafka-ssl`, `kafka-msk-iam`, `kafka-schema-registry`) | `Kafka` | `kafka` |
 | Redis/Valkey Streams | `redis-streams` | `Redis` | `redis` |

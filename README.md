@@ -79,7 +79,7 @@ async fn main() -> Result<(), shove::ShoveError> {
 }
 ```
 
-Swap `InMemory` for `RabbitMq`, `Sqs`, `Nats`, `Kafka`, or `Redis` and the topic and handler stay identical. Per-backend setup: [Getting Started](https://shove.rs/getting-started).
+Swap `InMemory` for `RabbitMq`, `Sqs`, `NatsJetStream`, `Kafka`, or `Redis` and the topic and handler stay identical. Per-backend setup: [Getting Started](https://shove.rs/getting-started).
 
 ## Backends
 
@@ -87,7 +87,7 @@ Swap `InMemory` for `RabbitMq`, `Sqs`, `Nats`, `Kafka`, or `Redis` and the topic
 | -------------------- | --------------- | ---------- |
 | RabbitMQ             | `rabbitmq`      | `RabbitMq` |
 | AWS SNS+SQS          | `aws-sns-sqs`   | `Sqs`      |
-| NATS JetStream       | `nats`          | `Nats`     |
+| NATS JetStream       | `nats`          | `NatsJetStream`     |
 | Core NATS            | `nats-core`     | `NatsCore` |
 | Apache Kafka         | `kafka`         | `Kafka`    |
 | Redis/Valkey Streams | `redis-streams` | `Redis`    |

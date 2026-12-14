@@ -4,7 +4,7 @@
 //! # The `Broker<B>` pattern
 //!
 //! Everything hangs off a single generic hub [`Broker<B>`], parameterised by
-//! a backend marker `B` (one of [`RabbitMq`], [`Sqs`], [`Nats`], [`Kafka`],
+//! a backend marker `B` (one of [`RabbitMq`], [`Sqs`], [`NatsJetStream`], [`Kafka`],
 //! [`Redis`], [`InMemory`], each gated on its Cargo feature). The marker
 //! binds that backend's client / publisher / consumer / topology / registry
 //! types together; the generic wrappers below delegate through the sealed
@@ -67,7 +67,7 @@
 //! # Quickstart
 //!
 //! The example below uses the in-process backend so it needs no external
-//! services. Swap `InMemory` for [`RabbitMq`], [`Sqs`], [`Nats`], [`Kafka`],
+//! services. Swap `InMemory` for [`RabbitMq`], [`Sqs`], [`NatsJetStream`], [`Kafka`],
 //! or [`Redis`] — the topic definition, handler, and every call site stay
 //! identical.
 //!
@@ -277,11 +277,14 @@ pub use markers::InMemory;
 #[cfg_attr(docsrs, doc(cfg(feature = "kafka")))]
 pub use markers::Kafka;
 #[cfg(feature = "nats")]
-#[cfg_attr(docsrs, doc(cfg(feature = "nats")))]
+#[allow(deprecated)]
 pub use markers::Nats;
 #[cfg(feature = "nats-core")]
 #[cfg_attr(docsrs, doc(cfg(feature = "nats-core")))]
 pub use markers::NatsCore;
+#[cfg(feature = "nats")]
+#[cfg_attr(docsrs, doc(cfg(feature = "nats")))]
+pub use markers::NatsJetStream;
 #[cfg(feature = "rabbitmq")]
 #[cfg_attr(docsrs, doc(cfg(feature = "rabbitmq")))]
 pub use markers::RabbitMq;
@@ -340,7 +343,9 @@ pub mod sns {
 #[cfg_attr(docsrs, doc(cfg(feature = "nats")))]
 pub mod nats {
     pub use crate::backends::nats::NatsConfig;
+    #[allow(deprecated)]
     pub use crate::markers::Nats;
+    pub use crate::markers::NatsJetStream;
 
     pub use crate::backends::nats::{
         JetStreamStatsProvider, NatsAutoscalerBackend, NatsClient, NatsConsumer, NatsConsumerGroup,

@@ -40,7 +40,7 @@ use crate::retry::Backoff;
 use crate::routing::{DRAIN_GRACE, PoisonedKeys, RetryDecision, decide_retry, hold_delay};
 use crate::topic::{NotSequenced, SequencedTopic, Topic};
 use crate::topology::QueueTopology;
-use crate::{Nats, ShoveError};
+use crate::{NatsJetStream, ShoveError};
 
 use super::client::NatsClient;
 use super::constants::{
@@ -2088,7 +2088,7 @@ impl NatsConsumer {
         &self,
         handler: H,
         ctx: H::Context,
-        options: crate::ConsumerOptions<Nats>,
+        options: crate::ConsumerOptions<NatsJetStream>,
     ) -> Result<()>
     where
         T: Topic,
@@ -2252,7 +2252,7 @@ impl NatsConsumer {
         &self,
         handler: H,
         ctx: H::Context,
-        options: crate::ConsumerOptions<Nats>,
+        options: crate::ConsumerOptions<NatsJetStream>,
     ) -> Result<()>
     where
         T: SequencedTopic,
@@ -2266,7 +2266,7 @@ impl NatsConsumer {
         &self,
         handler: H,
         ctx: H::Context,
-        options: crate::ConsumerOptions<Nats>,
+        options: crate::ConsumerOptions<NatsJetStream>,
         signal: S,
         drain_timeout: Duration,
     ) -> SupervisorOutcome
@@ -2592,7 +2592,7 @@ impl NatsConsumer {
         &self,
         handler: H,
         ctx: H::Context,
-        options: crate::ConsumerOptions<Nats>,
+        options: crate::ConsumerOptions<NatsJetStream>,
     ) -> Result<()>
     where
         T: Topic,
