@@ -186,7 +186,9 @@ impl NatsCoreConsumer {
 
     /// Consumes the topic's DLQ subject live, with the default consumer
     /// options, until the client is shut down. Only dead letters published
-    /// while it runs are received: core NATS keeps none for later.
+    /// while it runs are received: core NATS keeps none for later. Every
+    /// `run_dlq` consumer of the topic joins one queue group on the DLQ
+    /// subject, so each dead letter reaches exactly one of them.
     pub async fn run_dlq<T, H>(&self, handler: H, ctx: H::Context) -> Result<()>
     where
         T: Topic,
@@ -225,7 +227,7 @@ impl NatsCoreConsumer {
         let mut subscriber = self
             .client
             .inner()
-            .subscribe(dlq.to_string())
+            .queue_subscribe(dlq.to_string(), dlq.to_string())
             .await
             .map_err(|e| ShoveError::Connection(format!("failed to subscribe to '{dlq}': {e}")))?;
         let group = options.consumer_group.as_deref();
@@ -1381,6 +1383,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_dlq_across_two_consumers_handles_each_dead_letter_once() {
+        const COUNT: usize = 20;
+        let server = start_server().await;
+        let client = connect(&server.url).await;
+        let (raw, _) = subscribe(&server.url, "unused").await;
+        let first = Probe::always(Outcome::Ack);
+        let second = Probe::always(Outcome::Ack);
+        let (first_opts, first_token) = options();
+        let (second_opts, second_token) = options();
+        let first_run = spawn_run_dlq::<DlqTopic>(&client, first.clone(), first_opts);
+        let second_run = spawn_run_dlq::<DlqTopic>(&client, second.clone(), second_opts);
+        wait_ready(&raw, "core-con-dlq-dlq", &[&first, &second]).await;
+
+        publish_many(&raw, "core-con-dlq-dlq", COUNT).await;
+        wait_until("every dead letter is handled", || {
+            first.dead().len() + second.dead().len() >= COUNT
+        })
+        .await;
+        tokio::time::sleep(QUIET).await;
+        stop(first_token, first_run).await;
+        stop(second_token, second_run).await;
+
+        let mut handled: Vec<Vec<u8>> = first
+            .dead()
+            .into_iter()
+            .chain(second.dead())
+            .map(|(payload, _)| payload)
+            .collect();
+        assert_eq!(handled.len(), COUNT, "a dead letter was handled twice");
+        handled.sort();
+        handled.dedup();
+        assert_eq!(handled.len(), COUNT);
+    }
+
+    #[tokio::test]
     async fn run_dlq_refuses_explicit_reconnect_limit_and_sequenced_topic_before_subscribing() {
         let server = start_server().await;
         let client = connect(&server.url).await;
@@ -1672,6 +1709,118 @@ mod tests {
                 .expect("the consumer stops in time")
                 .expect("the consumer task does not panic")
                 .expect("the consumer stops cleanly");
+        }
+
+        /// Refuses the payload `malformed`, so a message can fail to decode.
+        struct PickyCodec;
+
+        impl crate::Codec<Vec<u8>> for PickyCodec {
+            const NAME: &'static str = "picky";
+
+            fn encode(value: &Vec<u8>) -> Result<Vec<u8>> {
+                Ok(value.clone())
+            }
+
+            fn decode(bytes: &[u8]) -> Result<Vec<u8>> {
+                if bytes == MALFORMED {
+                    return Err(ShoveError::Validation("malformed".into()));
+                }
+                Ok(bytes.to_vec())
+            }
+        }
+
+        define_topic!(
+            PickyTopic,
+            Vec<u8>,
+            TopologyBuilder::new("core-con-picky").build(),
+            codec = PickyCodec
+        );
+
+        define_topic!(
+            PickyDlqTopic,
+            Vec<u8>,
+            TopologyBuilder::new("core-con-picky-d").dlq().build(),
+            codec = PickyCodec
+        );
+
+        const MALFORMED: &[u8] = b"malformed";
+        const OVERSIZE_LIMIT: usize = 16;
+
+        fn reason_count(totals: &Totals, topic: &str, reason: &str) -> u64 {
+            counter(
+                totals,
+                "shove_messages_discarded_total",
+                &[("topic", topic), ("reason", reason)],
+            )
+        }
+
+        #[tokio::test]
+        async fn run_counts_oversize_and_undecodable_messages_once() {
+            let totals = install();
+            let server = start_server().await;
+            let client = connect(&server.url).await;
+            let (raw, _) = subscribe(&server.url, "unused").await;
+            let handler = Probe::always(Outcome::Ack);
+            let (mut opts, token) = options();
+            opts.max_message_size = Some(OVERSIZE_LIMIT);
+            let run = spawn_run::<PickyTopic>(&client, handler.clone(), opts);
+            wait_ready(&raw, "core-con-picky", &[&handler]).await;
+
+            publish_raw(&raw, "core-con-picky", &[b'x'; OVERSIZE_LIMIT * 2]).await;
+            publish_raw(&raw, "core-con-picky", MALFORMED).await;
+            wait_until("both drops are counted", || discarded(&totals) >= 2).await;
+            stop(token, run).await;
+
+            assert_eq!(handler.call_count(), 0, "the handler saw a dropped message");
+            assert_eq!(reason_count(&totals, "core-con-picky", "oversize"), 1);
+            assert_eq!(reason_count(&totals, "core-con-picky", "deserialize"), 1);
+            assert_eq!(discarded(&totals), 2);
+            assert_eq!(reason_count(&totals, "core-con-picky", "timeout"), 0);
+        }
+
+        #[tokio::test]
+        async fn run_dead_letters_oversize_and_undecodable_messages() {
+            let totals = install();
+            let server = start_server().await;
+            let client = connect(&server.url).await;
+            let (raw, mut dlq) = subscribe(&server.url, "core-con-picky-d-dlq").await;
+            let handler = Probe::always(Outcome::Ack);
+            let (mut opts, token) = options();
+            opts.max_message_size = Some(OVERSIZE_LIMIT);
+            let run = spawn_run::<PickyDlqTopic>(&client, handler.clone(), opts);
+            wait_ready(&raw, "core-con-picky-d", &[&handler]).await;
+
+            publish_raw(&raw, "core-con-picky-d", &[b'x'; OVERSIZE_LIMIT * 2]).await;
+            publish_raw(&raw, "core-con-picky-d", MALFORMED).await;
+            let first = next(&mut dlq).await;
+            let second = next(&mut dlq).await;
+            stop(token, run).await;
+
+            assert_eq!(handler.call_count(), 0, "the handler saw a dropped message");
+            let (oversize, malformed) = if first.payload.as_ref() == MALFORMED {
+                (second, first)
+            } else {
+                (first, second)
+            };
+            assert_eq!(oversize.payload.as_ref(), [b'x'; OVERSIZE_LIMIT * 2]);
+            assert_eq!(malformed.payload.as_ref(), MALFORMED);
+            let oversize_reason = header(&oversize.headers, DEATH_REASON_HEADER)
+                .expect("the oversize dead letter has a reason");
+            assert!(
+                oversize_reason.contains("exceeds max_message_size"),
+                "got {oversize_reason}"
+            );
+            assert_eq!(
+                header(&malformed.headers, DEATH_REASON_HEADER).as_deref(),
+                Some("deserialization_error")
+            );
+            for dead in [&oversize, &malformed] {
+                assert_eq!(
+                    header(&dead.headers, ORIGINAL_QUEUE_HEADER).as_deref(),
+                    Some("core-con-picky-d")
+                );
+            }
+            assert_eq!(discarded(&totals), 0);
         }
 
         #[tokio::test]

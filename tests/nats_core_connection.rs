@@ -59,15 +59,11 @@ async fn status_starts_connected_with_zero_reconnects() {
     let (_container, url) = start_server().await;
     let client = connect(&url).await;
 
-    assert_eq!(
-        *client.connection_status().borrow(),
-        ConnectionStatus {
-            connected: true,
-            reconnects: 0,
-            last_gap: None,
-            disconnected_since: None,
-        }
-    );
+    let status = *client.connection_status().borrow();
+    assert!(status.connected);
+    assert_eq!(status.reconnects, 0);
+    assert_eq!(status.last_gap, None);
+    assert_eq!(status.disconnected_since, None);
 }
 
 #[tokio::test]

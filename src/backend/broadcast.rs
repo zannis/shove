@@ -233,9 +233,9 @@ mod settling {
 
     /// Settle a handler outcome on an ephemeral broadcast subscription.
     ///
-    /// Shared by every broadcast loop that settles in-process — Kafka, NATS and
-    /// Redis — so the terminal accounting cannot drift between them, the
-    /// recurring cross-backend defect this crate keeps paying for when each
+    /// Shared by every broadcast loop that settles in-process — Kafka, NATS,
+    /// NatsCore and Redis — so the terminal accounting cannot drift between
+    /// them, the recurring cross-backend defect this crate keeps paying for when each
     /// `route_outcome` restates the same rule. RabbitMQ is the exception, and
     /// only because its terminal arm has to nack a live AMQP delivery: see the
     /// gate above.

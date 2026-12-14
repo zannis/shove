@@ -303,8 +303,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@38ae5351029910ad7674ccfad89c37cbd636f3c4 # 1.91 branch
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: cargo install -q cargo-llvm-cov cargo-nextest --locked
-      # `matrix.filter` is unset for every entry but kafka-schema-registry,
-      # where it expands to empty and the full suite runs as before;
+      # `matrix.filter` is set only for kafka-schema-registry and kafka-nats-core
+      # and expands to empty for every other entry, which runs the full suite;
       # `matrix.test-threads` likewise for every entry but kafka.
       - run: >-
           cargo llvm-cov nextest --features ${{ matrix.features }} ${{ matrix.filter }}

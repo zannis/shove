@@ -22,6 +22,10 @@ consumer groups, broadcast, topology, autoscaling) works across every backend.
   `constants.rs`/`headers.rs`. NATS, NatsCore and Redis put their ephemeral broadcast
   loop in a `broadcast.rs`; Kafka, RabbitMQ and InMemory keep theirs in
   `consumer.rs`.
+  NatsCore is the exception: it implements neither `HasCoordinatedGroups` nor
+  `HasAutoscaling`, so it has no `consumer_group.rs`, and its `autoscaler.rs`
+  is a stub whose every method refuses. It adds `guards.rs`, `observer.rs`
+  and `batch.rs`.
 - The **sealed `Backend` trait** (`src/backend/mod.rs`) binds, for each marker
   type, that backend's client / publisher / consumer / topology / registry
   types. Being sealed means external crates cannot add backends.

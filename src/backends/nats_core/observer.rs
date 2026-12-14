@@ -29,6 +29,7 @@ const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 /// first observed the reconnect, so it is accurate to the poll interval or the
 /// event latency, whichever is shorter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ConnectionStatus {
     /// Whether the client holds a server connection.
     pub connected: bool,
@@ -230,8 +231,9 @@ impl ConnectionObserver {
     pub(crate) fn reconcile(&self, client: &async_nats::Client) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
-        let connects = client.statistics().connects.load(Ordering::Acquire);
+        // state before connects: async-nats bumps connects before publishing Connected
         let state_connected = client.connection_state() == State::Connected;
+        let connects = client.statistics().connects.load(Ordering::Acquire);
         let next = step(*state, now, connects, state_connected);
         *state = next.state;
 

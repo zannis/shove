@@ -84,7 +84,7 @@ Dropping a subscription frees every message still buffered in it, so shutdown co
 
 Without a broker to hold a message, `Retry` and `Defer` run in process: the handler slot stays held for the backoff.
 
-- With no hold queues, `Defer` waits 1 s.
+- With no hold queues, both wait 1 s. With hold queues, `Retry` waits the delay of tier `retry_count` and `Defer` the delay of tier 0.
 - Both are lost on a crash or shutdown.
 - When every slot is held, unrelated messages can be dropped as slow-consumer drops.
 - In a batch consumer, redelivery is unbounded, and `Retry` and `Defer` behave identically.
@@ -97,6 +97,8 @@ See [Retries, Hold Queues & DLQs](/guides/retries) for the model.
 
 - refused before it was enqueued: counted as discarded;
 - enqueued: not counted, whether or not the flush succeeds.
+
+`NatsCoreConsumer::run_dlq` reads only the dead letters published while it runs, because core NATS keeps none for later. Every `run_dlq` consumer of a topic joins one queue group on the DLQ subject, so with several processes each dead letter reaches `handle_dead` in exactly one of them.
 
 ## Broadcast
 
