@@ -652,40 +652,80 @@ impl DeadLetters<'_> {
             }
         };
         let inner = self.client.inner();
-        let enqueue = tokio::time::timeout(
+        let mut pending = Some(pending);
+        let sent = enqueue_then_flush(
             self.flush_timeout,
             inner.publish_with_headers(dlq.to_string(), headers, msg.payload.clone()),
+            inner.flush(),
+            || {
+                if let Some(pending) = pending.take() {
+                    pending.survived();
+                }
+                guard.disarm();
+            },
         )
         .await;
-        match enqueue {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                tracing::error!(error = %e, kind = ?e.kind(), queue, dlq, "dead letter refused, message lost");
-                pending.confirm_lost();
-                guard.disarm();
-                return;
-            }
-            Err(_) => {
-                tracing::error!(
-                    queue,
-                    dlq,
-                    "dead letter not accepted by the client in time, message lost"
-                );
-                pending.confirm_lost();
-                guard.disarm();
-                return;
-            }
-        }
-        pending.survived();
-        guard.disarm();
-        match tokio::time::timeout(self.flush_timeout, inner.flush()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
+        match sent {
+            Ok(Flush::Confirmed) => {}
+            Ok(Flush::Failed(e)) => {
                 tracing::warn!(error = %e, queue, dlq, "dead letter unconfirmed, flush failed")
             }
-            Err(_) => tracing::warn!(queue, dlq, "dead letter unconfirmed, flush timed out"),
+            Ok(Flush::TimedOut) => {
+                tracing::warn!(queue, dlq, "dead letter unconfirmed, flush timed out")
+            }
+            Err(lost) => {
+                match lost {
+                    Lost::Refused(e) => {
+                        tracing::error!(error = %e, queue, dlq, "dead letter refused, message lost")
+                    }
+                    Lost::TimedOut => tracing::error!(
+                        queue,
+                        dlq,
+                        "dead letter not accepted by the client in time, message lost"
+                    ),
+                }
+                if let Some(pending) = pending.take() {
+                    pending.confirm_lost();
+                }
+                guard.disarm();
+            }
         }
     }
+}
+
+/// Why a dead letter was lost before it was enqueued.
+enum Lost<E> {
+    Refused(E),
+    TimedOut,
+}
+
+/// How the flush after an enqueued dead letter ended.
+enum Flush<E> {
+    Confirmed,
+    Failed(E),
+    TimedOut,
+}
+
+/// Enqueues, calls `enqueued`, then flushes, all within one `timeout`
+/// measured from the call.
+async fn enqueue_then_flush<P, F>(
+    timeout: Duration,
+    enqueue: impl Future<Output = std::result::Result<(), P>>,
+    flush: impl Future<Output = std::result::Result<(), F>>,
+    enqueued: impl FnOnce(),
+) -> std::result::Result<Flush<F>, Lost<P>> {
+    let deadline = Instant::now().checked_add(timeout);
+    match before(deadline, enqueue).await {
+        Some(Ok(())) => {}
+        Some(Err(e)) => return Err(Lost::Refused(e)),
+        None => return Err(Lost::TimedOut),
+    }
+    enqueued();
+    Ok(match before(deadline, flush).await {
+        Some(Ok(())) => Flush::Confirmed,
+        Some(Err(e)) => Flush::Failed(e),
+        None => Flush::TimedOut,
+    })
 }
 
 /// The message's own headers plus the death headers.
@@ -1672,6 +1712,30 @@ mod tests {
             .expect("the consumer stops cleanly");
         stop.store(true, Ordering::Release);
         publisher.await.expect("the publisher does not panic");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dead_letter_submission_and_flush_share_one_deadline() {
+        let bound = Duration::from_secs(10);
+        let start = Instant::now();
+        let mut enqueued = false;
+        let sent = enqueue_then_flush(
+            bound,
+            async {
+                tokio::time::sleep(Duration::from_secs(8)).await;
+                Ok::<(), std::io::Error>(())
+            },
+            std::future::pending::<std::result::Result<(), std::io::Error>>(),
+            || enqueued = true,
+        )
+        .await;
+        assert!(enqueued, "a slow but successful enqueue still survives");
+        assert!(matches!(sent, Ok(Flush::TimedOut)));
+        assert!(
+            start.elapsed() <= bound + Duration::from_secs(1),
+            "submission and flush together took {:?}",
+            start.elapsed()
+        );
     }
 
     #[cfg(feature = "metrics")]
