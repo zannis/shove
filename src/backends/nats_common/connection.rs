@@ -605,20 +605,18 @@ pub(crate) async fn ping_core(client: &async_nats::Client, timeout: Duration) ->
         .map_err(|_| ShoveError::Connection(format!("nats ping timed out after {timeout:?}")))?
 }
 
-/// Returns `false` when `drain_timeout` elapsed before the drain command was
-/// handed over; `None` waits without a deadline.
-pub(crate) async fn shutdown_core(conn: &CoreConnection, drain_timeout: Option<Duration>) -> bool {
+/// How long a client shutdown waits to hand its drain command to the
+/// connection task, which stops reading commands during an outage.
+pub(crate) const CLIENT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Returns `false` when `CLIENT_DRAIN_TIMEOUT` elapsed before the drain command
+/// was handed over.
+pub(crate) async fn shutdown_core(conn: &CoreConnection) -> bool {
     conn.shutdown_token.cancel();
     tokio::time::sleep(SHUTDOWN_GRACE).await;
-    match drain_timeout {
-        None => {
-            let _ = conn.client.drain().await;
-            true
-        }
-        Some(limit) => tokio::time::timeout(limit, conn.client.drain())
-            .await
-            .is_ok(),
-    }
+    tokio::time::timeout(CLIENT_DRAIN_TIMEOUT, conn.client.drain())
+        .await
+        .is_ok()
 }
 
 #[cfg(test)]
