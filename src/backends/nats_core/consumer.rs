@@ -8,12 +8,12 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
+use crate::backend::invoke::{Guarded, guarded, invoke_handler};
 use crate::backend::{ConsumerImpl, ConsumerOptionsInner};
 use crate::backends::nats_common::headers::{
     DEATH_COUNT_HEADER, DEATH_REASON_HEADER, ORIGINAL_QUEUE_HEADER, RETRY_COUNT_HEADER,
     extract_string_headers, get_retry_count, header_str, header_u32, header_value,
 };
-use crate::backends::nats_common::invoke::{Guarded, guarded, invoke_handler};
 use crate::consumer::validate_message_size;
 use crate::error::{Result, ShoveError};
 use crate::handler::MessageHandler;
@@ -537,13 +537,8 @@ impl DeadLetters<'_> {
             .await;
     }
 
-    /// Publishes `msg` to the topology's DLQ subject with its headers and the
-    /// death headers, and settles `pending` and `guard`. Core NATS keeps no
-    /// original, so a copy refused before it was enqueued is a loss,
-    /// `confirm_lost`, and so is one the client did not accept within
-    /// `flush_timeout`. An enqueued copy may still reach the DLQ, so it
-    /// `survived` whatever the flush that follows reports. With no DLQ the
-    /// message is dropped and `pending` confirmed.
+    /// Dead-letters `msg` through [`Self::enqueue`] and [`Self::flush`],
+    /// under one `flush_timeout` deadline.
     pub(super) async fn dead_letter(
         &self,
         msg: &Message,
@@ -551,12 +546,39 @@ impl DeadLetters<'_> {
         pending: PendingDiscard,
         guard: &mut DiscardGuard,
     ) {
+        let deadline = self.deadline();
+        if self.enqueue(msg, reason, pending, guard, deadline).await {
+            self.flush(deadline).await;
+        }
+    }
+
+    /// The deadline one dead letter, or one batch of them, settles within.
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        Instant::now().checked_add(self.flush_timeout)
+    }
+
+    /// Enqueues `msg` on the topology's DLQ subject with its headers and the
+    /// death headers, and settles `pending` and `guard`; `true` when a copy
+    /// was enqueued and so is owed a [`Self::flush`]. Core NATS keeps no
+    /// original, so a copy refused before it was enqueued is a loss,
+    /// `confirm_lost`, and so is one the client did not accept by `deadline`.
+    /// An enqueued copy may still reach the DLQ, so it `survived` whatever
+    /// the flush that follows reports. With no DLQ the message is dropped
+    /// and `pending` confirmed.
+    pub(super) async fn enqueue(
+        &self,
+        msg: &Message,
+        reason: &str,
+        pending: PendingDiscard,
+        guard: &mut DiscardGuard,
+        deadline: Option<Instant>,
+    ) -> bool {
         let queue = self.topology.queue();
         let Some(dlq) = self.topology.dlq() else {
             tracing::warn!(queue, reason, "no DLQ configured, message discarded");
             pending.confirm();
             guard.disarm();
-            return;
+            return false;
         };
         let headers = match dead_letter_headers(queue, msg, reason) {
             Ok(headers) => headers,
@@ -564,34 +586,43 @@ impl DeadLetters<'_> {
                 tracing::error!(error = %e, queue, dlq, "cannot build the dead letter, message lost");
                 pending.confirm_lost();
                 guard.disarm();
-                return;
+                return false;
             }
         };
-        let inner = self.client.inner();
-        let deadline = Instant::now().checked_add(self.flush_timeout);
-        let enqueue = inner.publish_with_headers(dlq.to_string(), headers, msg.payload.clone());
-        match before(deadline, enqueue).await {
+        let enqueue =
+            self.client
+                .inner()
+                .publish_with_headers(dlq.to_string(), headers, msg.payload.clone());
+        let enqueued = match before(deadline, enqueue).await {
             Some(Ok(())) => {
                 pending.survived();
-                guard.disarm();
+                true
             }
-            failure => {
-                match failure {
-                    Some(Err(e)) => {
-                        tracing::error!(error = %e, queue, dlq, "dead letter refused, message lost")
-                    }
-                    _ => tracing::error!(
-                        queue,
-                        dlq,
-                        "dead letter not accepted by the client in time, message lost"
-                    ),
-                }
+            Some(Err(e)) => {
+                tracing::error!(error = %e, queue, dlq, "dead letter refused, message lost");
                 pending.confirm_lost();
-                guard.disarm();
-                return;
+                false
             }
-        }
-        match before(deadline, inner.flush()).await {
+            None => {
+                tracing::error!(
+                    queue,
+                    dlq,
+                    "dead letter not accepted by the client in time, message lost"
+                );
+                pending.confirm_lost();
+                false
+            }
+        };
+        guard.disarm();
+        enqueued
+    }
+
+    /// Flushes the dead letters enqueued so far, by `deadline`. The result
+    /// only feeds a log: every enqueued copy is already settled.
+    pub(super) async fn flush(&self, deadline: Option<Instant>) {
+        let queue = self.topology.queue();
+        let dlq = self.topology.dlq();
+        match before(deadline, self.client.inner().flush()).await {
             Some(Ok(())) => {}
             Some(Err(e)) => {
                 tracing::warn!(error = %e, queue, dlq, "dead letter unconfirmed, flush failed")
@@ -1577,38 +1608,12 @@ mod tests {
     #[tokio::test]
     async fn dead_letter_submission_and_flush_share_one_deadline() {
         use bytes::Bytes;
-        use std::sync::atomic::AtomicUsize;
 
         #[cfg(feature = "metrics")]
         use crate::backends::nats_core::test_support::totals::{discarded, install};
-        use crate::backends::nats_core::test_support::{Relay, next, start_server, subscribe};
-
-        const FILL: &str = "fill";
-
-        static FILLER: [u8; 4096] = [b'x'; 4096];
-
-        fn filler() -> Bytes {
-            Bytes::from_static(&FILLER)
-        }
-
-        /// Spawns `n` 4 KiB publishes; `queued` counts those that have
-        /// reached the client's command channel or wait for room in it.
-        fn fill(
-            client: &NatsCoreClient,
-            n: usize,
-            queued: &Arc<AtomicUsize>,
-        ) -> Vec<JoinHandle<()>> {
-            (0..n)
-                .map(|_| {
-                    let (raw, queued) = (client.inner().clone(), Arc::clone(queued));
-                    tokio::spawn(async move {
-                        let publish = raw.publish(FILL, filler());
-                        queued.fetch_add(1, Ordering::AcqRel);
-                        let _ = publish.await;
-                    })
-                })
-                .collect()
-        }
+        use crate::backends::nats_core::test_support::{
+            FILL, Relay, fill, filler, next, start_server, subscribe,
+        };
 
         // Covers a slow enqueue followed by a stalled flush; the held relay keeps the TCP connection open.
         #[cfg(feature = "metrics")]
@@ -1634,7 +1639,6 @@ mod tests {
                 "the command channel never filled"
             );
         }
-        let trailing = Arc::new(AtomicUsize::new(0));
         // 20 MB behind the dead letter, well past every buffer between the client and the held relay.
         let trailers = 5_000;
 
@@ -1660,8 +1664,8 @@ mod tests {
             dead_letters.dead_letter(&msg, "rejected", pending, &mut guard),
             async {
                 // join! polls the dead letter first, so these queue behind it and its flush waits behind them.
-                let fillers = fill(&client, trailers, &trailing);
-                while trailing.load(Ordering::Acquire) < trailers {
+                let (fillers, queued) = fill(&client, trailers);
+                while queued.load(Ordering::Acquire) < trailers {
                     assert!(
                         Instant::now() < start + release,
                         "the trailing fillers were not queued before the release"

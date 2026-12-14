@@ -265,6 +265,39 @@ pub(super) async fn fill_command_channel_during_outage(
     fillers
 }
 
+pub(super) const FILL: &str = "fill";
+
+static FILLER: [u8; 4096] = [b'x'; 4096];
+
+/// One 4 KiB filler payload.
+pub(super) fn filler() -> bytes::Bytes {
+    bytes::Bytes::from_static(&FILLER)
+}
+
+/// Queues `n` 4 KiB publishes, enough to fill the client's command channel,
+/// its write buffer and the socket's while the server is stalled. The count
+/// is of those already in the command channel or waiting for room in it.
+pub(super) fn fill(
+    client: &NatsCoreClient,
+    n: usize,
+) -> (
+    Vec<tokio::task::JoinHandle<()>>,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fillers = (0..n)
+        .map(|_| {
+            let (raw, queued) = (client.inner().clone(), Arc::clone(&queued));
+            tokio::spawn(async move {
+                let publish = raw.publish(FILL, filler());
+                queued.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                let _ = publish.await;
+            })
+        })
+        .collect();
+    (fillers, queued)
+}
+
 /// Waits until `client` refuses a publish: after `shutdown`, the client takes
 /// publishes until its connection task has stopped.
 #[cfg(feature = "metrics")]

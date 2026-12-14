@@ -1653,9 +1653,17 @@ fn the_grouped_failure_note_fits_one_caption_line_with_every_backend_named() {
             scenario("consume_parallel", "parallel", 64, 1, 9_000.0)
         )
     };
-    let runs = ["inmemory", "kafka", "nats", "rabbitmq", "redis", "sqs"]
-        .map(failing)
-        .join(",");
+    let runs = [
+        "inmemory",
+        "kafka",
+        "nats",
+        "nats-core",
+        "rabbitmq",
+        "redis",
+        "sqs",
+    ]
+    .map(failing)
+    .join(",");
     let doc = parse(&document(&runs));
 
     let svg = chartgen::render_to_string(&doc, Family::ThroughputVsConsumers, Mode::Light)
@@ -1663,8 +1671,8 @@ fn the_grouped_failure_note_fits_one_caption_line_with_every_backend_named() {
 
     assert!(
         svg.contains(
-            "inmemory, kafka, nats, rabbitmq, redis, sqs: 1 cell in this slice failed to run \
-             — absent, not zero; see failures[]"
+            "inmemory, kafka, nats, nats-core, rabbitmq, redis, sqs: 1 cell in this slice \
+             failed — absent, not zero; see failures[]"
         ),
         "the grouped note must stay on one line with every backend named"
     );
@@ -1786,13 +1794,13 @@ fn the_shared_palette_covers_every_fixed_series_list() {
     for mode in Mode::ALL {
         assert!(mode.series().len() >= 3, "families 3/4 use three series");
         assert!(
-            mode.series().len() >= 6,
-            "the backend legend uses six colours"
+            mode.series().len() >= 7,
+            "the backend legend uses seven colours"
         );
         assert_eq!(
             mode.series().len(),
             8,
-            "two overflow slots beyond the six fixed backends"
+            "one overflow slot beyond the seven fixed backends"
         );
     }
 }
@@ -1980,13 +1988,13 @@ fn a_single_series_shape_only_chart_still_shows_the_shape() {
 
 #[test]
 fn the_legend_never_leaves_the_canvas() {
-    // The widest legend this document shape can still produce: the five
+    // The widest legend this document shape can still produce: the six
     // remaining fixed backends as shape-only runs (each label carries the
-    // "(shape only)" suffix) plus both overflow slots taken by long-named
-    // unknown backends — a third unknown is refused, so this IS the worst
+    // "(shape only)" suffix) plus the overflow slot taken by a long-named
+    // unknown backend — a second unknown is refused, so this IS the worst
     // case. Every entry must stay inside the 960px viewBox or a plotted
     // series has no legible label.
-    let backends = ["kafka", "nats", "rabbitmq", "redis", "sqs"];
+    let backends = ["kafka", "nats", "nats-core", "rabbitmq", "redis", "sqs"];
     let mut runs: Vec<String> = backends
         .iter()
         .map(|b| {
@@ -2000,16 +2008,15 @@ fn the_legend_never_leaves_the_canvas() {
             )
         })
         .collect();
-    for b in ["charlie-backend-name", "foxtrot-backend-name"] {
-        runs.push(format!(
-            r#"{{
-              "backend": "{b}", "representative": false,
-              "broker": {{ "name": "LocalStack", "version": "3", "deployment": "docker" }},
-              "results": [{}], "failures": [], "unsupported": []
-            }}"#,
-            scenario("consume_parallel", "parallel", 64, 1, 5_000.0)
-        ));
-    }
+    let b = "foxtrot-backend-name";
+    runs.push(format!(
+        r#"{{
+          "backend": "{b}", "representative": false,
+          "broker": {{ "name": "LocalStack", "version": "3", "deployment": "docker" }},
+          "results": [{}], "failures": [], "unsupported": []
+        }}"#,
+        scenario("consume_parallel", "parallel", 64, 1, 5_000.0)
+    ));
     let doc = parse(&document(&format!(
         "{},{}",
         inmemory_run(true),
@@ -4851,35 +4858,38 @@ fn plottable_run(backend: &str) -> String {
 }
 
 #[test]
-fn two_unknown_backends_take_the_overflow_slots_and_a_third_is_refused() {
-    // The palette has six fixed backend slots and two validated spares. Two
-    // unknown backends render (on the spare hues — never a generated one);
-    // a third has no validated hue left and must be a loud error, not an
-    // invented colour.
+fn one_unknown_backend_takes_the_overflow_slot_and_a_second_is_refused() {
+    // The palette has seven fixed backend slots and one validated spare. One
+    // unknown backend renders beside every fixed one (on the spare hue —
+    // never a generated one); a second has no validated hue left and must be
+    // a loud error, not an invented colour.
+    let fixed = [
+        "inmemory",
+        "kafka",
+        "nats",
+        "nats-core",
+        "rabbitmq",
+        "redis",
+        "sqs",
+    ];
+    let mut runs: Vec<String> = fixed.iter().map(|b| plottable_run(b)).collect();
+    runs.push(plottable_run("zeromq"));
+    let one = parse(&document(&runs.join(",")));
+    let svg = chartgen::render_to_string(&one, Family::ThroughputVsConsumers, Mode::Light)
+        .expect("one unknown backend fits the overflow slot");
+    assert!(svg.contains("zeromq") && svg.contains("nats-core"));
+
     let two = parse(&document(&format!(
         "{},{}",
         plottable_run("zeromq"),
         plottable_run("pulsar")
     )));
-    let svg = chartgen::render_to_string(&two, Family::ThroughputVsConsumers, Mode::Light)
-        .expect("two unknown backends fit the overflow slots");
-    // Which spare each takes is BTreeMap order (pulsar then zeromq); the
-    // whitelist test proves the hues come from the validated set. Here it is
-    // enough that both render.
-    assert!(svg.contains("zeromq") && svg.contains("pulsar"));
-
-    let three = parse(&document(&format!(
-        "{},{},{}",
-        plottable_run("zeromq"),
-        plottable_run("pulsar"),
-        plottable_run("mqtt")
-    )));
-    match chartgen::render_to_string(&three, Family::ThroughputVsConsumers, Mode::Light) {
+    match chartgen::render_to_string(&two, Family::ThroughputVsConsumers, Mode::Light) {
         Err(ChartError::Render(msg)) => assert!(
             msg.contains("palette slot"),
             "the refusal must name the missing slot: {msg}"
         ),
-        other => panic!("a third unknown backend must refuse to render: {other:?}"),
+        other => panic!("a second unknown backend must refuse to render: {other:?}"),
     }
 }
 
@@ -6616,4 +6626,110 @@ fn the_tightest_slice_keeps_two_caption_lines_spare_at_six_backends() {
         used + 2,
         "the padding must add exactly two caption lines for this to prove two lines of headroom"
     );
+}
+
+// ── Drainless backends: ladder-only consume cells ───────────────────────────
+
+/// A `nats-core` run as its harness writes it: no drain row anywhere, a
+/// sustained 64 B rung at one consumer, and the three declared holes.
+fn nats_core_ladder_run() -> String {
+    format!(
+        r#"{{
+          "backend": "nats-core", "representative": true,
+          "results": [{}],
+          "failures": [],
+          "unsupported": [
+            {{ "flow": "consumer_group", "reason": "NatsCore does not implement HasCoordinatedGroups" }},
+            {{ "flow": "consume_fifo", "reason": "sequenced consumption is not supported on NatsCore" }},
+            {{ "flow": "dlq_drain", "reason": "core NATS keeps no dead letter for later" }}
+          ]
+        }}"#,
+        load_scenario(
+            "consume_parallel",
+            64,
+            1,
+            25_000,
+            24_950.0,
+            249_500,
+            24_950.0,
+            0.7,
+        )
+    )
+}
+
+#[test]
+fn a_drainless_backends_ladder_cells_are_captioned_as_by_design() {
+    let doc = parse(&document(&format!(
+        "{},{}",
+        inmemory_run(true),
+        nats_core_ladder_run()
+    )));
+    let svg = chartgen::render_to_string(&doc, Family::ThroughputVsConsumers, Mode::Light)
+        .expect("chart should render");
+    assert!(!svg.contains("25k"), "a rung is never a point: {svg}");
+    assert!(
+        svg.contains("nats-core (no drain)"),
+        "the legend names why there is no line: {svg}"
+    );
+    assert!(
+        svg.contains("by design") && svg.contains("dispatch-latency chart"),
+        "the caption says the missing drain is the design: {svg}"
+    );
+    assert!(
+        !svg.contains("no drain row)"),
+        "the generic rungs-only wording reads as a lost drain: {svg}"
+    );
+}
+
+#[test]
+fn a_drainless_backends_parallel_bar_is_captioned_not_called_a_gap() {
+    let doc = parse(&document(&format!(
+        "{},{}",
+        inmemory_run(true),
+        nats_core_ladder_run()
+    )));
+    let svg = chartgen::render_to_string(&doc, Family::ParallelVsSequenced, Mode::Light)
+        .expect("chart should render");
+    assert!(svg.contains("by design"), "{svg}");
+    assert!(
+        svg.contains("sequenced consumption is not supported on NatsCore"),
+        "the fifo hole keeps its declared reason: {svg}"
+    );
+}
+
+#[test]
+fn a_drainless_backends_sustained_rung_is_a_latency_bar() {
+    let doc = parse(&document(&format!(
+        "{},{}",
+        inmemory_run(true),
+        nats_core_ladder_run()
+    )));
+    let svg = chartgen::render_to_string(&doc, Family::DispatchLatency, Mode::Light)
+        .expect("chart should render");
+    assert!(
+        svg.contains("nats-core at 25k msg/s, 1 consumer"),
+        "the rung the bars come from is named: {svg}"
+    );
+}
+
+#[test]
+fn a_draining_backends_rungs_only_cell_keeps_the_generic_caption() {
+    // The by-design wording is the drainless backends' alone: anywhere else
+    // a cell with rungs and no drain row lost its drain.
+    let run = kafka_ladder_run(&[load_scenario(
+        "consume_parallel",
+        64,
+        1,
+        25_000,
+        24_950.0,
+        249_500,
+        24_950.0,
+        0.3,
+    )]);
+    let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
+    let svg = chartgen::render_to_string(&doc, Family::ThroughputVsConsumers, Mode::Light)
+        .expect("chart should render");
+    assert!(svg.contains("no drain row)"), "{svg}");
+    assert!(!svg.contains("by design"), "{svg}");
+    assert!(svg.contains("kafka (withheld)"), "{svg}");
 }

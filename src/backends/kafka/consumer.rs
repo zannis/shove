@@ -40,6 +40,8 @@ use crate::backend::batch_consumer::{
     BatchConsumerOptionsInner, BatchSettlement, settle_batch_outcome, validate_batch_topic,
 };
 use crate::backend::broadcast::{BROADCAST_DEFER_DELAY, BroadcastAction, settle_broadcast_outcome};
+use crate::backend::invoke::{Guarded, guarded, invoke_handler};
+use crate::backend::shutdown::cancelled_by_either;
 use crate::batch_consumer::BatchConsumerOptions as GenericBatchConsumerOptions;
 use crate::broadcast::BroadcastStart;
 use crate::consumer::{RetryStrategy, validate_message_size};
@@ -50,7 +52,7 @@ use crate::metadata::{DeadMessageMetadata, MessageMetadata};
 use crate::metrics;
 use crate::outcome::Outcome;
 use crate::retry::Backoff;
-use crate::routing::{PoisonedKeys, RetryDecision, decide_retry, handler_timeout_outcome};
+use crate::routing::{PoisonedKeys, RetryDecision, decide_retry};
 use crate::topic::{NotSequenced, SequencedTopic, Topic};
 use crate::topology::QueueTopology;
 use crate::{HoldQueue, Kafka, ShoveError};
@@ -2411,7 +2413,7 @@ impl<T: Topic, H: MessageHandler<T>> Dispatch<T, H> {
                     .await
             },
             self.handler_timeout,
-            self.handler_timeout_outcome.clone(),
+            self.handler_timeout_outcome.as_ref(),
             &self.topic,
             self.group.as_deref(),
         )
@@ -2983,7 +2985,7 @@ where
         outcome = invoke_handler(
             async move { handler.handle(message, metadata, ctx.as_ref()).await },
             handler_timeout,
-            timeout_outcome.clone(),
+            timeout_outcome.as_ref(),
             topic,
             group,
         )
@@ -3063,77 +3065,6 @@ async fn revoke_of(revoked: Option<&CancellationToken>) {
     if let Some(revoked) = revoked {
         revoked.cancelled().await;
     }
-}
-
-// ---------------------------------------------------------------------------
-// Handler invocation
-// ---------------------------------------------------------------------------
-
-/// How a [`guarded`] call ended.
-enum Guarded<T> {
-    Done(T),
-    Panicked,
-    /// The call outlasted this limit and was dropped.
-    TimedOut(Duration),
-}
-
-/// Awaits `fut` on the task that calls it, with panic isolation and an
-/// optional timeout, and records no metric. A panic inside `fut` is caught
-/// via `AssertUnwindSafe(...).catch_unwind()`, and a call that outlasts
-/// `timeout` is dropped at its next await point.
-async fn guarded<F: Future>(fut: F, timeout: Option<Duration>) -> Guarded<F::Output> {
-    use futures_util::FutureExt;
-    use std::panic::AssertUnwindSafe;
-
-    let safe_fut = AssertUnwindSafe(fut).catch_unwind();
-    match timeout {
-        Some(limit) => match tokio::time::timeout(limit, safe_fut).await {
-            Ok(Ok(output)) => Guarded::Done(output),
-            Ok(Err(_panic)) => Guarded::Panicked,
-            Err(_elapsed) => Guarded::TimedOut(limit),
-        },
-        None => match safe_fut.await {
-            Ok(output) => Guarded::Done(output),
-            Err(_panic) => Guarded::Panicked,
-        },
-    }
-}
-
-/// Invoke the handler future with an optional timeout, emitting inflight /
-/// consumed / duration metrics. Returns `Outcome::Retry` on timeout or panic.
-///
-/// Awaits the handler future under [`guarded`], recording per-outcome
-/// metrics. A panic inside the user's handler is surfaced as
-/// `Outcome::Retry`, and a timeout as the configured timeout outcome.
-async fn invoke_handler<F>(
-    fut: F,
-    timeout: Option<Duration>,
-    timeout_outcome: Option<Outcome>,
-    topic: &str,
-    group: Option<&str>,
-) -> Outcome
-where
-    F: std::future::Future<Output = Outcome> + Send,
-{
-    let _inflight = metrics::InflightGuard::from_refs(topic, group);
-    let start = std::time::Instant::now();
-    let outcome = match guarded(fut, timeout).await {
-        Guarded::Done(outcome) => outcome,
-        Guarded::Panicked => {
-            tracing::warn!("handler panicked, retrying message");
-            Outcome::Retry
-        }
-        Guarded::TimedOut(duration) => {
-            let resolved = handler_timeout_outcome(timeout_outcome);
-            tracing::warn!(outcome = ?resolved, "handler timed out after {duration:?}");
-            metrics::record_failed(topic, group, metrics::FailReason::Timeout);
-            resolved
-        }
-    };
-    let elapsed = start.elapsed().as_secs_f64();
-    metrics::record_consumed(topic, group, &outcome);
-    metrics::record_processing_duration(topic, group, &outcome, elapsed);
-    outcome
 }
 
 // ---------------------------------------------------------------------------
@@ -8747,7 +8678,7 @@ impl<T: Topic, H: MessageHandler<T>> FifoLoop<T, H> {
                 invoke_handler(
                     self.handler.handle(payload, metadata, &self.ctx),
                     self.handler_timeout,
-                    self.handler_timeout_outcome.clone(),
+                    self.handler_timeout_outcome.as_ref(),
                     &self.topic,
                     group,
                 )
@@ -8924,28 +8855,6 @@ impl<T: Topic, H: MessageHandler<T>> FifoLoop<T, H> {
 // DLQ drain
 // ---------------------------------------------------------------------------
 
-/// A token that fires when `first` or `second` does. It is a child of `first`,
-/// so a stop through `first` reaches it in the same step, and a task forwards
-/// `second` to it, at once when `second` has fired already. The guard ends that
-/// task, so hold it as long as the token is in use.
-fn cancelled_by_either(
-    first: &CancellationToken,
-    second: &CancellationToken,
-) -> (CancellationToken, AbortOnDrop) {
-    let merged = first.child_token();
-    if second.is_cancelled() {
-        merged.cancel();
-    }
-    let forward = tokio::spawn({
-        let (second, merged) = (second.clone(), merged.clone());
-        async move {
-            second.cancelled().await;
-            merged.cancel();
-        }
-    });
-    (merged, AbortOnDrop(forward.abort_handle()))
-}
-
 /// What every connection of one DLQ drain reads: the handler, the client and
 /// the settings `KafkaConsumer::run_dlq_with_inner` resolved once.
 struct DlqDrain<T: Topic, H: MessageHandler<T>> {
@@ -9099,7 +9008,7 @@ impl<T: Topic, H: MessageHandler<T>> SerialLoop for DlqDrain<T, H> {
         .await;
         match called {
             Guarded::Done(()) => {}
-            Guarded::Panicked => tracing::warn!(
+            Guarded::Panicked(_) => tracing::warn!(
                 dlq,
                 partition = record.tracked.partition,
                 offset = record.tracked.offset,
@@ -11955,7 +11864,7 @@ impl KafkaConsumer {
                                 invoke_handler(
                                     async move { handler.handle(message, metadata, ctx.as_ref()).await },
                                     handler_timeout,
-                                    task_timeout_outcome.clone(),
+                                    task_timeout_outcome.as_ref(),
                                     &task_topic,
                                     task_group.as_deref(),
                                 )
@@ -15386,107 +15295,6 @@ mod stop_drain_tests {
             "the drain rides the failure out and takes the permit: {drained:?}"
         );
         handler_ends.await.expect("the handler ends");
-    }
-}
-
-/// [`guarded`]: the call guard under every handler invocation, the DLQ
-/// drain's `handle_dead` included.
-#[cfg(test)]
-mod guarded_tests {
-    use super::*;
-
-    async fn panics() -> u32 {
-        panic!("a handler that panics");
-    }
-
-    #[tokio::test]
-    async fn a_call_that_returns_is_done() {
-        assert!(matches!(guarded(async { 7 }, None).await, Guarded::Done(7)));
-        assert!(matches!(
-            guarded(async { 7 }, Some(Duration::from_secs(5))).await,
-            Guarded::Done(7)
-        ));
-    }
-
-    #[tokio::test]
-    async fn a_panic_is_caught_on_the_task_that_calls() {
-        assert!(matches!(guarded(panics(), None).await, Guarded::Panicked));
-        assert!(matches!(
-            guarded(panics(), Some(Duration::from_secs(5))).await,
-            Guarded::Panicked
-        ));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_call_that_outlasts_the_limit_is_dropped() {
-        let limit = Duration::from_secs(30);
-        let call = guarded(std::future::pending::<()>(), Some(limit)).await;
-        assert!(matches!(call, Guarded::TimedOut(reported) if reported == limit));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn no_limit_waits_as_long_as_the_call_runs() {
-        let call = guarded(
-            async {
-                tokio::time::sleep(Duration::from_secs(3600)).await;
-                7
-            },
-            None,
-        )
-        .await;
-        assert!(matches!(call, Guarded::Done(7)));
-    }
-}
-
-/// [`cancelled_by_either`]: the token the DLQ drain stops on.
-#[cfg(test)]
-mod either_token_tests {
-    use super::*;
-
-    async fn fires(token: &CancellationToken) -> bool {
-        tokio::time::timeout(Duration::from_secs(1), token.cancelled())
-            .await
-            .is_ok()
-    }
-
-    /// The first token reaches the merged one in the same step, so a stop
-    /// requested through it takes effect before anything else runs.
-    #[tokio::test(start_paused = true)]
-    async fn the_first_token_fires_it_at_once() {
-        let (first, second) = (CancellationToken::new(), CancellationToken::new());
-        let (merged, _guard) = cancelled_by_either(&first, &second);
-        assert!(!fires(&merged).await, "nothing has fired yet");
-        first.cancel();
-        assert!(merged.is_cancelled());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn the_second_token_fires_it_through_the_forwarder() {
-        let (first, second) = (CancellationToken::new(), CancellationToken::new());
-        let (merged, _guard) = cancelled_by_either(&first, &second);
-        second.cancel();
-        assert!(fires(&merged).await);
-        assert!(!first.is_cancelled(), "the first token is left alone");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_second_token_that_has_fired_already_fires_it_at_once() {
-        let (first, second) = (CancellationToken::new(), CancellationToken::new());
-        second.cancel();
-        let (merged, _guard) = cancelled_by_either(&first, &second);
-        assert!(merged.is_cancelled());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_dropped_guard_ends_only_the_forwarding() {
-        let (first, second) = (CancellationToken::new(), CancellationToken::new());
-        let (merged, guard) = cancelled_by_either(&first, &second);
-        drop(guard);
-        tokio::task::yield_now().await;
-        second.cancel();
-        assert!(!fires(&merged).await, "no task is left to forward it");
-        first.cancel();
-        assert!(merged.is_cancelled(), "the first token needs no task");
     }
 }
 

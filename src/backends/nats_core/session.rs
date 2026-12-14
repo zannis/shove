@@ -12,7 +12,7 @@ use futures_util::StreamExt;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::backends::nats_common::shutdown::cancelled_by_either;
+use crate::backend::shutdown::cancelled_by_either;
 use crate::consumer_supervisor::AbortOnDrop;
 use crate::error::{Result, ShoveError};
 use crate::routing::shutdown_drain_timeout;

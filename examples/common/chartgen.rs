@@ -344,6 +344,18 @@ pub const KNOWN_FLOWS: &[&str] = &[
 /// The backend key whose numbers measure shove itself with the broker removed.
 pub const IN_PROCESS_BACKEND: &str = "inmemory";
 
+/// The backends that write no drain row by design, mirroring the harness's
+/// `HarnessConfig::without_drain`: their broker keeps nothing for a consumer
+/// that is not yet listening, so a corpus published before the consumers
+/// start is never delivered and the consume flows run only the offered-load
+/// ladder. Their consume cells are captioned as such on the throughput
+/// charts, and their rungs feed the dispatch-latency chart like any other.
+pub const DRAINLESS_BACKENDS: &[&str] = &["nats-core"];
+
+fn is_drainless(run: &BackendRun) -> bool {
+    DRAINLESS_BACKENDS.contains(&run.backend.as_str())
+}
+
 /// The flows that construct no consumer — the only rows that may carry
 /// [`COST_NO_HANDLER`], and the only rows that may not carry anything else.
 pub const PUBLISH_FLOWS: &[&str] = &["publish_single", "publish_batch"];
@@ -2113,16 +2125,15 @@ const BACKEND_SLOTS: &[(&str, usize)] = &[
     ("rabbitmq", 3),
     ("redis", 4),
     ("sqs", 5),
+    ("nats-core", 6),
 ];
 
 /// Assign a palette slot to every backend that a line family will draw or
 /// name. Known backends take their fixed slot; a backend this file predates
-/// takes one of the two remaining slots (7 then 8, in `BTreeMap` order —
-/// stable within a document, though not across documents whose *other*
-/// unknowns differ). More than two unknowns is a loud error: the palette has
-/// eight validated hues and a ninth series color would have to be invented,
-/// which is exactly the improvised-hue failure the fixed map exists to
-/// prevent. The durable fix for a real new backend is a slot in
+/// takes the one remaining slot. More than one unknown is a loud error: the
+/// palette has eight validated hues and a ninth series color would have to be
+/// invented, which is exactly the improvised-hue failure the fixed map exists
+/// to prevent. The durable fix for a real new backend is a slot in
 /// [`BACKEND_SLOTS`], not a bigger escape hatch.
 fn backend_slots<'a, I>(backends: I) -> Result<BTreeMap<&'a str, usize>, ChartError>
 where
@@ -2137,8 +2148,8 @@ where
                 if next_overflow >= 8 {
                     return Err(ChartError::Render(format!(
                         "backend `{backend}` has no palette slot: the fixed map knows \
-                         {} backends and only two unknowns fit the remaining validated \
-                         hues — add the backend to BACKEND_SLOTS",
+                         {} backends and only one unknown fits the remaining validated \
+                         hue — add the backend to BACKEND_SLOTS",
                         BACKEND_SLOTS.len()
                     )));
                 }
@@ -2216,6 +2227,9 @@ enum WithheldKind {
     /// The cell has offered-load rungs and no drain row: a rung's window
     /// contains the harness's own producer, so none of them is a ceiling.
     RungsOnly,
+    /// [`RungsOnly`](Self::RungsOnly) on a [`DRAINLESS_BACKENDS`] backend,
+    /// where the missing drain row is the design rather than a lost cell.
+    Drainless,
     /// The harness ran the cell and recorded a failure for it.
     Failed,
     /// No row and no recorded failure for this category — a gap, not a
@@ -2246,6 +2260,7 @@ impl WithheldKind {
                  so it is not a ceiling; no drain row)"
                     .to_string()
             }
+            Self::Drainless => drainless_text().to_string(),
             Self::Failed => failed_text().to_string(),
             Self::Gap => gap_text().to_string(),
         }
@@ -2791,6 +2806,13 @@ fn withheld_by_host_text() -> &'static str {
      comparability marker in the results document), so it is not published"
 }
 
+/// The shared caption for a consume cell of a [`DRAINLESS_BACKENDS`] backend:
+/// measured on the ladder, and never drained by design.
+fn drainless_text() -> &'static str {
+    "offered-load rungs only, by design: the broker keeps nothing for a consumer not yet \
+     listening, so no drain runs; the rungs are in the dispatch-latency chart"
+}
+
 /// The shared caption for a cell the harness ran and could not measure.
 fn failed_text() -> &'static str {
     "failed to run — absent, not zero; see failures[] in the results document"
@@ -2877,16 +2899,25 @@ where
         .into_iter()
         .map(|(failed, backends)| {
             // Every word here is spent against a caption line the tightest
-            // family has one to spare of: naming the six backends and the
-            // count is what the reader cannot reconstruct, and "see
-            // failures[]" already says where — the provenance line under it
-            // names the document.
-            format!(
-                "{}: {failed} cell{} in this slice failed to run — absent, \
-                 not zero; see failures[]",
-                backends.join(", "),
-                if failed == 1 { "" } else { "s" },
-            )
+            // family has one to spare of: naming the backends and the count
+            // is what the reader cannot reconstruct, and "see failures[]"
+            // already says where — the provenance line under it names the
+            // document. Past six backends the full set no longer fits one
+            // line with "to run", so that list drops it.
+            let names = backends.join(", ");
+            let plural = if failed == 1 { "" } else { "s" };
+            let full = format!(
+                "{names}: {failed} cell{plural} in this slice failed to run — absent, \
+                 not zero; see failures[]"
+            );
+            if full.chars().count() <= NOTE_WRAP {
+                full
+            } else {
+                format!(
+                    "{names}: {failed} cell{plural} in this slice failed — absent, not zero; \
+                     see failures[]"
+                )
+            }
         })
         .collect()
 }
@@ -3339,6 +3370,8 @@ where
                         // a setup-bound window would name a cause the
                         // document does not claim.
                         WithheldKind::HostFloor
+                    } else if rows.is_empty() && !all_rows.is_empty() && is_drainless(run) {
+                        WithheldKind::Drainless
                     } else if rows.is_empty() && !all_rows.is_empty() {
                         WithheldKind::RungsOnly
                     } else if rows.iter().any(|r| r.is_setup_bound()) {
@@ -3664,6 +3697,12 @@ fn line_chart(
                     .all(|w| matches!(w.kind, WithheldKind::Failed | WithheldKind::DrainFailed))
                 {
                     format!("{backend} (failed)")
+                } else if withheld
+                    .iter()
+                    .filter(|w| w.kind != WithheldKind::Gap)
+                    .all(|w| w.kind == WithheldKind::Drainless)
+                {
+                    format!("{backend} (no drain)")
                 } else {
                     format!("{backend} (withheld)")
                 }
@@ -4566,6 +4605,13 @@ fn render_parallel_vs_sequenced(
                         .filter(in_mode)
                         .any(|r| r.is_framework() || r.is_setup_bound());
                     let measured_sleeping = run.results.iter().any(|r| in_mode(&r));
+                    let drainless_rungs = is_drainless(run)
+                        && run.results.iter().any(|r| {
+                            r.mode == *mode
+                                && CONSUME_FLOWS.contains(&canonical_flow(&r.flow))
+                                && r.payload_bytes == payload
+                                && r.load.is_some()
+                        });
                     // `results[]` does not hold these at all, so without their
                     // own arm a mode measured only in the affected cells
                     // would be captioned as a gap — the omission this file's
@@ -4587,6 +4633,8 @@ fn render_parallel_vs_sequenced(
                     });
                     let text = if measured_short {
                         short_window_text()
+                    } else if drainless_rungs {
+                        drainless_text().to_string()
                     } else if withheld_by_host {
                         withheld_by_host_text().to_string()
                     } else if measured_sleeping {
