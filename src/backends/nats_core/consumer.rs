@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,6 +8,7 @@ use async_nats::{HeaderMap, Message};
 use futures_util::StreamExt;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::backend::{ConsumerImpl, ConsumerOptionsInner};
@@ -21,11 +23,12 @@ use crate::handler::MessageHandler;
 use crate::metadata::{DeadMessageMetadata, MessageMetadata};
 use crate::metrics::{self, FailReason, PendingDiscard};
 use crate::outcome::Outcome;
-use crate::routing::{RetryDecision, decide_retry, hold_delay};
+use crate::routing::{RetryDecision, decide_retry, hold_delay, shutdown_drain_timeout};
 use crate::topic::{SequencedTopic, Topic};
 use crate::topology::QueueTopology;
 
 use super::client::NatsCoreClient;
+use super::guards::{DiscardGuard, DrainingSubscriber};
 use super::publisher::PUBLISH_FLUSH_TIMEOUT;
 use super::topology::validate_core_topology;
 
@@ -38,14 +41,25 @@ use super::topology::validate_core_topology;
 /// keeping its processing slot for the whole hold, and is lost if the process
 /// stops first. A terminal outcome publishes a dead letter to the topic's DLQ
 /// subject, with no confirmation, or drops the message when there is none.
+///
+/// Shutdown unsubscribes, flushes the client and waits for the messages in
+/// flight, all within the shutdown drain timeout: the handler timeout plus
+/// 5 s. A message still buffered or held for a `Retry` or `Defer` then, or
+/// still in a handler at the deadline, is dropped and counted as discarded
+/// under `reason="timeout"`, including when the consumer task is aborted.
 #[derive(Clone)]
 pub struct NatsCoreConsumer {
     client: NatsCoreClient,
+    /// How long a dead letter's flush waits for the server's confirmation.
+    pub(crate) dlq_flush_timeout: Duration,
 }
 
 impl NatsCoreConsumer {
     pub fn new(client: NatsCoreClient) -> Self {
-        Self { client }
+        Self {
+            client,
+            dlq_flush_timeout: PUBLISH_FLUSH_TIMEOUT,
+        }
     }
 
     pub(crate) async fn run_with_inner<T, H>(
@@ -62,7 +76,7 @@ impl NatsCoreConsumer {
         let queue = topology.queue();
         check_entry(topology, &options, "NatsCoreConsumer::run")?;
 
-        let mut subscriber = self
+        let subscriber = self
             .client
             .inner()
             .queue_subscribe(queue.to_string(), queue.to_string())
@@ -70,11 +84,20 @@ impl NatsCoreConsumer {
             .map_err(|e| {
                 ShoveError::Connection(format!("failed to subscribe to '{queue}': {e}"))
             })?;
+        let topic: Arc<str> = Arc::from(queue);
+        let group = options.consumer_group.clone();
+        let mut subscriber = DrainingSubscriber::new(
+            subscriber,
+            Arc::clone(&topic),
+            group.clone(),
+            self.client.subscription_capacity(),
+        );
 
         // Zero is lowered to one, as `ConsumerOptions::with_prefetch_count` documents.
         let prefetch = options.prefetch_count.max(1);
         let slots = Arc::new(Semaphore::new(usize::from(prefetch)));
         let shutdown = options.shutdown.clone();
+        let drain_timeout = shutdown_drain_timeout(options.handler_timeout);
         tracing::info!(
             queue,
             prefetch_count = prefetch,
@@ -83,6 +106,7 @@ impl NatsCoreConsumer {
         );
         let worker = Arc::new(Worker::<T, H> {
             client: self.client.clone(),
+            dlq_flush_timeout: self.dlq_flush_timeout,
             topology,
             handler,
             ctx,
@@ -110,19 +134,54 @@ impl NatsCoreConsumer {
             let Some(msg) = next else {
                 break self.subscription_ended(queue);
             };
-            tasks.spawn(Arc::clone(&worker).process(msg, slot));
+            let guard = DiscardGuard::new(Arc::clone(&topic), group.clone(), FailReason::Timeout);
+            tasks.spawn(Arc::clone(&worker).process(msg, slot, guard));
             while let Some(done) = tasks.try_join_next() {
                 log_task_end(done, queue);
             }
         };
 
-        if let Err(e) = subscriber.unsubscribe().await {
-            tracing::debug!(error = %e, queue, "unsubscribe after the consumer stopped failed");
-        }
-        while let Some(done) = tasks.join_next().await {
-            log_task_end(done, queue);
-        }
+        self.shut_down(subscriber, tasks, drain_timeout, queue)
+            .await;
         result
+    }
+
+    /// Unsubscribes, flushes and waits for the messages in flight, every step
+    /// within one `drain_timeout` deadline. Whatever is still held when a
+    /// step runs out of time is dropped and counted by its guard.
+    async fn shut_down(
+        &self,
+        mut subscriber: DrainingSubscriber,
+        mut tasks: JoinSet<()>,
+        drain_timeout: Duration,
+        queue: &str,
+    ) {
+        let deadline = Instant::now().checked_add(drain_timeout);
+        match before(deadline, subscriber.unsubscribe()).await {
+            Some(Ok(())) => {}
+            Some(Err(e)) => tracing::debug!(error = %e, queue, "unsubscribe at shutdown failed"),
+            None => tracing::warn!(queue, "unsubscribe at shutdown timed out"),
+        }
+        match before(deadline, self.client.inner().flush()).await {
+            Some(Ok(())) => {}
+            Some(Err(e)) => tracing::debug!(error = %e, queue, "flush at shutdown failed"),
+            None => tracing::warn!(queue, "flush at shutdown timed out"),
+        }
+        let joined = before(deadline, async {
+            while let Some(done) = tasks.join_next().await {
+                log_task_end(done, queue);
+            }
+        })
+        .await;
+        if joined.is_none() {
+            tracing::warn!(
+                queue,
+                in_flight = tasks.len(),
+                ?drain_timeout,
+                "messages still in flight at the shutdown deadline, dropping them"
+            );
+            tasks.abort_all();
+        }
     }
 
     /// Consumes the topic's DLQ subject live, with the default consumer
@@ -233,6 +292,15 @@ impl NatsCoreConsumer {
     }
 }
 
+/// Runs `fut` until `deadline`: `None` when it ran out of time. No deadline,
+/// for a drain timeout past the clock's range, waits for as long as it takes.
+async fn before<F: Future>(deadline: Option<Instant>, fut: F) -> Option<F::Output> {
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, fut).await.ok(),
+        None => Some(fut.await),
+    }
+}
+
 fn log_task_end(done: std::result::Result<(), tokio::task::JoinError>, queue: &str) {
     if let Err(e) = done {
         tracing::error!(error = %e, queue, "a message task ended abnormally");
@@ -280,6 +348,7 @@ enum Routed {
 
 struct Worker<T: Topic, H: MessageHandler<T>> {
     client: NatsCoreClient,
+    dlq_flush_timeout: Duration,
     topology: &'static QueueTopology,
     handler: H,
     ctx: H::Context,
@@ -293,8 +362,14 @@ impl<T: Topic, H: MessageHandler<T>> Worker<T, H> {
     }
 
     /// Handles one delivered message to the end, holding `_slot` throughout,
-    /// in-process retries and defers included.
-    async fn process(self: Arc<Self>, mut msg: Message, _slot: OwnedSemaphorePermit) {
+    /// in-process retries and defers included. `guard` counts the message as
+    /// discarded unless it is settled.
+    async fn process(
+        self: Arc<Self>,
+        mut msg: Message,
+        _slot: OwnedSemaphorePermit,
+        mut guard: DiscardGuard,
+    ) {
         let queue = self.topology.queue();
         metrics::record_message_size(queue, self.group(), msg.payload.len());
 
@@ -303,7 +378,7 @@ impl<T: Topic, H: MessageHandler<T>> Worker<T, H> {
             .validate_payload_message_size(msg.payload.len())
         {
             tracing::warn!(error = %e, queue, "oversized message, dead-lettering");
-            self.settle_unhandled(&msg, &e.to_string(), FailReason::Oversize)
+            self.settle_unhandled(&msg, &e.to_string(), FailReason::Oversize, &mut guard)
                 .await;
             return;
         }
@@ -316,8 +391,13 @@ impl<T: Topic, H: MessageHandler<T>> Worker<T, H> {
                 Ok(payload) => payload,
                 Err(e) => {
                     tracing::error!(error = %e, queue, "failed to deserialize message, dead-lettering");
-                    self.settle_unhandled(&msg, "deserialization_error", FailReason::Deserialize)
-                        .await;
+                    self.settle_unhandled(
+                        &msg,
+                        "deserialization_error",
+                        FailReason::Deserialize,
+                        &mut guard,
+                    )
+                    .await;
                     return;
                 }
             };
@@ -331,7 +411,7 @@ impl<T: Topic, H: MessageHandler<T>> Worker<T, H> {
             )
             .await;
             match self
-                .route_outcome(&mut msg, outcome, &mut retry_count)
+                .route_outcome(&mut msg, outcome, &mut retry_count, &mut guard)
                 .await
             {
                 Routed::Done => return,
@@ -341,7 +421,13 @@ impl<T: Topic, H: MessageHandler<T>> Worker<T, H> {
     }
 
     /// Dead-letters, or drops, a message the handler never saw.
-    async fn settle_unhandled(&self, msg: &Message, reason: &str, fail: FailReason) {
+    async fn settle_unhandled(
+        &self,
+        msg: &Message,
+        reason: &str,
+        fail: FailReason,
+        guard: &mut DiscardGuard,
+    ) {
         let topology = self.topology;
         let pending = metrics::record_terminal(
             topology.queue(),
@@ -349,21 +435,26 @@ impl<T: Topic, H: MessageHandler<T>> Worker<T, H> {
             fail,
             topology.dlq().is_some(),
         );
-        dead_letter(&self.client, topology, msg, reason, pending).await;
+        self.dead_letter(msg, reason, pending, guard).await;
     }
 
     /// Settles `msg` by `outcome`. A `Retry` or `Defer` holds the message
     /// here for its delay and asks for another call; a `Retry` also counts
-    /// one more retry, in `retry_count` and in the message's header.
+    /// one more retry, in `retry_count` and in the message's header. A hold
+    /// cut short by shutdown leaves `guard` armed, so the message counts.
     async fn route_outcome(
         &self,
         msg: &mut Message,
         outcome: Outcome,
         retry_count: &mut u32,
+        guard: &mut DiscardGuard,
     ) -> Routed {
         let topology = self.topology;
         match decide_retry(&outcome, *retry_count, self.options.max_retries) {
-            RetryDecision::Ack => Routed::Done,
+            RetryDecision::Ack => {
+                guard.disarm();
+                Routed::Done
+            }
             RetryDecision::Dlq { reason } => {
                 let fail = if reason == "rejected" {
                     tracing::warn!(
@@ -382,7 +473,7 @@ impl<T: Topic, H: MessageHandler<T>> Worker<T, H> {
                     fail,
                     topology.dlq().is_some(),
                 );
-                dead_letter(&self.client, topology, msg, reason, pending).await;
+                self.dead_letter(msg, reason, pending, guard).await;
                 Routed::Done
             }
             RetryDecision::Hold { increment } => {
@@ -401,6 +492,56 @@ impl<T: Topic, H: MessageHandler<T>> Worker<T, H> {
         }
     }
 
+    /// Publishes `msg` to the topology's DLQ subject with its headers and the
+    /// death headers, and settles `pending` and `guard`. Core NATS keeps no
+    /// original, so a copy refused before it was enqueued is a loss,
+    /// `confirm_lost`. An enqueued copy may still reach the DLQ, so it
+    /// `survived` whatever the flush that follows reports. With no DLQ the
+    /// message is dropped and `pending` confirmed.
+    async fn dead_letter(
+        &self,
+        msg: &Message,
+        reason: &str,
+        pending: PendingDiscard,
+        guard: &mut DiscardGuard,
+    ) {
+        let queue = self.topology.queue();
+        let Some(dlq) = self.topology.dlq() else {
+            tracing::warn!(queue, reason, "no DLQ configured, message discarded");
+            pending.confirm();
+            guard.disarm();
+            return;
+        };
+        let headers = match dead_letter_headers(queue, msg, reason) {
+            Ok(headers) => headers,
+            Err(e) => {
+                tracing::error!(error = %e, queue, dlq, "cannot build the dead letter, message lost");
+                pending.confirm_lost();
+                guard.disarm();
+                return;
+            }
+        };
+        let inner = self.client.inner();
+        if let Err(e) = inner
+            .publish_with_headers(dlq.to_string(), headers, msg.payload.clone())
+            .await
+        {
+            tracing::error!(error = %e, kind = ?e.kind(), queue, dlq, "dead letter refused, message lost");
+            pending.confirm_lost();
+            guard.disarm();
+            return;
+        }
+        pending.survived();
+        guard.disarm();
+        match tokio::time::timeout(self.dlq_flush_timeout, inner.flush()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, queue, dlq, "dead letter unconfirmed, flush failed")
+            }
+            Err(_) => tracing::warn!(queue, dlq, "dead letter unconfirmed, flush timed out"),
+        }
+    }
+
     /// Waits out `delay`. `false` when shutdown fired first.
     async fn hold(&self, delay: Duration) -> bool {
         let shutdown: &CancellationToken = &self.options.shutdown;
@@ -412,52 +553,6 @@ impl<T: Topic, H: MessageHandler<T>> Worker<T, H> {
             }
             _ = tokio::time::sleep(delay) => true,
         }
-    }
-}
-
-/// Publishes `msg` to the topology's DLQ subject with its headers and the
-/// death headers, and settles `pending`. Core NATS keeps no original, so a
-/// copy refused before it was enqueued is a loss, `confirm_lost`. An enqueued
-/// copy may still reach the DLQ, so it `survived` whatever the flush that
-/// follows reports. With no DLQ the message is dropped and `pending`
-/// confirmed.
-async fn dead_letter(
-    client: &NatsCoreClient,
-    topology: &QueueTopology,
-    msg: &Message,
-    reason: &str,
-    pending: PendingDiscard,
-) {
-    let queue = topology.queue();
-    let Some(dlq) = topology.dlq() else {
-        tracing::warn!(queue, reason, "no DLQ configured, message discarded");
-        pending.confirm();
-        return;
-    };
-    let headers = match dead_letter_headers(queue, msg, reason) {
-        Ok(headers) => headers,
-        Err(e) => {
-            tracing::error!(error = %e, queue, dlq, "cannot build the dead letter, message lost");
-            pending.confirm_lost();
-            return;
-        }
-    };
-    let inner = client.inner();
-    if let Err(e) = inner
-        .publish_with_headers(dlq.to_string(), headers, msg.payload.clone())
-        .await
-    {
-        tracing::error!(error = %e, kind = ?e.kind(), queue, dlq, "dead letter refused, message lost");
-        pending.confirm_lost();
-        return;
-    }
-    pending.survived();
-    match tokio::time::timeout(PUBLISH_FLUSH_TIMEOUT, inner.flush()).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            tracing::warn!(error = %e, queue, dlq, "dead letter unconfirmed, flush failed")
-        }
-        Err(_) => tracing::warn!(queue, dlq, "dead letter unconfirmed, flush timed out"),
     }
 }
 
@@ -592,16 +687,20 @@ mod tests {
     };
     use crate::backends::nats_core::NatsCorePublisher;
     use crate::backends::nats_core::test_support::{
-        QUIET, TIMEOUT, assert_nothing_more, connect, next, start_server, subscribe,
+        QUIET, TIMEOUT, assert_nothing_more, connect, connect_with_capacity, next, start_server,
+        subscribe, wait_disconnected,
     };
     use crate::codec::RawBytesCodec;
     use crate::metadata::{DeadMessageMetadata, MessageMetadata};
     use crate::outcome::Outcome;
+    use crate::routing::shutdown_drain_timeout;
     use crate::topology::{SequenceFailure, TopologyBuilder};
     use crate::{define_sequenced_topic, define_topic};
 
     const PROBE: &[u8] = b"probe";
     const FAST_HOLD: Duration = Duration::from_millis(50);
+    /// A handler timeout that keeps the shutdown drain timeout short.
+    const SHORT_HANDLER_TIMEOUT: Duration = Duration::from_secs(1);
 
     define_topic!(
         AckTopic,
@@ -665,7 +764,6 @@ mod tests {
         Panic,
         Hang,
         /// Waits for a permit on the gate, then returns the outcome.
-        #[cfg_attr(not(feature = "metrics"), allow(dead_code))]
         Gated(Arc<Semaphore>, Outcome),
     }
 
@@ -695,6 +793,12 @@ mod tests {
 
         fn always(outcome: Outcome) -> Self {
             Self::new(move |_, _| Act::Return(outcome.clone()))
+        }
+
+        /// Every call waits for a permit on `gate`, then returns `outcome`.
+        fn gated(gate: &Arc<Semaphore>, outcome: Outcome) -> Self {
+            let gate = Arc::clone(gate);
+            Self::new(move |_, _| Act::Gated(Arc::clone(&gate), outcome.clone()))
         }
 
         fn calls(&self) -> Vec<(Vec<u8>, MessageMetadata)> {
@@ -757,7 +861,14 @@ mod tests {
         handler: Probe,
         options: ConsumerOptionsInner,
     ) -> JoinHandle<Result<()>> {
-        let consumer = NatsCoreConsumer::new(client.clone());
+        spawn_consumer::<T>(NatsCoreConsumer::new(client.clone()), handler, options)
+    }
+
+    fn spawn_consumer<T: Topic<Message = Vec<u8>>>(
+        consumer: NatsCoreConsumer,
+        handler: Probe,
+        options: ConsumerOptionsInner,
+    ) -> JoinHandle<Result<()>> {
         tokio::spawn(
             async move { ConsumerImpl::run::<T, Probe>(&consumer, handler, (), options).await },
         )
@@ -793,6 +904,55 @@ mod tests {
             publish_raw(raw, subject, PROBE).await;
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// Publishes `count` messages to `subject`, flushing once at the end.
+    async fn publish_many(raw: &async_nats::Client, subject: &str, count: usize) {
+        for i in 0..count {
+            raw.publish(subject.to_string(), format!("m{i}").into())
+                .await
+                .expect("raw publish");
+        }
+        raw.flush().await.expect("raw flush");
+    }
+
+    /// Spawns a publisher that keeps publishing to `subject` until `stop` is
+    /// set, and returns how many publishes the client accepted.
+    fn spawn_publisher(
+        raw: async_nats::Client,
+        subject: &'static str,
+        stop: Arc<AtomicBool>,
+    ) -> JoinHandle<u64> {
+        tokio::spawn(async move {
+            let mut published = 0u64;
+            while !stop.load(Ordering::Acquire) {
+                if raw.publish(subject, "load".into()).await.is_err() {
+                    break;
+                }
+                published += 1;
+                if published.is_multiple_of(64) {
+                    tokio::task::yield_now().await;
+                }
+            }
+            published
+        })
+    }
+
+    /// Messages the client has received from the server so far.
+    fn received(client: &NatsCoreClient) -> u64 {
+        client
+            .inner()
+            .statistics()
+            .in_messages
+            .load(Ordering::Relaxed)
+    }
+
+    /// Waits until `client` has received `count` messages beyond `before`.
+    async fn wait_received(client: &NatsCoreClient, before: u64, count: u64) {
+        wait_until("the client receives every message", || {
+            received(client) >= before + count
+        })
+        .await;
     }
 
     async fn wait_until(what: &str, done: impl Fn() -> bool) {
@@ -1223,36 +1383,340 @@ mod tests {
         assert!(no_interest(&raw, "core-con-dlq-dlq").await);
     }
 
+    #[tokio::test]
+    async fn graceful_shutdown_completes_while_the_server_is_down() {
+        let server = start_server().await;
+        let client = connect(&server.url).await;
+        let (raw, _) = subscribe(&server.url, "unused").await;
+        let gate = Arc::new(Semaphore::new(0));
+        let handler = Probe::gated(&gate, Outcome::Ack);
+        let (mut opts, token) = options();
+        opts.handler_timeout = Some(SHORT_HANDLER_TIMEOUT);
+        let drain = shutdown_drain_timeout(opts.handler_timeout);
+        let run = spawn_run::<AckTopic>(&client, handler.clone(), opts);
+        wait_ready(&raw, "core-con-ack", &[&handler]).await;
+        publish_many(&raw, "core-con-ack", 50).await;
+        wait_until("every slot holds a message", || handler.call_count() >= 10).await;
+
+        server.container.stop().await.expect("stop the server");
+        wait_disconnected(&client).await;
+        token.cancel();
+        tokio::time::timeout(drain + Duration::from_secs(1), run)
+            .await
+            .expect("shutdown returns within the drain timeout")
+            .expect("the consumer task does not panic")
+            .expect("the consumer stops cleanly");
+    }
+
+    #[tokio::test]
+    async fn shutdown_with_a_large_capacity_and_active_publishers_meets_the_deadline() {
+        let server = start_server().await;
+        let client = connect_with_capacity(&server.url, 1_000_000).await;
+        let (raw, _) = subscribe(&server.url, "unused").await;
+        let gate = Arc::new(Semaphore::new(0));
+        let handler = Probe::gated(&gate, Outcome::Ack);
+        let (mut opts, token) = options();
+        opts.handler_timeout = Some(SHORT_HANDLER_TIMEOUT);
+        let drain = shutdown_drain_timeout(opts.handler_timeout);
+        let run = spawn_run::<AckTopic>(&client, handler.clone(), opts);
+        wait_ready(&raw, "core-con-ack", &[&handler]).await;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let publisher = spawn_publisher(raw.clone(), "core-con-ack", Arc::clone(&stop));
+        let before = received(&client);
+        wait_received(&client, before, 10_000).await;
+        token.cancel();
+        tokio::time::timeout(drain + Duration::from_secs(1), run)
+            .await
+            .expect("shutdown returns within the drain timeout")
+            .expect("the consumer task does not panic")
+            .expect("the consumer stops cleanly");
+        stop.store(true, Ordering::Release);
+        publisher.await.expect("the publisher does not panic");
+    }
+
     #[cfg(feature = "metrics")]
     mod discards {
+        use std::collections::HashMap;
+
+        use metrics_util::CompositeKey;
         use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 
         use super::*;
 
-        fn install() -> Snapshotter {
+        /// Counter totals across reads: the debugging recorder resets a
+        /// counter each time a snapshot reads it.
+        struct Totals {
+            snapshotter: Snapshotter,
+            seen: Mutex<HashMap<CompositeKey, u64>>,
+        }
+
+        fn install() -> Totals {
             let recorder = DebuggingRecorder::new();
             let snapshotter = recorder.snapshotter();
             recorder.install().expect("install debugging recorder");
-            snapshotter
+            Totals {
+                snapshotter,
+                seen: Mutex::default(),
+            }
+        }
+
+        /// The sum of every `name` counter series whose labels include `labels`.
+        fn counter(totals: &Totals, name: &str, labels: &[(&str, &str)]) -> u64 {
+            let mut seen = totals.seen.lock().unwrap();
+            for (key, .., value) in totals.snapshotter.snapshot().into_vec() {
+                if let DebugValue::Counter(n) = value {
+                    *seen.entry(key).or_default() += n;
+                }
+            }
+            seen.iter()
+                .filter(|(key, _)| {
+                    let key = key.key();
+                    key.name() == name
+                        && labels
+                            .iter()
+                            .all(|(k, v)| key.labels().any(|l| l.key() == *k && l.value() == *v))
+                })
+                .map(|(_, n)| n)
+                .sum()
         }
 
         /// The sum of every `shove_messages_discarded_total` series.
-        fn discarded(snapshotter: &Snapshotter) -> u64 {
-            snapshotter
-                .snapshot()
-                .into_vec()
-                .into_iter()
-                .filter(|(key, ..)| key.key().name() == "shove_messages_discarded_total")
-                .map(|(.., value)| match value {
-                    DebugValue::Counter(n) => n,
-                    other => panic!("not a counter: {other:?}"),
-                })
-                .sum()
+        fn discarded(totals: &Totals) -> u64 {
+            counter(totals, "shove_messages_discarded_total", &[])
+        }
+
+        /// Slow-consumer drops, all counted under the `unknown` topic.
+        fn slow_consumer_drops(totals: &Totals) -> u64 {
+            counter(
+                totals,
+                "shove_messages_discarded_total",
+                &[("topic", "unknown"), ("reason", "slow_consumer")],
+            )
+        }
+
+        const PREFILL: usize = 300;
+        /// More permits than any test's handler calls, so no call stays blocked.
+        const RELEASE: usize = 1_000;
+
+        /// Starts a gated consumer on `AckTopic`, fills every processing slot
+        /// and leaves the rest of `PREFILL` messages in the subscription buffer.
+        async fn prefilled(
+            url: &str,
+        ) -> (
+            NatsCoreClient,
+            Arc<Semaphore>,
+            CancellationToken,
+            JoinHandle<Result<()>>,
+        ) {
+            let client = connect(url).await;
+            let (raw, _) = subscribe(url, "unused").await;
+            let gate = Arc::new(Semaphore::new(0));
+            let handler = Probe::gated(&gate, Outcome::Ack);
+            let (opts, token) = options();
+            let run = spawn_run::<AckTopic>(&client, handler.clone(), opts);
+            wait_ready(&raw, "core-con-ack", &[&handler]).await;
+            tokio::time::sleep(QUIET).await;
+
+            let before = received(&client);
+            publish_many(&raw, "core-con-ack", PREFILL).await;
+            wait_received(&client, before, PREFILL as u64).await;
+            wait_until("every slot holds a message", || handler.call_count() >= 10).await;
+            (client, gate, token, run)
+        }
+
+        #[tokio::test]
+        async fn graceful_shutdown_counts_held_and_buffered_messages_exactly() {
+            let totals = install();
+            let server = start_server().await;
+            let (_client, gate, token, run) = prefilled(&server.url).await;
+
+            token.cancel();
+            gate.add_permits(RELEASE);
+            tokio::time::timeout(TIMEOUT, run)
+                .await
+                .expect("the consumer stops in time")
+                .expect("the consumer task does not panic")
+                .expect("the consumer stops cleanly");
+
+            let completed = RELEASE - gate.available_permits();
+            assert_eq!(discarded(&totals), (PREFILL - completed) as u64);
+        }
+
+        #[tokio::test]
+        async fn forced_abort_counts_buffered_messages() {
+            let totals = install();
+            let server = start_server().await;
+            let (_client, _gate, _token, run) = prefilled(&server.url).await;
+
+            run.abort();
+            let ended = tokio::time::timeout(TIMEOUT, run)
+                .await
+                .expect("the abort completes in time");
+            assert!(ended.expect_err("the task was aborted").is_cancelled());
+
+            // The gate never opened, so no handler completed.
+            let expected = PREFILL as u64;
+            wait_until("every held and buffered message is counted", || {
+                discarded(&totals) >= expected
+            })
+            .await;
+            tokio::time::sleep(QUIET).await;
+            assert_eq!(discarded(&totals), expected);
+        }
+
+        #[tokio::test]
+        async fn forced_abort_with_active_publishers_terminates() {
+            let totals = install();
+            let server = start_server().await;
+            let client = connect(&server.url).await;
+            let (raw, _) = subscribe(&server.url, "unused").await;
+            let handler = Probe::always(Outcome::Ack);
+            let (opts, _token) = options();
+            let run = spawn_run::<AckTopic>(&client, handler.clone(), opts);
+            wait_ready(&raw, "core-con-ack", &[&handler]).await;
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let publisher = spawn_publisher(raw.clone(), "core-con-ack", Arc::clone(&stop));
+            wait_until("the consumer handles the load", || {
+                handler.call_count() >= 1_000
+            })
+            .await;
+
+            run.abort();
+            let ended = tokio::time::timeout(Duration::from_secs(2), run)
+                .await
+                .expect("the abort and the subscription drop complete within 2 s");
+            assert!(ended.expect_err("the task was aborted").is_cancelled());
+            stop.store(true, Ordering::Release);
+            let published = publisher.await.expect("the publisher does not panic");
+            tokio::time::sleep(QUIET).await;
+
+            let completed = handler.call_count() as u64;
+            assert!(
+                discarded(&totals) <= published - completed,
+                "discarded {} of {published} published, {completed} completed",
+                discarded(&totals)
+            );
+        }
+
+        #[tokio::test]
+        async fn retry_side_effect_drops_unrelated_messages_as_slow_consumer() {
+            let totals = install();
+            let server = start_server().await;
+            let client = connect_with_capacity(&server.url, 16).await;
+            let (raw, _) = subscribe(&server.url, "unused").await;
+            let handler = Probe::always(Outcome::Defer);
+            let (mut opts, token) = options();
+            opts.prefetch_count = 1;
+            opts.handler_timeout = Some(SHORT_HANDLER_TIMEOUT);
+            let drain = shutdown_drain_timeout(opts.handler_timeout);
+            let run = spawn_run::<RetryTopic>(&client, handler.clone(), opts);
+            wait_ready(&raw, "core-con-retry", &[&handler]).await;
+
+            publish_many(&raw, "core-con-retry", 1_000).await;
+            wait_until("slow-consumer drops are counted", || {
+                slow_consumer_drops(&totals) > 0
+            })
+            .await;
+
+            token.cancel();
+            tokio::time::timeout(drain + Duration::from_secs(1), run)
+                .await
+                .expect("shutdown returns within the drain timeout")
+                .expect("the consumer task does not panic")
+                .expect("the consumer stops cleanly");
+        }
+
+        #[tokio::test]
+        async fn slow_consumer_drops_are_counted_under_the_unknown_topic() {
+            let totals = install();
+            let server = start_server().await;
+            let client = connect_with_capacity(&server.url, 16).await;
+            let (raw, _) = subscribe(&server.url, "unused").await;
+            let gate = Arc::new(Semaphore::new(0));
+            let handler = Probe::gated(&gate, Outcome::Ack);
+            let (mut opts, token) = options();
+            opts.prefetch_count = 1;
+            let run = spawn_run::<AckTopic>(&client, handler.clone(), opts);
+            wait_ready(&raw, "core-con-ack", &[&handler]).await;
+            tokio::time::sleep(QUIET).await;
+
+            let published = 500u64;
+            publish_many(&raw, "core-con-ack", published as usize).await;
+            wait_until("slow-consumer drops are counted", || {
+                slow_consumer_drops(&totals) > 0
+            })
+            .await;
+            tokio::time::sleep(QUIET).await;
+
+            let handled = handler.call_count() as u64;
+            let drops = slow_consumer_drops(&totals);
+            assert!(drops > 0);
+            assert!(
+                drops <= published - handled,
+                "{drops} slow-consumer drops of {published} published, {handled} handled"
+            );
+            token.cancel();
+            gate.add_permits(RELEASE);
+            tokio::time::timeout(TIMEOUT, run)
+                .await
+                .expect("the consumer stops in time")
+                .expect("the consumer task does not panic")
+                .expect("the consumer stops cleanly");
+        }
+
+        #[tokio::test]
+        async fn dlq_enqueued_then_flush_fails_counts_no_discard() {
+            let totals = install();
+            let server = start_server().await;
+            let client = connect(&server.url).await;
+            let (raw, _) = subscribe(&server.url, "unused").await;
+            let gate = Arc::new(Semaphore::new(0));
+            let handler = Probe::gated(&gate, Outcome::Reject);
+            let (mut opts, _token) = options();
+            opts.handler_timeout = None;
+            let mut consumer = NatsCoreConsumer::new(client.clone());
+            consumer.dlq_flush_timeout = Duration::from_secs(1);
+            let flush_timeout = consumer.dlq_flush_timeout;
+            let run = spawn_consumer::<DlqTopic>(consumer, handler.clone(), opts);
+            wait_ready(&raw, "core-con-dlq", &[&handler]).await;
+
+            publish_raw(&raw, "core-con-dlq", b"dead").await;
+            wait_until("the handler holds the message", || {
+                handler.call_count() >= 1
+            })
+            .await;
+            server.container.stop().await.expect("stop the server");
+            wait_disconnected(&client).await;
+            gate.add_permits(1);
+            wait_until("the reject is recorded", || {
+                counter(
+                    &totals,
+                    "shove_messages_failed_total",
+                    &[("reason", "rejected")],
+                ) == 1
+            })
+            .await;
+            tokio::time::sleep(flush_timeout + QUIET).await;
+            assert_eq!(
+                discarded(&totals),
+                0,
+                "an enqueued dead letter is ambiguous"
+            );
+
+            run.abort();
+            let ended = tokio::time::timeout(TIMEOUT, run)
+                .await
+                .expect("the abort completes in time");
+            assert!(ended.expect_err("the task was aborted").is_cancelled());
+            tokio::time::sleep(QUIET).await;
+            assert_eq!(discarded(&totals), 0, "the shutdown counts nothing more");
         }
 
         #[tokio::test]
         async fn dlq_publish_refused_before_submission_counts_one_discard() {
-            let snapshotter = install();
+            let totals = install();
             let server = start_server().await;
             let client = connect(&server.url).await;
             let (raw, mut dlq) = subscribe(&server.url, "core-con-dlq-dlq").await;
@@ -1270,12 +1734,12 @@ mod tests {
             stop(token, run).await;
 
             assert_nothing_more(&mut dlq).await;
-            assert_eq!(discarded(&snapshotter), 1);
+            assert_eq!(discarded(&totals), 1);
         }
 
         #[tokio::test]
         async fn dlq_publish_enqueued_counts_no_discard() {
-            let snapshotter = install();
+            let totals = install();
             let server = start_server().await;
             let client = connect(&server.url).await;
             let (raw, mut dlq) = subscribe(&server.url, "core-con-dlq-dlq").await;
@@ -1288,12 +1752,12 @@ mod tests {
             assert_eq!(next(&mut dlq).await.payload.as_ref(), b"dead");
             stop(token, run).await;
 
-            assert_eq!(discarded(&snapshotter), 0);
+            assert_eq!(discarded(&totals), 0);
         }
 
         #[tokio::test]
         async fn dlq_publish_on_a_closed_client_counts_one_discard() {
-            let snapshotter = install();
+            let totals = install();
             let server = start_server().await;
             let client = connect(&server.url).await;
             let (raw, _) = subscribe(&server.url, "unused").await;
@@ -1332,7 +1796,7 @@ mod tests {
                 .expect("the consumer ends with its client")
                 .expect("the consumer task does not panic")
                 .expect("a client shutdown ends the consumer cleanly");
-            assert_eq!(discarded(&snapshotter), 1);
+            assert_eq!(discarded(&totals), 1);
         }
     }
 }

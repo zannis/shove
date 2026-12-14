@@ -233,7 +233,6 @@ impl PublisherImpl for NatsCorePublisher {
 mod tests {
     use std::time::Duration;
 
-    use async_nats::connection::State;
     use async_nats::header::NATS_MESSAGE_ID;
     use testcontainers::ImageExt;
     use testcontainers::core::ContainerPort;
@@ -243,6 +242,7 @@ mod tests {
     use super::*;
     use crate::backends::nats_core::test_support::{
         TIMEOUT, assert_nothing_more, connect, next, start_server, sub_on, subscribe,
+        wait_disconnected,
     };
     use crate::codec::RawBytesCodec;
     use crate::topology::{SequenceFailure, TopologyBuilder};
@@ -479,18 +479,6 @@ mod tests {
             matches!(&err, ShoveError::Connection(msg) if msg.contains("timed out")),
             "got {err:?}"
         );
-    }
-
-    /// Waits until the client has noticed the server went away.
-    async fn wait_disconnected(client: &NatsCoreClient) {
-        let deadline = tokio::time::Instant::now() + TIMEOUT;
-        while client.inner().connection_state() == State::Connected {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the client never noticed the server went away"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
     }
 
     fn sorted(indices: &[usize]) -> Vec<usize> {

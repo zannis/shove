@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use async_nats::connection::State;
 use futures_util::StreamExt;
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, ImageExt};
@@ -41,6 +42,15 @@ pub(super) async fn connect(url: &str) -> NatsCoreClient {
         .expect("connect to NATS")
 }
 
+/// A client whose subscriptions buffer at most `capacity` messages.
+pub(super) async fn connect_with_capacity(url: &str, capacity: usize) -> NatsCoreClient {
+    let mut config = NatsCoreConfig::new(url);
+    config.subscription_capacity = capacity;
+    NatsCoreClient::connect_with_retry(&config, 10)
+        .await
+        .expect("connect to NATS")
+}
+
 /// A raw subscriber, registered with the server before this returns.
 pub(super) async fn subscribe(
     url: &str,
@@ -67,5 +77,17 @@ pub(super) async fn next(sub: &mut async_nats::Subscriber) -> async_nats::Messag
 pub(super) async fn assert_nothing_more(sub: &mut async_nats::Subscriber) {
     if let Ok(Some(msg)) = tokio::time::timeout(QUIET, sub.next()).await {
         panic!("unexpected message on {}: {:?}", msg.subject, msg.payload);
+    }
+}
+
+/// Waits until the client has noticed the server went away.
+pub(super) async fn wait_disconnected(client: &NatsCoreClient) {
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    while client.inner().connection_state() == State::Connected {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the client never noticed the server went away"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }

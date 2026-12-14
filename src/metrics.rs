@@ -226,6 +226,13 @@ pub(crate) enum FailReason {
     /// not be published either. Emitted after the handler ran, once per
     /// delivery, by Kafka only.
     RepublishFailed,
+    /// The NATS client dropped an incoming message because the
+    /// subscription's buffer was full. NatsCore only, recorded once per
+    /// slow-consumer event under `topic="unknown"`, because async-nats names
+    /// only the subscription id and exposes no way to map it to a topic. A
+    /// lower bound: the client drops an event when its 128-slot event channel
+    /// is full, and the message it reports on is still uncounted.
+    SlowConsumer,
 }
 
 #[allow(dead_code)]
@@ -244,6 +251,7 @@ impl FailReason {
             FailReason::Malformed => "malformed",
             FailReason::SequenceTimeout => "sequence_timeout",
             FailReason::RepublishFailed => "republish_failed",
+            FailReason::SlowConsumer => "slow_consumer",
         }
     }
 
@@ -272,6 +280,7 @@ pub(crate) enum BackendLabel {
     RabbitMq,
     Kafka,
     Nats,
+    NatsCore,
     Redis,
     SnsSqs,
 }
@@ -284,6 +293,7 @@ impl BackendLabel {
             BackendLabel::RabbitMq => "rabbitmq",
             BackendLabel::Kafka => "kafka",
             BackendLabel::Nats => "nats",
+            BackendLabel::NatsCore => "nats_core",
             BackendLabel::Redis => "redis",
             BackendLabel::SnsSqs => "sns_sqs",
         }
@@ -470,6 +480,18 @@ pub(crate) fn record_discarded(_: &str, _: Option<&str>, _: FailReason) {}
 ///   tell. Read the counter as: complete for consume-path drops on Kafka,
 ///   RabbitMQ and InMemory; a lower bound everywhere else, and on every
 ///   `run_dlq` drain.
+/// - **NatsCore is a lower bound by construction.** Core NATS keeps no copy
+///   of a delivered message, so the consumer counts one as discarded when it
+///   drops it: a terminal outcome with no DLQ, a dead letter refused before
+///   the client enqueued it, and, under `FailReason::Timeout`, every message
+///   still buffered, held for a `Retry` or `Defer`, or in a handler when the
+///   consumer shuts down or is aborted. An enqueued dead letter is never
+///   counted, whether or not the flush after it succeeded. Uncounted: messages
+///   that reach the subscription after its shutdown drain spent its poll
+///   budget (`subscription_capacity`, capped at 4096), slow-consumer drops
+///   whose event async-nats lost, and `run_dlq`'s drops. The slow-consumer
+///   drops it does report are counted under `topic="unknown"` and
+///   `reason="slow_consumer"`, since async-nats cannot name their topic.
 /// - **Not every terminal outcome is a discard.** SNS/SQS deliberately never
 ///   calls this: its reject path deletes nothing, it makes the message visible
 ///   again for AWS-side redrive. See `backends::sns::router::route_reject`.
@@ -947,6 +969,7 @@ mod tests {
         assert_eq!(BackendLabel::RabbitMq.as_str(), "rabbitmq");
         assert_eq!(BackendLabel::Kafka.as_str(), "kafka");
         assert_eq!(BackendLabel::Nats.as_str(), "nats");
+        assert_eq!(BackendLabel::NatsCore.as_str(), "nats_core");
         assert_eq!(BackendLabel::Redis.as_str(), "redis");
         assert_eq!(BackendLabel::SnsSqs.as_str(), "sns_sqs");
     }
@@ -1018,6 +1041,7 @@ mod tests {
             (FailReason::Malformed, "malformed"),
             (FailReason::SequenceTimeout, "sequence_timeout"),
             (FailReason::RepublishFailed, "republish_failed"),
+            (FailReason::SlowConsumer, "slow_consumer"),
         ];
         for (reason, label) in all {
             assert_eq!(reason.as_label(), label, "label changed for {reason:?}");

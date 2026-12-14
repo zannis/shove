@@ -7,6 +7,7 @@ use crate::backends::nats_common::connection::{
     CoreConnection, NatsConfig, connect_core, connect_core_with_retry, ping_core, shutdown_core,
 };
 use crate::error::Result;
+use crate::metrics::{self, FailReason};
 
 const DEFAULT_SUBSCRIPTION_CAPACITY: usize = 65_536;
 
@@ -38,9 +39,19 @@ pub(crate) fn validate_subscription_capacity(capacity: usize) -> Result<()> {
     Ok(())
 }
 
+/// Counts each slow-consumer drop async-nats reports. Its event names only
+/// the subscription id, with no way to map it to a topic, so every drop is
+/// counted under `topic="unknown"`.
+fn on_event(event: &async_nats::Event) {
+    if let async_nats::Event::SlowConsumer(_) = event {
+        metrics::record_discarded("unknown", None, FailReason::SlowConsumer);
+    }
+}
+
 #[derive(Clone)]
 pub struct NatsCoreClient {
     core: CoreConnection,
+    subscription_capacity: usize,
 }
 
 impl NatsCoreClient {
@@ -48,27 +59,37 @@ impl NatsCoreClient {
         validate_subscription_capacity(config.subscription_capacity)?;
         let core = connect_core(
             &config.connection,
-            |_| {},
+            on_event,
             Some(config.subscription_capacity),
         )
         .await?;
-        Ok(Self { core })
+        Ok(Self {
+            core,
+            subscription_capacity: config.subscription_capacity,
+        })
     }
 
     pub async fn connect_with_retry(config: &NatsCoreConfig, max_attempts: u32) -> Result<Self> {
         validate_subscription_capacity(config.subscription_capacity)?;
         let core = connect_core_with_retry(
             &config.connection,
-            |_| {},
+            on_event,
             Some(config.subscription_capacity),
             max_attempts,
         )
         .await?;
-        Ok(Self { core })
+        Ok(Self {
+            core,
+            subscription_capacity: config.subscription_capacity,
+        })
     }
 
     pub(crate) fn inner(&self) -> &async_nats::Client {
         &self.core.client
+    }
+
+    pub(crate) fn subscription_capacity(&self) -> usize {
+        self.subscription_capacity
     }
 
     pub fn shutdown_token(&self) -> CancellationToken {
