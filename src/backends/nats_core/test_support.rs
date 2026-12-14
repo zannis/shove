@@ -248,3 +248,72 @@ pub(super) mod totals {
         counter(totals, "shove_messages_discarded_total", labels)
     }
 }
+
+/// A fake NATS server for one client. It answers the client's PINGs until
+/// `stall` is notified, then reads nothing until `resume` is, so the client's
+/// command channel fills. It then reads until `needle` arrives, sets `seen`,
+/// and reads nothing more, so whatever the client queued after it stays
+/// queued.
+pub(super) struct StallingServer {
+    pub(super) url: String,
+    pub(super) stall: std::sync::Arc<tokio::sync::Notify>,
+    pub(super) resume: std::sync::Arc<tokio::sync::Notify>,
+    pub(super) seen: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+pub(super) async fn start_stalling_server(needle: &'static [u8]) -> StallingServer {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::Notify;
+
+    const INFO: &[u8] =
+        b"INFO {\"server_id\":\"stalling\",\"version\":\"2.10.0\",\"proto\":1,\"headers\":true,\"max_payload\":1048576}\r\n";
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the fake server");
+    let url = format!("nats://{}", listener.local_addr().expect("local address"));
+    let (stall, resume) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let seen = Arc::new(AtomicBool::new(false));
+    tokio::spawn({
+        let (stall, resume, seen) = (Arc::clone(&stall), Arc::clone(&resume), Arc::clone(&seen));
+        async move {
+            let (mut socket, _) = listener.accept().await.expect("accept the client");
+            socket.write_all(INFO).await.expect("send INFO");
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                tokio::select! {
+                    () = stall.notified() => break,
+                    read = socket.read(&mut buf) => {
+                        let n = read.expect("read from the client");
+                        let pings = buf[..n].windows(6).filter(|w| *w == b"PING\r\n").count();
+                        for _ in 0..pings {
+                            socket.write_all(b"PONG\r\n").await.expect("send PONG");
+                        }
+                    }
+                }
+            }
+            resume.notified().await;
+            let mut window: Vec<u8> = Vec::new();
+            while !window.windows(needle.len()).any(|w| w == needle) {
+                let keep = needle.len().saturating_sub(1).min(window.len());
+                window.drain(..window.len() - keep);
+                match socket.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => window.extend_from_slice(&buf[..n]),
+                }
+            }
+            seen.store(true, Ordering::Release);
+            std::future::pending::<()>().await;
+            drop(socket);
+        }
+    });
+    StallingServer {
+        url,
+        stall,
+        resume,
+        seen,
+    }
+}

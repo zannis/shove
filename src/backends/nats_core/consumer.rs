@@ -1,4 +1,3 @@
-use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
@@ -569,80 +568,37 @@ impl DeadLetters<'_> {
             }
         };
         let inner = self.client.inner();
-        let mut pending = Some(pending);
-        let sent = enqueue_then_flush(
-            self.flush_timeout,
-            inner.publish_with_headers(dlq.to_string(), headers, msg.payload.clone()),
-            inner.flush(),
-            || {
-                if let Some(pending) = pending.take() {
-                    pending.survived();
-                }
+        let deadline = Instant::now().checked_add(self.flush_timeout);
+        let enqueue = inner.publish_with_headers(dlq.to_string(), headers, msg.payload.clone());
+        match before(deadline, enqueue).await {
+            Some(Ok(())) => {
+                pending.survived();
                 guard.disarm();
-            },
-        )
-        .await;
-        match sent {
-            Ok(Flush::Confirmed) => {}
-            Ok(Flush::Failed(e)) => {
-                tracing::warn!(error = %e, queue, dlq, "dead letter unconfirmed, flush failed")
             }
-            Ok(Flush::TimedOut) => {
-                tracing::warn!(queue, dlq, "dead letter unconfirmed, flush timed out")
-            }
-            Err(lost) => {
-                match lost {
-                    Lost::Refused(e) => {
+            failure => {
+                match failure {
+                    Some(Err(e)) => {
                         tracing::error!(error = %e, queue, dlq, "dead letter refused, message lost")
                     }
-                    Lost::TimedOut => tracing::error!(
+                    _ => tracing::error!(
                         queue,
                         dlq,
                         "dead letter not accepted by the client in time, message lost"
                     ),
                 }
-                if let Some(pending) = pending.take() {
-                    pending.confirm_lost();
-                }
+                pending.confirm_lost();
                 guard.disarm();
+                return;
             }
         }
+        match before(deadline, inner.flush()).await {
+            Some(Ok(())) => {}
+            Some(Err(e)) => {
+                tracing::warn!(error = %e, queue, dlq, "dead letter unconfirmed, flush failed")
+            }
+            None => tracing::warn!(queue, dlq, "dead letter unconfirmed, flush timed out"),
+        }
     }
-}
-
-/// Why a dead letter was lost before it was enqueued.
-enum Lost<E> {
-    Refused(E),
-    TimedOut,
-}
-
-/// How the flush after an enqueued dead letter ended.
-enum Flush<E> {
-    Confirmed,
-    Failed(E),
-    TimedOut,
-}
-
-/// Enqueues, calls `enqueued`, then flushes, all within one `timeout`
-/// measured from the call.
-async fn enqueue_then_flush<P, F>(
-    timeout: Duration,
-    enqueue: impl Future<Output = std::result::Result<(), P>>,
-    flush: impl Future<Output = std::result::Result<(), F>>,
-    enqueued: impl FnOnce(),
-) -> std::result::Result<Flush<F>, Lost<P>> {
-    let deadline = Instant::now().checked_add(timeout);
-    match before(deadline, enqueue).await {
-        Some(Ok(())) => {}
-        Some(Err(e)) => return Err(Lost::Refused(e)),
-        None => return Err(Lost::TimedOut),
-    }
-    enqueued();
-    Ok(match before(deadline, flush).await {
-        Some(Ok(())) => Flush::Confirmed,
-        Some(Err(e)) => Flush::Failed(e),
-        None => Flush::TimedOut,
-    })
 }
 
 /// The message's own headers plus the death headers.
@@ -1631,28 +1587,92 @@ mod tests {
         publisher.await.expect("the publisher does not panic");
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn dead_letter_submission_and_flush_share_one_deadline() {
-        let bound = Duration::from_secs(10);
+        use bytes::Bytes;
+
+        use crate::backends::nats_core::NatsCoreConfig;
+        use crate::backends::nats_core::test_support::start_stalling_server;
+        #[cfg(feature = "metrics")]
+        use crate::backends::nats_core::test_support::totals::{discarded, install};
+
+        /// Queues enough 4 KiB publishes to fill the client's command
+        /// channel, its write buffer and the socket's.
+        fn fill(client: &NatsCoreClient) -> Vec<JoinHandle<()>> {
+            let payload = Bytes::from(vec![b'x'; 4096]);
+            (0..6_000)
+                .map(|_| {
+                    let (raw, payload) = (client.inner().clone(), payload.clone());
+                    tokio::spawn(async move {
+                        let _ = raw.publish("fill", payload).await;
+                    })
+                })
+                .collect()
+        }
+
+        #[cfg(feature = "metrics")]
+        let totals = install();
+        let bound = Duration::from_secs(4);
+        let release = Duration::from_secs(2);
+        let server = start_stalling_server(b"HPUB core-con-dlq-dlq").await;
+        let client = NatsCoreClient::connect(&NatsCoreConfig::new(&server.url))
+            .await
+            .expect("connect to the fake server");
+        server.stall.notify_one();
+        let mut fillers = fill(&client);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let dead_letters = DeadLetters {
+            client: &client,
+            topology: DlqTopic::topology(),
+            group: None,
+            flush_timeout: bound,
+        };
+        let msg = Message {
+            subject: "core-con-dlq".into(),
+            reply: None,
+            payload: Bytes::from_static(b"dead"),
+            headers: None,
+            status: None,
+            description: None,
+            length: 4,
+        };
+        let pending = metrics::record_terminal("core-con-dlq", None, FailReason::Rejected, true);
+        let mut guard = DiscardGuard::new("core-con-dlq".into(), None, FailReason::Timeout);
         let start = Instant::now();
-        let mut enqueued = false;
-        let sent = enqueue_then_flush(
-            bound,
+        let ((), ()) = tokio::join!(
+            dead_letters.dead_letter(&msg, "rejected", pending, &mut guard),
             async {
-                tokio::time::sleep(Duration::from_secs(8)).await;
-                Ok::<(), std::io::Error>(())
-            },
-            std::future::pending::<std::result::Result<(), std::io::Error>>(),
-            || enqueued = true,
-        )
-        .await;
-        assert!(enqueued, "a slow but successful enqueue still survives");
-        assert!(matches!(sent, Ok(Flush::TimedOut)));
-        assert!(
-            start.elapsed() <= bound + Duration::from_secs(1),
-            "submission and flush together took {:?}",
-            start.elapsed()
+                // Queued behind the dead letter, so its flush waits behind them.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                fillers.extend(fill(&client));
+                tokio::time::sleep_until(start + release).await;
+                server.resume.notify_one();
+            }
         );
+        let elapsed = start.elapsed();
+
+        assert!(
+            server.seen.load(Ordering::Acquire),
+            "a slow but successful enqueue still sends the dead letter"
+        );
+        assert!(
+            elapsed >= bound,
+            "the flush waited for the stalled client: {elapsed:?}"
+        );
+        assert!(
+            elapsed <= bound + Duration::from_millis(500),
+            "submission and flush together took {elapsed:?}"
+        );
+        #[cfg(feature = "metrics")]
+        assert_eq!(
+            discarded(&totals, &[]),
+            0,
+            "an enqueued dead letter survives"
+        );
+        for f in fillers {
+            f.abort();
+        }
     }
 
     #[cfg(feature = "metrics")]
