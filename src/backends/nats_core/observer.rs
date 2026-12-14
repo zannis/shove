@@ -570,33 +570,10 @@ mod tests {
             use crate::backends::nats_core::test_support::totals::{
                 Totals, counter, gauge, install,
             };
-            use crate::backends::nats_core::test_support::{connect_with_capacity, raw_connect};
-            use testcontainers::ImageExt;
-            use testcontainers::core::ContainerPort;
-            use testcontainers::runners::AsyncRunner;
-            use testcontainers_modules::nats::{Nats as NatsContainer, NatsServerCmd};
-
-            /// A free host port, for a container whose port must survive a restart.
-            fn free_port() -> u16 {
-                let listener =
-                    std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
-                listener
-                    .local_addr()
-                    .expect("read the bound address")
-                    .port()
-            }
-
-            async fn start_pinned() -> (testcontainers::ContainerAsync<NatsContainer>, String) {
-                let port = free_port();
-                let container = NatsContainer::default()
-                    .with_cmd(&NatsServerCmd::default())
-                    .with_mapped_port(port, ContainerPort::Tcp(4222))
-                    .start()
-                    .await
-                    .expect("start NATS container");
-                let host = container.get_host().await.expect("get host");
-                (container, format!("nats://{host}:{port}"))
-            }
+            use crate::backends::nats_core::test_support::{
+                Server, connect_with_capacity, raw_connect, start_pinned_server, start_server,
+            };
+            use testcontainers_modules::nats::Nats as NatsContainer;
 
             const OUTAGE: &str = "shove_connection_outage_seconds";
 
@@ -631,10 +608,10 @@ mod tests {
             #[tokio::test]
             async fn dropping_the_only_disconnected_client_resets_the_gauge() {
                 let totals = install();
-                let (container, url) = start_pinned().await;
-                let client = connect(&url).await;
+                let server = start_server().await;
+                let client = connect(&server.url).await;
                 let observer = client.take_observer_task().expect("the observer task");
-                disconnect(&container, &client, &totals).await;
+                disconnect(&server.container, &client, &totals).await;
 
                 drop(client);
                 tokio::time::timeout(TIMEOUT, observer)
@@ -649,10 +626,10 @@ mod tests {
             async fn shutting_down_a_disconnected_client_while_keeping_its_handle_stops_its_outage_counting()
              {
                 let totals = install();
-                let (container, url) = start_pinned().await;
-                let client = connect(&url).await;
+                let server = start_server().await;
+                let client = connect(&server.url).await;
                 let observer = client.take_observer_task().expect("the observer task");
-                disconnect(&container, &client, &totals).await;
+                disconnect(&server.container, &client, &totals).await;
 
                 client.shutdown().await;
                 tokio::time::timeout(TIMEOUT, observer)
@@ -669,7 +646,7 @@ mod tests {
             #[tokio::test]
             async fn restart_under_slow_consumer_event_saturation_still_counts_the_reconnect() {
                 let totals = install();
-                let (container, url) = start_pinned().await;
+                let Server { container, url } = start_pinned_server().await;
                 let client = connect_with_capacity(&url, 1).await;
                 let _blocked = client
                     .inner()

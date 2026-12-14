@@ -629,7 +629,7 @@ mod tests {
         // A paused broker keeps the TCP connection open while the client's
         // command channel, write buffer and socket fill up.
         server.container.pause().await.expect("pause the server");
-        let fillers = fill(&client, 6_000);
+        let (fillers, _) = fill(&client, 6_000);
         let full_by = tokio::time::Instant::now() + TIMEOUT;
         while tokio::time::timeout(
             Duration::from_millis(200),
