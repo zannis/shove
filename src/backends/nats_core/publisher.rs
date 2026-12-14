@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use async_nats::client::FlushError;
 use async_nats::{HeaderMap, PublishError, PublishErrorKind};
@@ -15,6 +16,9 @@ use crate::topic::Topic;
 use super::client::NatsCoreClient;
 use super::topology::validate_core_topology;
 
+// async-nats 0.52's default request timeout (`options.rs:116`).
+const PUBLISH_FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
+
 const UNCONFIRMED: &str =
     "publish unconfirmed: the NATS connection was replaced before the flush completed";
 
@@ -24,11 +28,13 @@ const UNCONFIRMED: &str =
 /// covering it returned on that same connection. It does not mean anyone
 /// received it: a message published while no consumer is subscribed is
 /// dropped by the server and still returns `Ok`. A reconnect between the
-/// write and the flush makes the publish unconfirmed, reported as an error.
-/// Nothing is retried.
+/// write and the flush makes the publish unconfirmed, reported as an error,
+/// and so does a flush that does not return within 10 s, as while the server
+/// is down. Nothing is retried.
 #[derive(Clone)]
 pub struct NatsCorePublisher {
     client: NatsCoreClient,
+    pub(crate) flush_timeout: Duration,
 }
 
 /// One message ready to submit.
@@ -40,7 +46,21 @@ struct Prepared {
 
 impl NatsCorePublisher {
     pub fn new(client: NatsCoreClient) -> Self {
-        Self { client }
+        Self {
+            client,
+            flush_timeout: PUBLISH_FLUSH_TIMEOUT,
+        }
+    }
+
+    /// Flushes the connection, bounded by `flush_timeout`.
+    async fn flush(&self) -> Result<()> {
+        match tokio::time::timeout(self.flush_timeout, self.client.inner().flush()).await {
+            Ok(flushed) => flushed.map_err(flush_error),
+            Err(_) => Err(ShoveError::Connection(format!(
+                "publish unconfirmed: the flush timed out after {:?}",
+                self.flush_timeout
+            ))),
+        }
     }
 
     /// The number of connections the client has made so far; it changes
@@ -74,7 +94,7 @@ impl NatsCorePublisher {
             .publish_with_headers(prepared.subject, prepared.headers, prepared.payload)
             .await
             .map_err(publish_error)?;
-        client.flush().await.map_err(flush_error)?;
+        self.flush().await?;
         if self.generation() != before {
             return Err(ShoveError::Connection(UNCONFIRMED.into()));
         }
@@ -98,10 +118,11 @@ impl NatsCorePublisher {
         self.publish_one(prepared).await
     }
 
-    /// Submits the batch in order and flushes once at the end. A message the
-    /// client refuses on its own (encoding, oversize, invalid subject) is
-    /// `failed` and the batch goes on; a send failure stops it, leaving that
-    /// message and the rest `unattempted`. A submitted message counts as sent
+    /// Prepares every message first: an encoding or header failure leaves the
+    /// whole batch unattempted and sends nothing. Then submits in order and
+    /// flushes once at the end. A message the client refuses (oversize,
+    /// invalid subject) is `failed` and the batch goes on; a send failure
+    /// stops it, leaving that message and the rest `unattempted`. A submitted message counts as sent
     /// only once the final flush returns on the connection it was written to;
     /// otherwise it is `unattempted`.
     pub(crate) async fn publish_batch_report<T: Topic>(
@@ -112,6 +133,14 @@ impl NatsCorePublisher {
         if let Err(e) = validate_core_topology(T::topology()) {
             return BatchReport::wholly_unattempted(total, e);
         }
+        let prepared: Result<Vec<Prepared>> = messages
+            .iter()
+            .map(|message| Self::prepare::<T>(message, None))
+            .collect();
+        let prepared = match prepared {
+            Ok(p) => p,
+            Err(e) => return BatchReport::wholly_unattempted(total, e),
+        };
         let client = self.client.inner();
         let before = self.generation();
         let mut failed: Vec<usize> = Vec::new();
@@ -120,15 +149,7 @@ impl NatsCorePublisher {
         let mut first_err: Option<ShoveError> = None;
         let mut send_broke = false;
 
-        for (i, message) in messages.iter().enumerate() {
-            let prepared = match Self::prepare::<T>(message, None) {
-                Ok(p) => p,
-                Err(e) => {
-                    failed.push(i);
-                    first_err.get_or_insert(e);
-                    continue;
-                }
-            };
+        for (i, prepared) in prepared.into_iter().enumerate() {
             match client
                 .publish_with_headers(prepared.subject, prepared.headers, prepared.payload)
                 .await
@@ -148,8 +169,8 @@ impl NatsCorePublisher {
         }
 
         if !submitted.is_empty() {
-            let unconfirmed = match client.flush().await {
-                Err(e) => Some(flush_error(e)),
+            let unconfirmed = match self.flush().await {
+                Err(e) => Some(e),
                 Ok(()) if self.generation() != before => {
                     Some(ShoveError::Connection(UNCONFIRMED.into()))
                 }
@@ -212,6 +233,7 @@ impl PublisherImpl for NatsCorePublisher {
 mod tests {
     use std::time::Duration;
 
+    use async_nats::connection::State;
     use async_nats::header::NATS_MESSAGE_ID;
     use futures_util::StreamExt;
     use testcontainers::core::ContainerPort;
@@ -247,6 +269,31 @@ mod tests {
         Vec<u8>,
         TopologyBuilder::new("core-pub-bulk").build(),
         codec = RawBytesCodec
+    );
+
+    /// Refuses to encode the payload `bad`.
+    struct PickyCodec;
+
+    impl crate::Codec<Vec<u8>> for PickyCodec {
+        const NAME: &'static str = "picky";
+
+        fn encode(value: &Vec<u8>) -> Result<Vec<u8>> {
+            if value.as_slice() == b"bad" {
+                return Err(ShoveError::Validation("picky refuses `bad`".into()));
+            }
+            Ok(value.clone())
+        }
+
+        fn decode(bytes: &[u8]) -> Result<Vec<u8>> {
+            Ok(bytes.to_vec())
+        }
+    }
+
+    define_topic!(
+        Picky,
+        Vec<u8>,
+        TopologyBuilder::new("core-pub-picky").build(),
+        codec = PickyCodec
     );
 
     define_sequenced_topic!(
@@ -435,6 +482,61 @@ mod tests {
 
         assert_nothing_more(&mut sub).await;
         assert_nothing_more(&mut plain_sub).await;
+    }
+
+    /// Like JetStream, a batch is prepared up front: one message that cannot
+    /// be encoded leaves the whole batch unattempted, and nothing is sent.
+    #[tokio::test]
+    async fn encode_failure_leaves_the_whole_batch_unattempted_and_sends_nothing() {
+        let server = start_server().await;
+        let client = connect(&server.url).await;
+        let (_raw, mut sub) = subscribe(&server.url, "core-pub-picky").await;
+        let batch = vec![b"0".to_vec(), b"bad".to_vec(), b"2".to_vec()];
+
+        let outcome = NatsCorePublisher::new(client)
+            .publish_batch_report::<Picky>(&batch)
+            .await
+            .resolve(batch.len());
+
+        assert_eq!(outcome.succeeded, 0);
+        assert_eq!(outcome.failed, 3);
+        assert!(
+            matches!(outcome.result, Err(ShoveError::Validation(_))),
+            "got {:?}",
+            outcome.result
+        );
+        assert_nothing_more(&mut sub).await;
+    }
+
+    #[tokio::test]
+    async fn publish_while_the_server_is_down_returns_within_the_flush_timeout() {
+        let server = start_server().await;
+        let client = connect(&server.url).await;
+        server._container.stop().await.expect("stop the server");
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        while client.inner().connection_state() == State::Connected {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the client never noticed the server went away"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut publisher = NatsCorePublisher::new(client);
+        publisher.flush_timeout = Duration::from_secs(1);
+
+        let started = tokio::time::Instant::now();
+        let err = tokio::time::timeout(
+            publisher.flush_timeout + Duration::from_secs(5),
+            publisher.publish::<Plain>(&b"x".to_vec()),
+        )
+        .await
+        .expect("the publish returns within the flush timeout")
+        .expect_err("a publish with the server down is unconfirmed");
+        assert!(started.elapsed() >= publisher.flush_timeout);
+        assert!(
+            matches!(&err, ShoveError::Connection(msg) if msg.contains("timed out")),
+            "got {err:?}"
+        );
     }
 
     async fn sub_on(raw: &async_nats::Client, subject: &str) -> async_nats::Subscriber {
