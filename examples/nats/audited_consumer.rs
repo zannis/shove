@@ -83,7 +83,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let port = container.get_host_port_ipv4(4222).await?;
     let url = format!("nats://localhost:{port}");
 
-    let broker = Broker::<Nats>::new(NatsConfig::new(&url)).await?;
+    let broker = Broker::<NatsJetStream>::new(NatsConfig::new(&url)).await?;
     broker.topology().declare::<Payments>().await?;
     println!("topology declared\n");
 

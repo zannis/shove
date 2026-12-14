@@ -1,6 +1,6 @@
 //! Integration tests for the NATS backend.
 //!
-//! Migrated to `Broker<Nats>` + `Publisher<B>` + `TopologyDeclarer<B>` +
+//! Migrated to `Broker<NatsJetStream>` + `Publisher<B>` + `TopologyDeclarer<B>` +
 //! `ConsumerGroup<B>`. Tests that require `run`/`run_fifo`/`run_dlq` (not yet
 //! surfaced on the generic wrappers) keep a `NatsConsumer` constructed from
 //! the underlying `NatsClient`.
@@ -16,7 +16,7 @@ use shove::broker::Broker;
 use shove::consumer::ConsumerOptions;
 use shove::consumer_group::ConsumerGroupConfig;
 use shove::handler::MessageHandler;
-use shove::markers::Nats;
+use shove::markers::NatsJetStream;
 use shove::metadata::{DeadMessageMetadata, MessageMetadata};
 use shove::nats::{NatsClient, NatsConfig, NatsConsumer, NatsConsumerGroupConfig, NatsPublisher};
 use shove::outcome::Outcome;
@@ -282,8 +282,8 @@ impl TestBroker {
         Self { container, client }
     }
 
-    fn broker(&self) -> Broker<Nats> {
-        Broker::<Nats>::from_client(self.client.clone())
+    fn broker(&self) -> Broker<NatsJetStream> {
+        Broker::<NatsJetStream>::from_client(self.client.clone())
     }
 
     fn client(&self) -> NatsClient {
@@ -1002,7 +1002,7 @@ async fn publish_and_consume_simple_message() {
             .run::<WorkTopic, _>(
                 hc,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_prefetch_count(1),
             )
@@ -1065,7 +1065,7 @@ async fn publish_and_consume_with_headers() {
             .run::<WorkTopic, _>(
                 handler,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_prefetch_count(1),
             )
@@ -1149,7 +1149,7 @@ async fn a_fresh_publish_carries_a_random_id_and_no_retry_count() {
             .run::<WorkTopic, _>(
                 hc,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_max_retries(5)
                     .with_prefetch_count(1),
@@ -1228,7 +1228,7 @@ async fn publish_and_consume_batch() {
             .run::<WorkTopic, _>(
                 hc,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_prefetch_count(10),
             )
@@ -1401,7 +1401,7 @@ async fn rejected_message_lands_in_dlq() {
             .run::<WorkTopic, _>(
                 FixedOutcomeHandler(Outcome::Reject),
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_prefetch_count(1)
                     .with_max_retries(1),
@@ -1451,7 +1451,7 @@ async fn dlq_consumer_handles_dead_message() {
         c1.run::<WorkTopic, _>(
             FixedOutcomeHandler(Outcome::Reject),
             (),
-            ConsumerOptions::<Nats>::new()
+            ConsumerOptions::<NatsJetStream>::new()
                 .with_shutdown(sc1)
                 .with_prefetch_count(1),
         )
@@ -1510,7 +1510,7 @@ async fn retry_then_ack_succeeds() {
             .run::<WorkTopic, _>(
                 handler,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_max_retries(5)
                     .with_prefetch_count(1),
@@ -1553,7 +1553,7 @@ async fn max_retries_sends_to_dlq() {
             .run::<WorkTopic, _>(
                 FixedOutcomeHandler(Outcome::Retry),
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_max_retries(2)
                     .with_prefetch_count(1),
@@ -1620,7 +1620,7 @@ async fn max_retries_allows_initial_plus_n_retries() {
             .run::<WorkTopic, _>(
                 handler,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_max_retries(2)
                     .with_prefetch_count(1),
@@ -1693,7 +1693,7 @@ async fn defer_redelivers_message() {
             .run::<WorkTopic, _>(
                 handler,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_max_retries(5)
                     .with_prefetch_count(1),
@@ -1745,7 +1745,7 @@ async fn concurrent_consume_processes_all_messages() {
             .run::<WorkTopic, _>(
                 hc,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_prefetch_count(10),
             )
@@ -1818,7 +1818,7 @@ async fn concurrent_consume_mixed_outcomes() {
             .run::<WorkTopic, _>(
                 handler,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_prefetch_count(10),
             )
@@ -1866,7 +1866,7 @@ async fn graceful_shutdown_drains_inflight() {
             .run::<WorkTopic, _>(
                 hc,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_prefetch_count(1),
             )
@@ -1935,7 +1935,7 @@ async fn handler_timeout_triggers_retry() {
             .run::<WorkTopic, _>(
                 handler,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_max_retries(5)
                     .with_prefetch_count(1)
@@ -2063,7 +2063,7 @@ async fn sequenced_consume_preserves_order() {
             .run_fifo::<SeqSkipTopic, _>(
                 hc,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_max_retries(5),
             )
@@ -2132,7 +2132,7 @@ async fn sequenced_skip_continues_after_rejection() {
             .run_fifo::<SeqSkipTopic, _>(
                 handler,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_max_retries(5),
             )
@@ -2235,7 +2235,7 @@ async fn sequenced_failall_poisons_same_key_after_reject() {
             .run_fifo::<SeqFailAllTopic, _>(
                 handler,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_max_retries(0),
             )
@@ -2325,7 +2325,7 @@ async fn sequenced_multiple_keys_concurrent() {
             .run_fifo::<SeqSkipTopic, _>(
                 hc,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_max_retries(5),
             )
@@ -2546,7 +2546,7 @@ async fn deserialization_failure_rejects_to_dlq() {
             .run::<WorkTopic, _>(
                 hc,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_prefetch_count(1),
             )
@@ -2620,7 +2620,7 @@ async fn consumer_run_on_undeclared_stream_fails() {
         .run::<UndeclaredTopic, _>(
             Noop,
             (),
-            ConsumerOptions::<Nats>::new().with_shutdown(shutdown),
+            ConsumerOptions::<NatsJetStream>::new().with_shutdown(shutdown),
         )
         .await;
 
@@ -2694,7 +2694,7 @@ async fn defer_without_hold_queues_redelivers() {
             .run::<DeferNoHoldTopic, _>(
                 handler,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_prefetch_count(1),
             )
@@ -2766,7 +2766,7 @@ async fn defer_preserves_retry_count() {
             .run::<WorkTopic, _>(
                 handler,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_max_retries(10)
                     .with_prefetch_count(1),
@@ -2892,7 +2892,7 @@ async fn jetstream_stats_provider_reports_zero_after_consumption() {
             .run::<WorkTopic, _>(
                 hc,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_prefetch_count(10),
             )
@@ -2982,7 +2982,7 @@ async fn handler_panic_does_not_crash_consumer() {
             .run::<WorkTopic, _>(
                 handler,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_prefetch_count(1)
                     .with_max_retries(5),
@@ -3055,7 +3055,7 @@ async fn sequenced_defer_falls_back_to_retry() {
             .run_fifo::<SeqSkipTopic, _>(
                 handler,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_max_retries(5),
             )
@@ -3129,7 +3129,7 @@ async fn run_fifo_until_timeout_clean_drain() {
         .run_fifo_until_timeout::<SeqSkipTopic, _, _>(
             CountSeqHandler(counter.clone()),
             (),
-            ConsumerOptions::<Nats>::new().with_max_retries(3),
+            ConsumerOptions::<NatsJetStream>::new().with_max_retries(3),
             signal,
             Duration::from_secs(10),
         )
@@ -3180,7 +3180,7 @@ async fn run_fifo_until_timeout_observes_handler_panic() {
     // max_retries=1: dispatched at retry_count 0 (0 < 1) where it panics
     // (Retry) and is held, then handed back at retry_count 1 where
     // 1 >= max_retries routes it to the DLQ.
-    let opts = ConsumerOptions::<Nats>::new().with_max_retries(1);
+    let opts = ConsumerOptions::<NatsJetStream>::new().with_max_retries(1);
 
     // Generous signal — give the shard time to pull the message, panic, and DLQ it.
     let signal = tokio::time::sleep(Duration::from_secs(10));
@@ -3262,7 +3262,7 @@ async fn run_fifo_until_timeout_flags_timeout_when_drain_overruns() {
     // max-retries check and the handler is actually dispatched.
     // Disable the handler timeout so the 60 s sleep is not interrupted before
     // the drain budget expires.
-    let opts = ConsumerOptions::<Nats>::new()
+    let opts = ConsumerOptions::<NatsJetStream>::new()
         .with_max_retries(1)
         .without_handler_timeout();
 
@@ -3853,7 +3853,7 @@ mod sbe_codec {
                 .run::<SbeTopic, _>(
                     hc,
                     (),
-                    ConsumerOptions::<Nats>::new()
+                    ConsumerOptions::<NatsJetStream>::new()
                         .with_shutdown(sc)
                         .with_prefetch_count(1),
                 )
@@ -3931,7 +3931,7 @@ async fn nats_delivery_fills_offset_and_timestamp_from_stream_info() {
             .run::<WorkTopic, _>(
                 handler,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_prefetch_count(1),
             )
@@ -3984,7 +3984,8 @@ async fn direct_and_fifo_entry_points_refuse_a_broadcast_start() {
         NatsConsumer::new(client.clone()).run::<WorkTopic, _>(
             CountingHandler::new(),
             (),
-            ConsumerOptions::<Nats>::new().with_broadcast_start(shove::BroadcastStart::Head),
+            ConsumerOptions::<NatsJetStream>::new()
+                .with_broadcast_start(shove::BroadcastStart::Head),
         ),
     )
     .await
@@ -4005,7 +4006,8 @@ async fn direct_and_fifo_entry_points_refuse_a_broadcast_start() {
         NatsConsumer::new(client).run_fifo::<SeqSkipTopic, _>(
             CountingHandler::new(),
             (),
-            ConsumerOptions::<Nats>::new().with_broadcast_start(shove::BroadcastStart::Tail),
+            ConsumerOptions::<NatsJetStream>::new()
+                .with_broadcast_start(shove::BroadcastStart::Tail),
         ),
     )
     .await
@@ -4050,7 +4052,7 @@ async fn run_fifo_without_a_sequenced_topology_is_a_topology_error() {
         NatsConsumer::new(tb.client()).run_fifo::<NoSequencingTopic, _>(
             CountingHandler::new(),
             (),
-            ConsumerOptions::<Nats>::new(),
+            ConsumerOptions::<NatsJetStream>::new(),
         ),
     )
     .await
@@ -4188,7 +4190,7 @@ async fn external_stream_retry_naks_in_place_and_writes_nothing() {
             .run::<ExternalRetryTopic, _>(
                 hc,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_max_retries(5)
                     .with_prefetch_count(1),
@@ -4275,7 +4277,7 @@ async fn external_stream_retry_exhaustion_dead_letters_with_the_redelivery_count
             .run::<ExternalRetryTopic, _>(
                 hc,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_max_retries(2)
                     .with_prefetch_count(1),
@@ -4472,7 +4474,7 @@ async fn decode_error_with_newline_dead_letters_without_panic() {
             .run::<ShapeTopic, _>(
                 hc,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_prefetch_count(1),
             )
@@ -4530,7 +4532,11 @@ async fn fifo_decode_error_with_newline_dead_letters_without_panic() {
     let consumer = NatsConsumer::new(client.clone());
     let handle = tokio::spawn(async move {
         consumer
-            .run_fifo::<SeqShapeTopic, _>(hc, (), ConsumerOptions::<Nats>::new().with_shutdown(sc))
+            .run_fifo::<SeqShapeTopic, _>(
+                hc,
+                (),
+                ConsumerOptions::<NatsJetStream>::new().with_shutdown(sc),
+            )
             .await
     });
 
@@ -4588,7 +4594,7 @@ async fn messages_without_msg_id_all_reach_the_dlq() {
             .run::<WorkTopic, _>(
                 FixedOutcomeHandler(Outcome::Reject),
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_prefetch_count(1),
             )
@@ -4668,7 +4674,7 @@ async fn retry_copies_without_msg_id_are_distinct() {
             .run::<WorkTopic, _>(
                 hc,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_max_retries(3)
                     .with_prefetch_count(1),
@@ -4784,7 +4790,7 @@ async fn expected_stream_header_does_not_block_dead_lettering() {
             .run::<WorkTopic, _>(
                 FixedOutcomeHandler(Outcome::Reject),
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_prefetch_count(1),
             )
@@ -4832,7 +4838,7 @@ async fn death_count_saturates() {
             .run::<WorkTopic, _>(
                 FixedOutcomeHandler(Outcome::Reject),
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_prefetch_count(1),
             )
@@ -4892,7 +4898,7 @@ async fn copies_of_a_message_with_an_id_keep_its_lineage() {
             .run::<WorkTopic, _>(
                 hc,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_max_retries(3)
                     .with_prefetch_count(1),
@@ -5025,7 +5031,7 @@ async fn impostor_under_a_dead_letter_id_does_not_retire_the_original() {
             .run::<WorkTopic, _>(
                 handler,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_prefetch_count(1),
             )
@@ -5114,7 +5120,7 @@ async fn a_stored_dead_letter_of_the_same_delivery_retires_the_original() {
             .run::<WorkTopic, _>(
                 handler,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_prefetch_count(1),
             )
@@ -5204,7 +5210,7 @@ async fn a_stored_retry_copy_of_the_same_delivery_retires_the_original() {
             .run::<HoldTopic, _>(
                 hc,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_max_retries(3)
                     .with_prefetch_count(1),
@@ -5326,7 +5332,7 @@ async fn two_readers_sharing_a_dlq_both_dead_letter_one_record() {
             .run::<FanTopic, _>(
                 RejectAll,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_prefetch_count(1),
             )
@@ -5339,7 +5345,7 @@ async fn two_readers_sharing_a_dlq_both_dead_letter_one_record() {
             .run::<FanMirrorTopic, _>(
                 RejectAll,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_prefetch_count(1),
             )
@@ -5428,7 +5434,7 @@ async fn fifo_retry_keeps_key_order() {
             .run_fifo::<SeqSkipTopic, _>(
                 hc,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_max_retries(5),
             )
@@ -5532,7 +5538,7 @@ async fn fifo_hold_longer_than_ack_wait_is_not_redelivered() {
             .run_fifo::<SeqLongHoldTopic, _>(
                 hc,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_max_retries(1)
                     .with_handler_timeout(Duration::from_secs(1)),
@@ -5637,7 +5643,7 @@ where
             .run_fifo::<T, H>(
                 handler,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(shutdown)
                     .with_max_retries(max_retries),
             )
@@ -5804,7 +5810,7 @@ async fn fifo_refused_dead_letter_is_retried_in_place() {
             .run_fifo::<SeqDeadLetterRetryTopic, _>(
                 hc,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_max_retries(0),
             )
@@ -6114,7 +6120,7 @@ async fn first_call_is_retried_in_place(handler: FirstCallOf, handler_timeout: D
             .run_fifo::<SeqSkipTopic, _>(
                 hc,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_max_retries(5)
                     .with_handler_timeout(handler_timeout),
@@ -6346,7 +6352,7 @@ async fn supervisor_workers_are_not_capped_by_one_prefetch() {
         supervisor
             .register::<FleetTopic, _>(
                 probe.clone(),
-                ConsumerOptions::<Nats>::new().with_prefetch_count(PREFETCH),
+                ConsumerOptions::<NatsJetStream>::new().with_prefetch_count(PREFETCH),
             )
             .unwrap();
         tokens.push(supervisor.cancellation_token());
@@ -6512,7 +6518,7 @@ async fn queued_messages_are_not_redelivered_mid_flight() {
             .run::<QueuedTopic, _>(
                 hc,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_prefetch_count(1),
             )
@@ -6649,7 +6655,7 @@ async fn retry_hold_does_not_block_other_messages() {
             .run::<LongHoldTopic, _>(
                 hc,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_max_retries(3)
                     .with_prefetch_count(1),
@@ -6752,7 +6758,7 @@ async fn broker_outage_during_a_retry_hold_loses_and_repeats_nothing() {
             .run::<OutageHoldTopic, _>(
                 hc,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_max_retries(3)
                     .with_prefetch_count(1),
@@ -6862,7 +6868,7 @@ async fn a_stop_during_the_liveness_probe_ends_the_worker() {
             .run::<IdleTopic, _>(
                 CountingHandler::new(),
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_prefetch_count(2),
             )
@@ -6951,7 +6957,7 @@ async fn a_pull_the_server_refuses_is_not_a_connection_error() {
             .run::<MaxWaitingTopic, _>(
                 hc,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_prefetch_count(2)
                     .with_max_reconnect_attempts(1),
@@ -7057,7 +7063,7 @@ impl MessageHandler<CappedTopic> for CountingHandler {
 }
 
 /// Runs a consumer of [`CappedTopic`] until it has handled one more message.
-async fn consume_one_capped(tb: &TestBroker, options: ConsumerOptions<Nats>) {
+async fn consume_one_capped(tb: &TestBroker, options: ConsumerOptions<NatsJetStream>) {
     let handler = CountingHandler::new();
     let hc = handler.clone();
     let shutdown = CancellationToken::new();
@@ -7119,7 +7125,7 @@ async fn attaching_to_a_capped_durable_names_the_budget_in_force() {
         .await
         .unwrap();
 
-    consume_one_capped(&tb, ConsumerOptions::<Nats>::new()).await;
+    consume_one_capped(&tb, ConsumerOptions::<NatsJetStream>::new()).await;
     let warned = logs.contents();
     assert!(
         warned.contains("max_ack_pending=5")
@@ -7129,7 +7135,11 @@ async fn attaching_to_a_capped_durable_names_the_budget_in_force() {
     );
 
     logs.clear();
-    consume_one_capped(&tb, ConsumerOptions::<Nats>::new().with_max_ack_pending(5)).await;
+    consume_one_capped(
+        &tb,
+        ConsumerOptions::<NatsJetStream>::new().with_max_ack_pending(5),
+    )
+    .await;
     let quiet = logs.contents();
     assert!(
         !quiet.contains("nats consumer edit"),
@@ -7178,7 +7188,7 @@ async fn provision_durable(client: &NatsClient, stream: &str, consumer: &str, ma
 }
 
 /// Runs a consumer of topic `T` until it has handled one more message.
-async fn consume_one_simple<T>(tb: &TestBroker, options: ConsumerOptions<Nats>)
+async fn consume_one_simple<T>(tb: &TestBroker, options: ConsumerOptions<NatsJetStream>)
 where
     T: shove::Topic<Message = SimpleMessage>,
     CountingHandler: MessageHandler<T, Context = ()>,
@@ -7235,7 +7245,7 @@ async fn external_max_deliver_below_budget_is_refused() {
             NatsConsumer::new(client.clone()).run::<ExternalBudgetTopic, _>(
                 CountingHandler::new(),
                 (),
-                ConsumerOptions::<Nats>::new().with_max_retries(max_retries),
+                ConsumerOptions::<NatsJetStream>::new().with_max_retries(max_retries),
             ),
         )
         .await
@@ -7256,7 +7266,7 @@ async fn external_max_deliver_below_budget_is_refused() {
     // that dead-letters.
     consume_one_simple::<ExternalBudgetTopic>(
         &tb,
-        ConsumerOptions::<Nats>::new().with_max_retries(2),
+        ConsumerOptions::<NatsJetStream>::new().with_max_retries(2),
     )
     .await;
     broker.close().await;
@@ -7292,7 +7302,7 @@ async fn a_durable_that_counts_deliveries_is_named_in_a_warning() {
 
     // A stream shove owns, whose durable gives up after 5 deliveries.
     provision_durable(&client, "nats-capped", "nats-capped-consumer", 5).await;
-    consume_one_capped(&tb, ConsumerOptions::<Nats>::new()).await;
+    consume_one_capped(&tb, ConsumerOptions::<NatsJetStream>::new()).await;
     let warned = logs.contents();
     assert!(
         warned.contains("max_deliver=5")
@@ -7313,7 +7323,7 @@ async fn a_durable_that_counts_deliveries_is_named_in_a_warning() {
     .await;
     consume_one_simple::<ExternalBudgetTopic>(
         &tb,
-        ConsumerOptions::<Nats>::new().with_max_retries(2),
+        ConsumerOptions::<NatsJetStream>::new().with_max_retries(2),
     )
     .await;
     let warned = logs.contents();
@@ -7328,7 +7338,7 @@ async fn a_durable_that_counts_deliveries_is_named_in_a_warning() {
     let broker = tb.broker();
     broker.topology().declare::<CappedTopic>().await.unwrap();
     logs.clear();
-    consume_one_capped(&tb, ConsumerOptions::<Nats>::new()).await;
+    consume_one_capped(&tb, ConsumerOptions::<NatsJetStream>::new()).await;
     let quiet = logs.contents();
     assert!(
         !quiet.contains("max_deliver"),
@@ -7473,7 +7483,7 @@ async fn a_retry_waiting_for_a_hold_slot_keeps_its_slot_and_its_delivery() {
             .run::<HoldSlotTopic, _>(
                 hc,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_max_retries(3)
                     .with_prefetch_count(1),
@@ -7566,7 +7576,7 @@ async fn a_stopped_worker_leaves_no_pull_behind() {
             .run::<IdleTopic, _>(
                 sc_handler,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(first_token)
                     .with_prefetch_count(1),
             )
@@ -7600,7 +7610,7 @@ async fn a_stopped_worker_leaves_no_pull_behind() {
             .run::<IdleTopic, _>(
                 hc,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(second_token)
                     .with_prefetch_count(1),
             )
@@ -7674,7 +7684,7 @@ async fn an_unconfirmable_duplicate_copy_delays_the_original_and_never_loses_it(
             .run::<HoldTopic, _>(
                 hc,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_max_retries(3)
                     .with_prefetch_count(1),
@@ -7791,7 +7801,7 @@ async fn a_caller_id_that_collides_with_a_retry_copy_does_not_lose_the_original(
             .run::<HoldTopic, _>(
                 handler,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_max_retries(3)
                     .with_prefetch_count(1),
@@ -7882,7 +7892,7 @@ async fn a_durable_that_refuses_every_pull_ends_the_consumer() {
             .run::<LimitedTopic, _>(
                 CountingHandler::new(),
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_prefetch_count(2)
                     .with_max_reconnect_attempts(2),
             )
@@ -7933,7 +7943,7 @@ async fn a_worker_pulls_again_once_its_connection_comes_back() {
         NatsClient::connect_with_retry(&NatsConfig::new(format!("nats://{host}:{port}")), 10)
             .await
             .expect("failed to connect to NATS");
-    let broker = Broker::<Nats>::from_client(client.clone());
+    let broker = Broker::<NatsJetStream>::from_client(client.clone());
     broker.topology().declare::<IdleTopic>().await.unwrap();
 
     let handler = CountingHandler::new();
@@ -7946,7 +7956,7 @@ async fn a_worker_pulls_again_once_its_connection_comes_back() {
             .run::<IdleTopic, _>(
                 hc,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_prefetch_count(1),
             )
@@ -8084,7 +8094,7 @@ async fn publish_dead_letter(client: &NatsClient, payload: &[u8]) {
 fn spawn_dlq_drain(
     client: &NatsClient,
     probe: &DeadLetterProbe,
-    options: ConsumerOptions<Nats>,
+    options: ConsumerOptions<NatsJetStream>,
 ) -> tokio::task::JoinHandle<Result<(), shove::ShoveError>> {
     let consumer = NatsConsumer::new(client.clone());
     let probe = probe.clone();
@@ -8147,7 +8157,7 @@ async fn dlq_drain_honours_max_message_size() {
     let drain = spawn_dlq_drain(
         &client,
         &probe,
-        ConsumerOptions::<Nats>::new()
+        ConsumerOptions::<NatsJetStream>::new()
             .with_shutdown(shutdown.clone())
             .with_max_message_size(LIMIT),
     );
@@ -8192,7 +8202,7 @@ async fn dlq_drain_survives_panicking_handle_dead() {
     let drain = spawn_dlq_drain(
         &client,
         &probe,
-        ConsumerOptions::<Nats>::new().with_shutdown(shutdown.clone()),
+        ConsumerOptions::<NatsJetStream>::new().with_shutdown(shutdown.clone()),
     );
 
     assert!(
@@ -8228,7 +8238,7 @@ async fn dlq_drain_bounds_handle_dead_by_the_handler_timeout() {
     let drain = spawn_dlq_drain(
         &client,
         &probe,
-        ConsumerOptions::<Nats>::new()
+        ConsumerOptions::<NatsJetStream>::new()
             .with_shutdown(shutdown.clone())
             .with_handler_timeout(Duration::from_millis(500)),
     );
@@ -8263,7 +8273,7 @@ async fn dlq_drain_stops_on_options_shutdown() {
     let drain = spawn_dlq_drain(
         &client,
         &probe,
-        ConsumerOptions::<Nats>::new().with_shutdown(shutdown.clone()),
+        ConsumerOptions::<NatsJetStream>::new().with_shutdown(shutdown.clone()),
     );
     wait_for_open_pull(&client, "nats-work-dlq", "nats-work-dlq-consumer").await;
 
@@ -8294,7 +8304,7 @@ async fn aborting_the_dlq_drain_aborts_its_handle_dead() {
     let drain = spawn_dlq_drain(
         &client,
         &probe,
-        ConsumerOptions::<Nats>::new().without_handler_timeout(),
+        ConsumerOptions::<NatsJetStream>::new().without_handler_timeout(),
     );
     assert!(
         probe.counter.wait_for(1, TIMEOUT).await,
@@ -8333,7 +8343,7 @@ async fn dlq_drain_pulls_one_letter_at_a_time() {
     let drain = spawn_dlq_drain(
         &client,
         &probe,
-        ConsumerOptions::<Nats>::new().with_shutdown(shutdown.clone()),
+        ConsumerOptions::<NatsJetStream>::new().with_shutdown(shutdown.clone()),
     );
 
     assert!(
@@ -8369,7 +8379,7 @@ async fn dlq_drain_works_with_a_handler_timeout_past_the_default() {
     let drain = spawn_dlq_drain(
         &client,
         &probe,
-        ConsumerOptions::<Nats>::new()
+        ConsumerOptions::<NatsJetStream>::new()
             .with_shutdown(shutdown.clone())
             .with_handler_timeout(Duration::from_secs(120)),
     );
@@ -8404,7 +8414,7 @@ async fn dlq_drain_stops_when_the_broker_closes() {
     let drain = spawn_dlq_drain(
         &client,
         &probe,
-        ConsumerOptions::<Nats>::new().with_shutdown(shutdown.clone()),
+        ConsumerOptions::<NatsJetStream>::new().with_shutdown(shutdown.clone()),
     );
     wait_for_open_pull(&client, "nats-work-dlq", "nats-work-dlq-consumer").await;
 
@@ -8432,7 +8442,7 @@ async fn dlq_drain_without_its_stream_returns_the_error() {
         NatsConsumer::new(tb.client()).run_dlq_with_options::<WorkTopic, _>(
             DeadLetterProbe::new(),
             (),
-            ConsumerOptions::<Nats>::new(),
+            ConsumerOptions::<NatsJetStream>::new(),
         ),
     )
     .await
@@ -8456,7 +8466,8 @@ async fn dlq_drain_refuses_a_broadcast_start() {
         .run_dlq_with_options::<WorkTopic, _>(
             DeadLetterProbe::new(),
             (),
-            ConsumerOptions::<Nats>::new().with_broadcast_start(shove::BroadcastStart::Head),
+            ConsumerOptions::<NatsJetStream>::new()
+                .with_broadcast_start(shove::BroadcastStart::Head),
         )
         .await
         .expect_err("a broadcast start is refused");
@@ -8511,7 +8522,7 @@ impl MessageHandler<ExitDrainTopic> for SlowToFinish {
 async fn consume_one_slow_message(
     tb: &TestBroker,
     handler: &SlowToFinish,
-    options: ConsumerOptions<Nats>,
+    options: ConsumerOptions<NatsJetStream>,
 ) -> tokio::task::JoinHandle<Result<(), shove::ShoveError>> {
     let broker = tb.broker();
     broker.topology().declare::<ExitDrainTopic>().await.unwrap();
@@ -8563,7 +8574,7 @@ async fn stream_error_exit_waits_for_in_flight_handlers() {
     let handle = consume_one_slow_message(
         &tb,
         &handler,
-        ConsumerOptions::<Nats>::new().with_max_reconnect_attempts(1),
+        ConsumerOptions::<NatsJetStream>::new().with_max_reconnect_attempts(1),
     )
     .await;
 
@@ -8607,7 +8618,7 @@ async fn shutdown_during_reconnect_backoff_waits_for_in_flight_handlers() {
     let handle = consume_one_slow_message(
         &tb,
         &handler,
-        ConsumerOptions::<Nats>::new().with_shutdown(shutdown.clone()),
+        ConsumerOptions::<NatsJetStream>::new().with_shutdown(shutdown.clone()),
     )
     .await;
 
@@ -8775,7 +8786,7 @@ async fn run_fifo_stops_its_shards_when_dropped() {
         let handler = handler.clone();
         tokio::spawn(async move {
             consumer
-                .run_fifo::<SeqAbortTopic, _>(handler, (), ConsumerOptions::<Nats>::new())
+                .run_fifo::<SeqAbortTopic, _>(handler, (), ConsumerOptions::<NatsJetStream>::new())
                 .await
         })
     };

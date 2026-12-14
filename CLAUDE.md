@@ -19,12 +19,22 @@ consumer groups, broadcast, topology, autoscaling) works across every backend.
 - **Per-backend implementations** live in `src/backends/<name>/`. Each backend
   has the same file layout: `backend.rs`, `client.rs`, `consumer.rs`,
   `consumer_group.rs`, `publisher.rs`, `topology.rs`, `autoscaler.rs`, plus
-  `constants.rs`/`headers.rs`. NATS and Redis put their ephemeral broadcast
+  `constants.rs`/`headers.rs`. NATS, NatsCore and Redis put their ephemeral broadcast
   loop in a `broadcast.rs`; Kafka, RabbitMQ and InMemory keep theirs in
   `consumer.rs`.
+  NatsCore is the exception: it implements neither `HasCoordinatedGroups` nor
+  `HasAutoscaling`, so it has neither `consumer_group.rs` nor `autoscaler.rs`.
+  It has no `constants.rs`/`headers.rs` and adds `session.rs` (the
+  subscription lifecycle and shutdown deadline), `guards.rs` (abort-safe discard
+  accounting), `observer.rs` (`ConnectionStatus` and the connection metrics) and
+  `batch.rs`.
 - The **sealed `Backend` trait** (`src/backend/mod.rs`) binds, for each marker
   type, that backend's client / publisher / consumer / topology / registry
-  types. Being sealed means external crates cannot add backends.
+  types. Being sealed means external crates cannot add backends. The one
+  registration hook is `Backend::check_registration`, which validates a topology
+  and the reconnect limit together; NatsCore uses it to refuse what core NATS
+  cannot honour. The autoscaler and queue-stats types and factories live on
+  `HasAutoscaling`, not on `Backend`.
 
 ### Backends, feature flags, marker types
 
@@ -32,7 +42,8 @@ consumer groups, broadcast, topology, autoscaling) works across every backend.
 |---|---|---|---|
 | RabbitMQ | `rabbitmq` | `RabbitMq` | `rabbitmq` |
 | AWS SNS+SQS | `aws-sns-sqs` (publisher-only: `pub-aws-sns`) | `Sqs` | `sns` |
-| NATS JetStream | `nats` | `Nats` | `nats` |
+| NATS JetStream | `nats` | `NatsJetStream` | `nats` |
+| Core NATS (no JetStream; at most once) | `nats-core` | `NatsCore` | `nats_core` |
 | Apache Kafka | `kafka` (+ `kafka-ssl`, `kafka-msk-iam`, `kafka-schema-registry`) | `Kafka` | `kafka` |
 | Redis/Valkey Streams | `redis-streams` | `Redis` | `redis` |
 | In-process | `inmemory` | `InMemory` | `inmemory` |
@@ -45,17 +56,18 @@ Other add-on features: `audit`, `metrics`, `protobuf`, `rabbitmq-transactional`.
 
 ## Capability gating
 
-Three traits in `src/backend/capability.rs` gate a public entry point to the
+Four traits in `src/backend/capability.rs` gate a public entry point to the
 backends that have the underlying broker primitive. SQS implements only
-`HasBatchConsumption`; the other two are compile errors on `Broker<Sqs>`
-rather than runtime surprises.
+`HasBatchConsumption` and `HasAutoscaling`; the other two are compile errors on
+`Broker<Sqs>` rather than runtime surprises. NatsCore implements only
+`HasBroadcast` and `HasBatchConsumption`.
 
 - `HasCoordinatedGroups` gates `Broker::consumer_group`. Kafka, RabbitMQ, NATS,
   InMemory and Redis implement it; SQS instead uses `ConsumerSupervisor`
   (`src/consumer_supervisor.rs`), which is N parallel independent pollers.
 - `HasBroadcast` gates `Broker::broadcast_subscriber` — each process gets its
   own ephemeral subscription, so every instance receives every message. Kafka,
-  RabbitMQ, NATS, InMemory and Redis implement it. SQS is excluded
+  RabbitMQ, NATS, NatsCore, InMemory and Redis implement it. SQS is excluded
   **permanently**, not pending: per-process fan-out there needs a real queue
   plus an SNS subscription whose lifecycle shove does not manage, and a leaked
   queue costs money forever.
@@ -63,6 +75,9 @@ rather than runtime surprises.
   `BatchConsumer<B>::run`. The primitive exists for **handler amortisation**
   (one flush per N messages instead of one call per message), nothing else;
   per-backend size caps live in the trait's own doc.
+- `HasAutoscaling` gates `Broker::autoscaler` / `Broker::queue_stats_provider`
+  (and the queue-depth sampler). Every backend implements it except NatsCore,
+  whose server keeps no backlog to read.
 
 The trait's own doc comment is the authoritative per-backend list — update it
 there rather than restating the table in a third place.
@@ -79,6 +94,9 @@ there rather than restating the table in a third place.
   Two backends split the mechanics out into a helper module the routing calls
   into — `src/backends/rabbitmq/router.rs` and `src/backends/sns/router.rs` —
   so a routing change there means both files, not just `consumer.rs`.
+- **NatsCore retry/DLQ routing** — `src/backends/nats_core/consumer.rs::route_outcome`.
+  Delivery is at most once and `Retry`/`Defer` run in process, so this one
+  differs from the broker-mediated backends by design.
 - **Kafka sequenced (FIFO) settling** — `src/backends/kafka/consumer.rs`:
   `FifoLoop::handle` retries in place and `FifoLoop::dead_letter` publishes
   the dead letter and settles its discard, with the commits in
@@ -86,7 +104,7 @@ there rather than restating the table in a third place.
   `route_outcome`, so a retry/DLQ fix applied to Kafka's `route_outcome`
   still misses the sequenced loop.
 - **Broadcast outcome settling** — `src/backend/broadcast.rs::settle_broadcast_outcome`,
-  shared by the Kafka, NATS and Redis broadcast loops. It does **not** go
+  shared by the Kafka, NATS, NatsCore and Redis broadcast loops. It does **not** go
   through `route_outcome`, so a retry/discard fix applied to every backend's
   `route_outcome` still misses broadcast. RabbitMQ settles broadcast through
   its own router (an AMQP delivery must be nacked on the channel it arrived

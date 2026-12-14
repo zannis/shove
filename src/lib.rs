@@ -4,7 +4,7 @@
 //! # The `Broker<B>` pattern
 //!
 //! Everything hangs off a single generic hub [`Broker<B>`], parameterised by
-//! a backend marker `B` (one of [`RabbitMq`], [`Sqs`], [`Nats`], [`Kafka`],
+//! a backend marker `B` (one of [`RabbitMq`], [`Sqs`], [`NatsJetStream`], [`Kafka`],
 //! [`Redis`], [`InMemory`], each gated on its Cargo feature). The marker
 //! binds that backend's client / publisher / consumer / topology / registry
 //! types together; the generic wrappers below delegate through the sealed
@@ -15,7 +15,7 @@
 //!    ├─ .topology()             → TopologyDeclarer<B>
 //!    ├─ .publisher().await      → Publisher<B>
 //!    ├─ .consumer_supervisor()  → ConsumerSupervisor<B>   (all backends)
-//!    ├─ .autoscaler()           → B::AutoscalerImpl       (all backends)
+//!    ├─ .autoscaler()           → B::AutoscalerImpl       (backends with `HasAutoscaling`)
 //!    ├─ .consumer_group()       → ConsumerGroup<B>        (B: HasCoordinatedGroups)
 //!    ├─ .broadcast_subscriber() → BroadcastSubscriber<B>  (B: HasBroadcast)
 //!    └─ .batch_consumer()       → BatchConsumer<B>        (B: HasBatchConsumption)
@@ -27,6 +27,8 @@
 //!   the [`HasCoordinatedGroups`] capability trait — they expose
 //!   [`Broker::consumer_group`] for min/max-bounded coordinated groups with
 //!   autoscaling.
+//! - **NatsCore** (core NATS, no JetStream) does not either: its competing
+//!   consumers run through [`ConsumerSupervisor`] as one core queue group.
 //! - **SQS** does **not**. A "group" on SQS is N parallel independent
 //!   pollers on one queue, which maps to [`ConsumerSupervisor`] (the
 //!   backend-agnostic path available on every `Broker<B>`). Calling
@@ -39,6 +41,9 @@
 //!   handler amortisation — buffering up to N messages before one flush.
 //!   Every backend implements it; see that trait for the per-backend caps
 //!   that apply.
+//! - [`HasAutoscaling`] gates [`Broker::queue_stats_provider`], the
+//!   queue-depth sampler and [`Broker::autoscaler`]. Every backend implements
+//!   it except NatsCore, whose server keeps no backlog to read.
 //!
 //! # Feature flags
 //!
@@ -62,7 +67,7 @@
 //! # Quickstart
 //!
 //! The example below uses the in-process backend so it needs no external
-//! services. Swap `InMemory` for [`RabbitMq`], [`Sqs`], [`Nats`], [`Kafka`],
+//! services. Swap `InMemory` for [`RabbitMq`], [`Sqs`], [`NatsJetStream`], [`Kafka`],
 //! or [`Redis`] — the topic definition, handler, and every call site stay
 //! identical.
 //!
@@ -196,6 +201,7 @@ mod backends;
     feature = "inmemory",
     feature = "rabbitmq",
     feature = "nats",
+    feature = "nats-core",
     feature = "kafka",
     feature = "pub-aws-sns",
     feature = "aws-sns-sqs",
@@ -206,6 +212,7 @@ pub(crate) mod retry;
     feature = "inmemory",
     feature = "rabbitmq",
     feature = "nats",
+    feature = "nats-core",
     feature = "kafka",
     feature = "redis-streams",
     feature = "aws-sns-sqs"
@@ -217,7 +224,7 @@ pub(crate) mod supervision;
 pub use audit::{AuditHandler, AuditRecord, Audited};
 pub use autoscale_metrics::AutoscaleMetrics;
 pub use backend::{
-    Backend, capability::HasBatchConsumption, capability::HasBroadcast,
+    Backend, capability::HasAutoscaling, capability::HasBatchConsumption, capability::HasBroadcast,
     capability::HasCoordinatedGroups,
 };
 pub use batch::BatchFailure;
@@ -270,8 +277,14 @@ pub use markers::InMemory;
 #[cfg_attr(docsrs, doc(cfg(feature = "kafka")))]
 pub use markers::Kafka;
 #[cfg(feature = "nats")]
-#[cfg_attr(docsrs, doc(cfg(feature = "nats")))]
+#[allow(deprecated)]
 pub use markers::Nats;
+#[cfg(feature = "nats-core")]
+#[cfg_attr(docsrs, doc(cfg(feature = "nats-core")))]
+pub use markers::NatsCore;
+#[cfg(feature = "nats")]
+#[cfg_attr(docsrs, doc(cfg(feature = "nats")))]
+pub use markers::NatsJetStream;
 #[cfg(feature = "rabbitmq")]
 #[cfg_attr(docsrs, doc(cfg(feature = "rabbitmq")))]
 pub use markers::RabbitMq;
@@ -330,13 +343,26 @@ pub mod sns {
 #[cfg_attr(docsrs, doc(cfg(feature = "nats")))]
 pub mod nats {
     pub use crate::backends::nats::NatsConfig;
+    #[allow(deprecated)]
     pub use crate::markers::Nats;
+    pub use crate::markers::NatsJetStream;
 
     pub use crate::backends::nats::{
         JetStreamStatsProvider, NatsAutoscalerBackend, NatsClient, NatsConsumer, NatsConsumerGroup,
         NatsConsumerGroupConfig, NatsConsumerGroupRegistry, NatsPublisher, NatsQueueStats,
         NatsQueueStatsProvider, NatsTopologyDeclarer,
     };
+}
+
+#[cfg(feature = "nats-core")]
+#[cfg_attr(docsrs, doc(cfg(feature = "nats-core")))]
+pub mod nats_core {
+    pub use crate::backends::nats_common::connection::NatsConfig;
+    pub use crate::backends::nats_core::{
+        ConnectionStatus, NatsCoreBatchConsumer, NatsCoreBroadcast, NatsCoreClient, NatsCoreConfig,
+        NatsCoreConsumer, NatsCorePublisher, NatsCoreTopologyDeclarer,
+    };
+    pub use crate::markers::NatsCore;
 }
 
 #[cfg(feature = "kafka")]
@@ -489,9 +515,10 @@ pub mod redis {
     pub use crate::markers::Redis;
 
     pub use crate::backends::redis::{
-        RedisAutoscalerBackend, RedisClient, RedisConfig, RedisConsumer, RedisConsumerGroup,
-        RedisConsumerGroupConfig, RedisConsumerGroupRegistry, RedisMode, RedisPublisher,
-        RedisQueueStats, RedisQueueStatsProvider, RedisTopologyDeclarer, XlenStatsProvider,
+        DEFAULT_BROADCAST_MAX_LEN, RedisAutoscalerBackend, RedisClient, RedisConfig, RedisConsumer,
+        RedisConsumerGroup, RedisConsumerGroupConfig, RedisConsumerGroupRegistry, RedisMode,
+        RedisPublisher, RedisQueueStats, RedisQueueStatsProvider, RedisTopologyDeclarer,
+        XlenStatsProvider,
     };
 
     /// Test-only escape hatches. `#[doc(hidden)]` so they don't appear in

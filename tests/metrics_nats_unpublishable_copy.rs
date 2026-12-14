@@ -36,7 +36,7 @@ use shove::SequencedTopic as _;
 use shove::broker::Broker;
 use shove::consumer::ConsumerOptions;
 use shove::handler::MessageHandler;
-use shove::markers::Nats;
+use shove::markers::NatsJetStream;
 use shove::metadata::MessageMetadata;
 use shove::nats::{NatsClient, NatsConfig, NatsConsumer};
 use shove::outcome::Outcome;
@@ -123,8 +123,8 @@ impl TestBroker {
         }
     }
 
-    fn broker(&self) -> Broker<Nats> {
-        Broker::<Nats>::from_client(self.client.clone())
+    fn broker(&self) -> Broker<NatsJetStream> {
+        Broker::<NatsJetStream>::from_client(self.client.clone())
     }
 }
 
@@ -376,7 +376,7 @@ async fn an_unpublishable_dead_letter_of_an_undecodable_message_is_discarded() {
                 .run::<Plain, _>(
                     handler,
                     (),
-                    ConsumerOptions::<Nats>::new().with_shutdown(shutdown),
+                    ConsumerOptions::<NatsJetStream>::new().with_shutdown(shutdown),
                 )
                 .await
         })
@@ -430,7 +430,7 @@ async fn a_dead_letter_over_the_stream_limit_is_discarded() {
                 .run::<Plain, _>(
                     Fixed::new(Outcome::Ack),
                     (),
-                    ConsumerOptions::<Nats>::new().with_shutdown(shutdown),
+                    ConsumerOptions::<NatsJetStream>::new().with_shutdown(shutdown),
                 )
                 .await
         })
@@ -481,7 +481,7 @@ async fn an_unpublishable_dead_letter_of_a_rejected_message_is_discarded() {
                 .run::<Plain, _>(
                     handler,
                     (),
-                    ConsumerOptions::<Nats>::new().with_shutdown(shutdown),
+                    ConsumerOptions::<NatsJetStream>::new().with_shutdown(shutdown),
                 )
                 .await
         })
@@ -531,7 +531,7 @@ async fn an_unpublishable_retry_copy_is_discarded() {
                 .run::<Retrying, _>(
                     handler,
                     (),
-                    ConsumerOptions::<Nats>::new()
+                    ConsumerOptions::<NatsJetStream>::new()
                         .with_shutdown(shutdown)
                         .with_max_retries(3),
                 )
@@ -593,7 +593,7 @@ async fn an_unpublishable_dead_letter_does_not_block_a_sequenced_shard() {
                 .run_fifo::<Sequenced, _>(
                     handler,
                     (),
-                    ConsumerOptions::<Nats>::new().with_shutdown(shutdown),
+                    ConsumerOptions::<NatsJetStream>::new().with_shutdown(shutdown),
                 )
                 .await
         })

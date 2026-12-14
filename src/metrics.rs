@@ -63,6 +63,10 @@ pub(crate) struct MetricNames {
     pub autoscaler_messages_in_flight: String,
     pub autoscaler_active_consumers: String,
     pub backend_errors_total: String,
+    pub connection_events_total: String,
+    pub connection_gap_seconds: String,
+    pub connection_gaps_unknown_total: String,
+    pub connection_outage_seconds: String,
 }
 
 #[allow(dead_code)] // used by emission helpers when the `metrics` feature is on
@@ -85,6 +89,10 @@ pub(crate) fn names() -> &'static MetricNames {
             autoscaler_messages_in_flight: format!("{p}_autoscaler_messages_in_flight"),
             autoscaler_active_consumers: format!("{p}_autoscaler_active_consumers"),
             backend_errors_total: format!("{p}_backend_errors_total"),
+            connection_events_total: format!("{p}_connection_events_total"),
+            connection_gap_seconds: format!("{p}_connection_gap_seconds"),
+            connection_gaps_unknown_total: format!("{p}_connection_gaps_unknown_total"),
+            connection_outage_seconds: format!("{p}_connection_outage_seconds"),
         }
     })
 }
@@ -201,6 +209,13 @@ pub(crate) enum FailReason {
     /// not be published either. Emitted after the handler ran, once per
     /// delivery, by Kafka only.
     RepublishFailed,
+    /// The NATS client dropped an incoming message because the
+    /// subscription's buffer was full. NatsCore only, recorded once per
+    /// slow-consumer event under `topic="unknown"`, because async-nats names
+    /// only the subscription id and exposes no way to map it to a topic. A
+    /// lower bound: the client drops an event when its 128-slot event channel
+    /// is full, and the message it reports on is still uncounted.
+    SlowConsumer,
 }
 
 #[allow(dead_code)]
@@ -218,6 +233,7 @@ impl FailReason {
             FailReason::SchemaUnavailable => "schema_unavailable",
             FailReason::Malformed => "malformed",
             FailReason::RepublishFailed => "republish_failed",
+            FailReason::SlowConsumer => "slow_consumer",
         }
     }
 
@@ -238,14 +254,16 @@ impl FailReason {
     }
 }
 
-/// Backend identifier label values used in `backend_errors_total`.
-#[derive(Debug, Clone, Copy)]
+/// Backend identifier label values used in `backend_errors_total` and the
+/// `connection_*` metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(dead_code)]
 pub(crate) enum BackendLabel {
     InMemory,
     RabbitMq,
     Kafka,
     Nats,
+    NatsCore,
     Redis,
     SnsSqs,
 }
@@ -258,8 +276,29 @@ impl BackendLabel {
             BackendLabel::RabbitMq => "rabbitmq",
             BackendLabel::Kafka => "kafka",
             BackendLabel::Nats => "nats",
+            BackendLabel::NatsCore => "nats_core",
             BackendLabel::Redis => "redis",
             BackendLabel::SnsSqs => "sns_sqs",
+        }
+    }
+}
+
+/// Event label values for `connection_events_total{event}`.
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
+pub(crate) enum ConnectionEvent {
+    Disconnected,
+    Reconnected,
+    ServerError,
+}
+
+#[allow(dead_code)]
+impl ConnectionEvent {
+    pub(crate) fn as_label(self) -> &'static str {
+        match self {
+            ConnectionEvent::Disconnected => "disconnected",
+            ConnectionEvent::Reconnected => "reconnected",
+            ConnectionEvent::ServerError => "server_error",
         }
     }
 }
@@ -390,6 +429,26 @@ pub(crate) fn record_discarded(topic: &str, group: Option<&str>, reason: FailRea
 #[allow(dead_code)] // Callers gated behind backend features.
 pub(crate) fn record_discarded(_: &str, _: Option<&str>, _: FailReason) {}
 
+/// `record_discarded` for `count` messages at once.
+#[cfg(feature = "metrics")]
+#[allow(dead_code)] // Callers gated behind backend features.
+pub(crate) fn record_discarded_n(topic: &str, group: Option<&str>, reason: FailReason, count: u64) {
+    if count == 0 {
+        return;
+    }
+    ::metrics::counter!(
+        names().messages_discarded_total.as_str(),
+        "topic" => topic.to_string(),
+        "consumer_group" => group_label(group).to_string(),
+        "reason" => reason.as_label(),
+    )
+    .increment(count);
+}
+
+#[cfg(not(feature = "metrics"))]
+#[allow(dead_code)] // Callers gated behind backend features.
+pub(crate) fn record_discarded_n(_: &str, _: Option<&str>, _: FailReason, _: u64) {}
+
 /// Record a message being retired by a *terminal outcome* — retry-budget
 /// exhaustion or an explicit [`Outcome::Reject`] — and return the pending
 /// `messages_discarded_total` increment for the caller to [confirm] once the
@@ -444,6 +503,18 @@ pub(crate) fn record_discarded(_: &str, _: Option<&str>, _: FailReason) {}
 ///   tell. Read the counter as: complete for consume-path drops on Kafka,
 ///   RabbitMQ and InMemory; a lower bound everywhere else, and on every
 ///   `run_dlq` drain.
+/// - **NatsCore is a lower bound by construction.** Core NATS keeps no copy
+///   of a delivered message, so the consumer counts one as discarded when it
+///   drops it: a terminal outcome with no DLQ, a dead letter refused before
+///   the client enqueued it, and, under `FailReason::Timeout`, every message
+///   still buffered, held for a `Retry` or `Defer`, or in a handler when the
+///   consumer shuts down or is aborted. An enqueued dead letter is never
+///   counted, whether or not the flush after it succeeded. Uncounted: messages
+///   that reach the subscription after its shutdown drain spent its poll
+///   budget (`subscription_capacity`, capped at 4096), slow-consumer drops
+///   whose event async-nats lost, and `run_dlq`'s drops. The slow-consumer
+///   drops it does report are counted under `topic="unknown"` and
+///   `reason="slow_consumer"`, since async-nats cannot name their topic.
 /// - **Not every terminal outcome is a discard.** SNS/SQS deliberately never
 ///   calls this: its reject path deletes nothing, it makes the message visible
 ///   again for AWS-side redrive. See `backends::sns::router::route_reject`.
@@ -856,6 +927,69 @@ pub(crate) fn record_backend_error(backend: BackendLabel, kind: BackendErrorKind
 #[allow(dead_code)] // Callers gated behind backend features.
 pub(crate) fn record_backend_error(_: BackendLabel, _: BackendErrorKind) {}
 
+#[cfg(feature = "metrics")]
+#[allow(dead_code)] // Callers gated behind backend features.
+pub(crate) fn record_connection_events(backend: BackendLabel, event: ConnectionEvent, count: u64) {
+    if count == 0 {
+        return;
+    }
+    ::metrics::counter!(
+        names().connection_events_total.as_str(),
+        "backend" => backend.as_str(),
+        "event" => event.as_label(),
+    )
+    .increment(count);
+}
+
+#[cfg(not(feature = "metrics"))]
+#[allow(dead_code)] // Callers gated behind backend features.
+pub(crate) fn record_connection_events(_: BackendLabel, _: ConnectionEvent, _: u64) {}
+
+#[cfg(feature = "metrics")]
+#[allow(dead_code)] // Callers gated behind backend features.
+pub(crate) fn record_connection_gap(backend: BackendLabel, gap: std::time::Duration) {
+    ::metrics::histogram!(
+        names().connection_gap_seconds.as_str(),
+        "backend" => backend.as_str(),
+    )
+    .record(gap.as_secs_f64());
+}
+
+#[cfg(not(feature = "metrics"))]
+#[allow(dead_code)] // Callers gated behind backend features.
+pub(crate) fn record_connection_gap(_: BackendLabel, _: std::time::Duration) {}
+
+#[cfg(feature = "metrics")]
+#[allow(dead_code)] // Callers gated behind backend features.
+pub(crate) fn record_connection_gaps_unknown(backend: BackendLabel, count: u64) {
+    if count == 0 {
+        return;
+    }
+    ::metrics::counter!(
+        names().connection_gaps_unknown_total.as_str(),
+        "backend" => backend.as_str(),
+    )
+    .increment(count);
+}
+
+#[cfg(not(feature = "metrics"))]
+#[allow(dead_code)] // Callers gated behind backend features.
+pub(crate) fn record_connection_gaps_unknown(_: BackendLabel, _: u64) {}
+
+#[cfg(feature = "metrics")]
+#[allow(dead_code)] // Callers gated behind backend features.
+pub(crate) fn record_connection_outage(backend: BackendLabel, seconds: f64) {
+    ::metrics::gauge!(
+        names().connection_outage_seconds.as_str(),
+        "backend" => backend.as_str(),
+    )
+    .set(seconds);
+}
+
+#[cfg(not(feature = "metrics"))]
+#[allow(dead_code)] // Callers gated behind backend features.
+pub(crate) fn record_connection_outage(_: BackendLabel, _: f64) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -905,6 +1039,22 @@ mod tests {
             n.backend_errors_total.as_str(),
             "shove_backend_errors_total"
         );
+        assert_eq!(
+            n.connection_events_total.as_str(),
+            "shove_connection_events_total"
+        );
+        assert_eq!(
+            n.connection_gap_seconds.as_str(),
+            "shove_connection_gap_seconds"
+        );
+        assert_eq!(
+            n.connection_gaps_unknown_total.as_str(),
+            "shove_connection_gaps_unknown_total"
+        );
+        assert_eq!(
+            n.connection_outage_seconds.as_str(),
+            "shove_connection_outage_seconds"
+        );
     }
 
     #[test]
@@ -921,6 +1071,7 @@ mod tests {
         assert_eq!(BackendLabel::RabbitMq.as_str(), "rabbitmq");
         assert_eq!(BackendLabel::Kafka.as_str(), "kafka");
         assert_eq!(BackendLabel::Nats.as_str(), "nats");
+        assert_eq!(BackendLabel::NatsCore.as_str(), "nats_core");
         assert_eq!(BackendLabel::Redis.as_str(), "redis");
         assert_eq!(BackendLabel::SnsSqs.as_str(), "sns_sqs");
     }
@@ -991,6 +1142,7 @@ mod tests {
             (FailReason::SchemaUnavailable, "schema_unavailable"),
             (FailReason::Malformed, "malformed"),
             (FailReason::RepublishFailed, "republish_failed"),
+            (FailReason::SlowConsumer, "slow_consumer"),
         ];
         for (reason, label) in all {
             assert_eq!(reason.as_label(), label, "label changed for {reason:?}");

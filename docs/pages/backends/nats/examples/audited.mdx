@@ -49,7 +49,7 @@ Each audit record has its own UUID, because the example sets no `x-trace-id`. Th
 
 ### Consumer group path for audited consumers
 
-Unlike the NATS sequenced example (which drops to `NatsConsumer::run_fifo`), this example uses the generic `Broker\<Nats\>` consumer group API. `broker.consumer_group()` creates a `ConsumerGroup\<Nats\>`, and `group.register` binds the audited factory `|| PaymentHandler.audited(StdoutAuditHandler)` to `Payments`. The `NatsConsumerGroupConfig::new(1..=1)` starts exactly one worker, keeping output strictly ordered for readability.
+Unlike the NATS sequenced example (which drops to `NatsConsumer::run_fifo`), this example uses the generic `Broker\<NatsJetStream\>` consumer group API. `broker.consumer_group()` creates a `ConsumerGroup\<NatsJetStream\>`, and `group.register` binds the audited factory `|| PaymentHandler.audited(StdoutAuditHandler)` to `Payments`. The `NatsConsumerGroupConfig::new(1..=1)` starts exactly one worker, keeping output strictly ordered for readability.
 
 ### `StdoutAuditHandler` as a `Clone` type
 

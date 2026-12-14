@@ -16,7 +16,7 @@ use crate::error::{Result, ShoveError};
 #[cfg(feature = "kafka")]
 use crate::markers::Kafka;
 #[cfg(feature = "nats")]
-use crate::markers::Nats;
+use crate::markers::NatsJetStream;
 #[cfg(feature = "rabbitmq")]
 use crate::markers::RabbitMq;
 #[cfg(feature = "aws-sns-sqs")]
@@ -865,7 +865,7 @@ impl ConsumerOptions<Sqs> {
 
 #[cfg(feature = "nats")]
 #[cfg_attr(docsrs, doc(cfg(feature = "nats")))]
-impl ConsumerOptions<Nats> {
+impl ConsumerOptions<NatsJetStream> {
     /// Cap the `max_ack_pending` of a durable consumer this consumer creates,
     /// which is otherwise unbounded. See
     /// [`max_ack_pending`](Self::max_ack_pending): the cap is shared by every
@@ -1211,7 +1211,7 @@ mod tests {
     type TestBackend = Kafka;
 
     #[cfg(all(not(feature = "inmemory"), not(feature = "kafka"), feature = "nats"))]
-    type TestBackend = Nats;
+    type TestBackend = NatsJetStream;
 
     #[cfg(all(
         not(feature = "inmemory"),
@@ -1846,14 +1846,14 @@ mod tests {
     #[cfg(feature = "nats")]
     #[test]
     fn nats_with_max_ack_pending_sets_value() {
-        let opts = ConsumerOptions::<Nats>::new().with_max_ack_pending(128);
+        let opts = ConsumerOptions::<NatsJetStream>::new().with_max_ack_pending(128);
         assert_eq!(opts.max_ack_pending, Some(128));
     }
 
     #[cfg(feature = "nats")]
     #[test]
     fn nats_with_max_ack_pending_allows_unbounded_sentinel() {
-        let opts = ConsumerOptions::<Nats>::new().with_max_ack_pending(-1);
+        let opts = ConsumerOptions::<NatsJetStream>::new().with_max_ack_pending(-1);
         assert_eq!(opts.max_ack_pending, Some(-1));
     }
 
@@ -1861,14 +1861,14 @@ mod tests {
     #[test]
     #[should_panic(expected = "max_ack_pending (0) must be positive")]
     fn nats_with_max_ack_pending_panics_on_zero() {
-        let _ = ConsumerOptions::<Nats>::new().with_max_ack_pending(0);
+        let _ = ConsumerOptions::<NatsJetStream>::new().with_max_ack_pending(0);
     }
 
     #[cfg(feature = "nats")]
     #[test]
     #[should_panic(expected = "max_ack_pending (-2) must be positive")]
     fn nats_with_max_ack_pending_panics_on_negative_other_than_unbounded() {
-        let _ = ConsumerOptions::<Nats>::new().with_max_ack_pending(-2);
+        let _ = ConsumerOptions::<NatsJetStream>::new().with_max_ack_pending(-2);
     }
 
     #[test]

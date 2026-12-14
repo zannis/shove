@@ -43,7 +43,7 @@ use tokio_util::sync::CancellationToken;
 use shove::broker::Broker;
 use shove::consumer::ConsumerOptions;
 use shove::handler::MessageHandler;
-use shove::markers::Nats;
+use shove::markers::NatsJetStream;
 use shove::metadata::MessageMetadata;
 use shove::nats::{NatsClient, NatsConfig, NatsConsumer};
 use shove::outcome::Outcome;
@@ -126,8 +126,8 @@ impl TestBroker {
         }
     }
 
-    fn broker(&self) -> Broker<Nats> {
-        Broker::<Nats>::from_client(self.client.clone())
+    fn broker(&self) -> Broker<NatsJetStream> {
+        Broker::<NatsJetStream>::from_client(self.client.clone())
     }
 
     fn client(&self) -> NatsClient {
@@ -254,7 +254,7 @@ async fn a_reject_is_counted_as_discarded_only_when_its_ack_is_confirmed() {
             .run::<UnconfirmedAckTopic, _>(
                 handler,
                 (),
-                ConsumerOptions::<Nats>::new()
+                ConsumerOptions::<NatsJetStream>::new()
                     .with_shutdown(sc)
                     .with_max_retries(0)
                     .with_prefetch_count(1),

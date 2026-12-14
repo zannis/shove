@@ -12,7 +12,7 @@
 
 use serde::{Deserialize, Serialize};
 use shove::broker::Broker;
-use shove::markers::Nats;
+use shove::markers::NatsJetStream;
 use shove::nats::{NatsClient, NatsConfig};
 use shove::topology::TopologyBuilder;
 use std::time::Duration;
@@ -52,7 +52,7 @@ async fn concurrent_batches_beyond_the_ack_budget_all_complete() {
         NatsClient::connect_with_retry(&NatsConfig::new(format!("nats://{host}:{port}")), 10)
             .await
             .expect("failed to connect to NATS");
-    let broker = Broker::<Nats>::from_client(client.clone());
+    let broker = Broker::<NatsJetStream>::from_client(client.clone());
     broker.topology().declare::<InflightTopic>().await.unwrap();
     let publisher = broker.publisher().await.unwrap();
 

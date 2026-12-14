@@ -293,6 +293,7 @@ mod settle_batch_outcome_tests {
     feature = "redis-streams",
     feature = "rabbitmq",
     feature = "nats",
+    feature = "nats-core",
     feature = "aws-sns-sqs"
 ))]
 pub(crate) mod settling {
@@ -413,7 +414,8 @@ pub(crate) mod settling {
         feature = "inmemory",
         feature = "redis-streams",
         feature = "rabbitmq",
-        feature = "nats"
+        feature = "nats",
+        feature = "nats-core"
     ))]
     pub(crate) const PREALLOC_CAP: usize = 4096;
 

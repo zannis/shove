@@ -27,7 +27,7 @@ use testcontainers_modules::nats::{Nats as NatsContainer, NatsServerCmd};
 use shove::nats::{NatsClient, NatsConfig};
 use shove::topology::TopologyBuilder;
 use shove::{
-    Broker, ConsumerOptions, MessageHandler, MessageMetadata, Nats, NatsRetention,
+    Broker, ConsumerOptions, MessageHandler, MessageMetadata, NatsJetStream, NatsRetention,
     NatsStreamConfig, Outcome, define_topic,
 };
 
@@ -117,8 +117,8 @@ impl TestBroker {
         }
     }
 
-    fn broker(&self) -> Broker<Nats> {
-        Broker::<Nats>::from_client(self.client.clone())
+    fn broker(&self) -> Broker<NatsJetStream> {
+        Broker::<NatsJetStream>::from_client(self.client.clone())
     }
 
     /// Consumers currently on `stream`. Empty is the AC6 assertion: an
@@ -728,7 +728,7 @@ async fn a_subscription_survives_a_nats_restart() {
     // create a fresh one. Publishing repeatedly because a reconnect that lands
     // after a given publish is *expected* to have missed it — the delivery gap
     // is in contract, the permanent death is not.
-    let broker2 = Broker::<Nats>::from_client(
+    let broker2 = Broker::<NatsJetStream>::from_client(
         NatsClient::connect_with_retry(&NatsConfig::new(format!("nats://{host}:{host_port}")), 60)
             .await
             .expect("reconnect publisher client"),

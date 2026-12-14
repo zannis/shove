@@ -75,6 +75,10 @@ shove::metrics::set_prefix("billing_shove");
 | `shove_autoscaler_messages_in_flight` | gauge | `consumer_group` |
 | `shove_autoscaler_active_consumers` | gauge | `consumer_group` |
 | `shove_backend_errors_total` | counter | `backend`, `kind` |
+| `shove_connection_events_total` | counter | `backend`, `event` |
+| `shove_connection_gap_seconds` | histogram | `backend` |
+| `shove_connection_gaps_unknown_total` | counter | `backend` |
+| `shove_connection_outage_seconds` | gauge | `backend` |
 
 **Label values:**
 
@@ -105,7 +109,9 @@ shove::metrics::set_prefix("billing_shove");
 - `reason` on `messages_discarded_total`: the same values, minus the ones that cannot be terminal on the backend in question. This counter increments *in addition* to `messages_failed_total`, only when the message was actually retired with nowhere to go — the topic declares **no DLQ**, or a DLQ was declared and the publish to it failed. On Kafka's single-message and sequenced consumers that second case is only a dead letter that can never be published, too large for the producer or the broker or invalid to the broker; one that fails and may land later retires nothing, and the message is redelivered. Any non-zero rate is data loss. It is not a strict subset of `messages_failed_total`: a `FailAll` cascade adds a discard without adding a failure. See [Alerting on silent discards](#alerting-on-silent-discards).
 - `direction` on `autoscaler_decisions_total`: `up`, `down`, `hold`.
 - `shove_autoscaler_messages_ready`, `shove_autoscaler_messages_in_flight`, and `shove_autoscaler_active_consumers` are emitted once per group on every autoscaler poll, carrying only the `consumer_group` label. They expose the raw signal the scaling decision is made from: backlog waiting, messages in flight, and the live consumer count. Watching `messages_ready` stay high while `active_consumers` is flat at `max` is the canonical "saturated / scaling commands not keeping up" signal. If you do **not** autoscale, these go silent — use `shove_queue_backlog` instead, see [Queue depth without the autoscaler](#queue-depth-without-the-autoscaler).
-- `backend` on `backend_errors_total`: `inmemory`, `rabbitmq`, `kafka`, `nats`, `sns_sqs`, `redis`.
+- `backend` on `backend_errors_total` and on all four connection metrics (`connection_events_total`, `connection_gap_seconds`, `connection_gaps_unknown_total`, `connection_outage_seconds`): `inmemory`, `rabbitmq`, `kafka`, `nats`, `nats_core`, `sns_sqs`, `redis`.
+- `reason="slow_consumer"` on `messages_discarded_total`: core NATS dropped a message because a subscription's buffer (`subscription_capacity`) was full. NatsCore only. The sample carries `topic="unknown"`, because async-nats 0.52 reports the dropped subscription but gives no way to map it to a topic.
+- `event` on `connection_events_total`: `disconnected`, `reconnected`, `server_error`. NatsCore only.
 - `kind` on `backend_errors_total`: `connection`, `publish`, `consume`, `topology`, `ack`.
 - `topic`: the queue name from the topology (`QueueTopology::queue()`) — including on the dedicated DLQ-drain consumers (`run_dlq`), which label their samples with the **source** topic rather than the DLQ name, so a topic's main-path and DLQ-path series stay summable under one `topic`. To separate them, filter on `consumer_group` instead.
 - `consumer_group`: the group name set by a coordinated group registry, set explicitly with `ConsumerOptions::with_consumer_group` (or `BatchConsumerOptions::with_consumer_group` on any `Broker::batch_consumer()` — the label is the same logical group name on every entry point, generic or backend-specific), or `"default"` when the consumer was registered through `ConsumerSupervisor` directly. It is **always** that logical name, never a backend's own group identifier — on Kafka in particular it is not the `group.id`, which stays in the consumer's startup log line and the broker's own tooling. Every consume entrypoint reports it the same way, so `sum by (consumer_group)` over a topic consumed with `run`, `run_fifo` and `run_batch` returns one series, not three. A dedicated DLQ drain follows the same rule: it reports `"default"` unless it was given a group explicitly, never the internal `{dlq}-consumer` id it joins under on Kafka. A broadcast subscription reports whatever its `ConsumerOptions` carried, and `"default"` otherwise, so name its group explicitly if you want its series separable from the topic's other readers.
@@ -124,6 +130,17 @@ If you want *retired-without-ack*, the counter you want is `shove_messages_disca
 `shove_backend_errors_total` covers the most operationally-meaningful error sites (connection drops, topology conflicts, broker NACKs, consume-stream closures, ack failures); not every possible internal `Err` propagation produces a counter increment. Treat the counter as a "something is wrong with backend X" signal rather than an exhaustive error count.
 
 `shove_messages_published_total` increments once per message in a batch publish, matching what consumers see downstream. `shove_message_publish_duration_seconds` records one sample per batch (the user-observable call latency). Empty batches are no-ops and emit no events.
+
+### NatsCore connection metrics
+
+Core NATS stores nothing, so a message published while a client is disconnected is lost to it. These four series, emitted by NatsCore only, tell you when that window opened and how long it lasted:
+
+- `shove_connection_events_total{backend,event}` counts `disconnected`, `reconnected` and `server_error` events.
+- `shove_connection_gap_seconds{backend}` is a histogram of completed outage lengths.
+- `shove_connection_gaps_unknown_total{backend}` counts reconnects whose outage length could not be measured, because the disconnect was never observed or several reconnects fell between two observations.
+- `shove_connection_outage_seconds{backend}` is a gauge holding the backend's longest current outage across its clients, and `0` while all are connected.
+
+Gap lengths are estimates, accurate to about 1 s. `Broker::<NatsCore>::connection_status()` exposes the same state in process.
 
 ### Queue depth without the autoscaler
 
@@ -175,7 +192,7 @@ TopologyBuilder::new("prices").dlq_named("prices-dlq").build()
 
 Four limits worth knowing:
 
-- **Coverage is per backend.** Kafka, RabbitMQ and the in-memory backend count every drop on the consume path — retry-budget exhaustion, explicit rejects, poisoned sequence keys, and pre-handler oversize/deserialize rejections (single-message and batch alike; on Kafka a pre-handler discard settles against the commit that actually retires the offset, exactly like its terminal-outcome path). NATS and Redis Streams count the terminal-outcome path only; their pre-handler rejections route to the DLQ separately and are **not** counted yet — on those two backends, treat the counter as a lower bound on dropped messages.
+- **Coverage is per backend.** Kafka, RabbitMQ and the in-memory backend count every drop on the consume path — retry-budget exhaustion, explicit rejects, poisoned sequence keys, and pre-handler oversize/deserialize rejections (single-message and batch alike; on Kafka a pre-handler discard settles against the commit that actually retires the offset, exactly like its terminal-outcome path). NatsCore counts what it drops itself and is a lower bound by construction: slow-consumer drops async-nats did not report, drops past the shutdown drain budget and the drain race window are not counted. NATS and Redis Streams count the terminal-outcome path only; their pre-handler rejections route to the DLQ separately and are **not** counted yet — on those two backends, treat the counter as a lower bound on dropped messages.
 - **The DLQ drain loop is not covered, on any backend.** A dead message that `run_dlq` cannot decode — or that fails its size gate — is acknowledged and dropped with no discard recorded, and a drained message never re-enters a DLQ, so that drop is final. The only evidence is a `WARN` log line. If you run typed DLQ drains against topics whose dead messages can be undecodable (a poison payload usually is, by definition), do not read a flat `shove_messages_discarded_total` as "nothing is being lost in the drain".
 - **SNS/SQS never increments it, by design.** SQS's terminal path deletes nothing: it sets the message's visibility timeout to zero, which hands it back to the queue. Whether it then reaches a DLQ is decided by the queue's AWS-side redrive policy, which `shove` does not own — and with no redrive policy the message cycles until the retention period expires rather than being discarded. Counting that as a discard would be wrong twice: the message still exists, and its receive count stays above the budget, so every later receive would count the same message again. On SQS, alert on the `WARN` line and on `shove_messages_failed_total{reason="max_retries_exceeded"}` instead, and configure a redrive policy on the queue.
 - **A slow handler that keeps timing out** will burn retry budget and eventually land here. If that is the failure mode you are seeing, `ConsumerOptions::with_handler_timeout_outcome` lets a timeout resolve to something other than `Retry` so a slow consumer stops consuming budget — see [Handlers](/concepts/handlers).
