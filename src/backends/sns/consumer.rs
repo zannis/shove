@@ -31,7 +31,10 @@ use crate::metadata::{DeadMessageMetadata, MessageMetadata};
 use crate::metrics;
 use crate::outcome::Outcome;
 use crate::retry::Backoff;
-use crate::routing::{drain_timeout_outcome, handler_timeout_outcome, shutdown_drain_timeout};
+use crate::routing::{
+    RetryDecision, budget_spent, decide_retry, drain_timeout_outcome, handler_timeout_outcome,
+    shutdown_drain_timeout,
+};
 use crate::topic::{NotSequenced, SequencedTopic, Topic};
 use crate::topology::{QueueTopology, SequenceFailure};
 use crate::{DEFAULT_MAX_MESSAGE_SIZE, Sqs};
@@ -584,6 +587,7 @@ where
                 queue_url,
                 topology,
                 group.as_deref(),
+                options.max_retries,
                 done,
                 outcome,
                 &mut pending_acks,
@@ -624,7 +628,7 @@ where
             let receipt_handle = msg.receipt_handle().unwrap_or_default().to_string();
             let retry_count = router::get_retry_count(&msg);
 
-            if retry_count >= options.max_retries {
+            if budget_spent(retry_count, options.max_retries) {
                 warn!(
                     queue_url,
                     retry_count,
@@ -800,6 +804,7 @@ where
                     queue_url,
                     topology,
                     group.as_deref(),
+                    options.max_retries,
                     done,
                     outcome,
                     &mut pending_acks,
@@ -850,7 +855,17 @@ async fn drain_and_settle(
     while let Ok(Some((done, outcome))) =
         tokio::time::timeout(drain_timeout, in_flight.next()).await
     {
-        settle_completed(sqs, queue_url, topology, group, done, outcome, pending_acks).await;
+        settle_completed(
+            sqs,
+            queue_url,
+            topology,
+            group,
+            options.max_retries,
+            done,
+            outcome,
+            pending_acks,
+        )
+        .await;
         flush_acks(sqs, queue_url, pending_acks, "during drain").await;
     }
     for done in in_flight.take_remaining() {
@@ -868,6 +883,7 @@ async fn drain_and_settle(
             queue_url,
             topology,
             group,
+            options.max_retries,
             done,
             resolved,
             pending_acks,
@@ -898,11 +914,13 @@ async fn flush_acks(
 
 /// Settles one completed handler: an Ack joins the pending delete batch, any
 /// other outcome flushes that batch and is routed individually.
+#[allow(clippy::too_many_arguments)]
 async fn settle_completed(
     sqs: &aws_sdk_sqs::Client,
     queue_url: &str,
     topology: &'static QueueTopology,
     group: Option<&str>,
+    max_retries: u32,
     done: PendingMessage,
     outcome: Outcome,
     pending_acks: &mut Vec<String>,
@@ -925,15 +943,16 @@ async fn settle_completed(
         outcome,
         topology,
         done.retry_count,
+        max_retries,
         group,
     )
     .await;
 }
 
-/// Route a completed message based on its outcome.
+/// Route a completed message based on its outcome, through [`decide_retry`].
 ///
-/// `body` and `message_attributes` are accessed lazily: only the Retry and
-/// Defer arms need them, so the common Ack path pays no extraction cost.
+/// `body` and `message_attributes` are accessed lazily: only the re-sending
+/// arms need them, so the common Ack path pays no extraction cost.
 #[allow(clippy::too_many_arguments)]
 async fn route_outcome(
     sqs: &aws_sdk_sqs::Client,
@@ -943,50 +962,59 @@ async fn route_outcome(
     outcome: Outcome,
     topology: &'static QueueTopology,
     retry_count: u32,
+    max_retries: u32,
     // Consumer-group label propagated to `metrics::record_failed` on
     // `Outcome::Reject` — matches Kafka/NATS/Redis/RabbitMQ `route_outcome`.
     group: Option<&str>,
 ) {
-    match outcome {
-        Outcome::Ack => {
+    let body = || msg.body().unwrap_or_default();
+    let empty_attrs = HashMap::new();
+    let attrs = || msg.message_attributes().unwrap_or(&empty_attrs);
+    match decide_retry(&outcome, retry_count, max_retries) {
+        RetryDecision::Ack => {
             router::route_ack(sqs, queue_url, receipt_handle).await;
         }
-        Outcome::Retry => {
-            let body = msg.body().unwrap_or_default();
-            let empty_attrs = HashMap::new();
-            let attrs = msg.message_attributes().unwrap_or(&empty_attrs);
+        RetryDecision::Dlq { reason } => match metrics::FailReason::for_dlq_reason(reason) {
+            metrics::FailReason::MaxRetriesExceeded => {
+                warn!(
+                    queue_url,
+                    retry_count,
+                    max_retries,
+                    "message exceeded max retries, re-sending it past its budget for redrive"
+                );
+                router::route_exhausted(
+                    sqs,
+                    queue_url,
+                    receipt_handle,
+                    body(),
+                    attrs(),
+                    retry_count,
+                )
+                .await;
+            }
+            reason => {
+                router::route_reject(sqs, queue_url, receipt_handle, topology, group, reason).await
+            }
+        },
+        RetryDecision::Hold { increment: true } => {
             router::route_retry(
                 sqs,
                 queue_url,
                 receipt_handle,
-                body,
-                attrs,
+                body(),
+                attrs(),
                 topology,
                 retry_count,
             )
             .await;
         }
-        Outcome::Reject => {
-            router::route_reject(
-                sqs,
-                queue_url,
-                receipt_handle,
-                topology,
-                group,
-                metrics::FailReason::Rejected,
-            )
-            .await
-        }
-        Outcome::Defer => {
-            let body = msg.body().unwrap_or_default();
-            let empty_attrs = HashMap::new();
-            let attrs = msg.message_attributes().unwrap_or(&empty_attrs);
+        RetryDecision::Hold { increment: false } => {
             router::route_defer(
                 sqs,
                 queue_url,
                 receipt_handle,
-                body,
-                attrs,
+                body(),
+                attrs(),
                 topology,
                 retry_count,
             )
@@ -1323,8 +1351,8 @@ where
             };
             debug!(queue_url, sequence_key = %key, ?outcome, "message handled (sequenced)");
 
-            match outcome {
-                Outcome::Ack => {
+            match decide_sequenced(&outcome, retry_count, options.max_retries, queue_url, &key) {
+                RetryDecision::Ack => {
                     if router::route_ack(sqs, queue_url, &receipt_handle).await {
                         held_counts.forget(&message_id);
                     }
@@ -1349,7 +1377,7 @@ where
                     )
                     .await;
                 }
-                Outcome::Reject => {
+                RetryDecision::Dlq { reason } => {
                     held_counts.forget(&message_id);
                     if on_failure == SequenceFailure::FailAll {
                         info!(
@@ -1365,7 +1393,7 @@ where
                         &receipt_handle,
                         topology,
                         group.as_deref(),
-                        metrics::FailReason::Rejected,
+                        metrics::FailReason::for_dlq_reason(reason),
                     )
                     .await;
                     in_flight_count = in_flight_count.saturating_sub(1);
@@ -1389,25 +1417,7 @@ where
                     )
                     .await;
                 }
-                Outcome::Retry => {
-                    let delay = router::route_retry_fifo(
-                        sqs,
-                        queue_url,
-                        &receipt_handle,
-                        topology,
-                        retry_count,
-                    )
-                    .await;
-                    held_counts.await_retry(&message_id, delay.saturating_add(queue_window));
-                    in_flight_count = in_flight_count.saturating_sub(1);
-                    key_states.insert(key, KeyState::AwaitingRetry { message_id });
-                }
-                Outcome::Defer => {
-                    warn!(
-                        queue_url,
-                        sequence_key = %key,
-                        "Defer is not supported on sequenced (FIFO) consumers, treating as Retry"
-                    );
+                RetryDecision::Hold { .. } => {
                     let delay = router::route_retry_fifo(
                         sqs,
                         queue_url,
@@ -1635,7 +1645,7 @@ where
                     }
 
                     // ── Max retries check ──
-                    if retry_count >= options.max_retries {
+                    if budget_spent(retry_count, options.max_retries) {
                         held_counts.forget(&message_id);
                         warn!(
                             queue_url,
@@ -1830,6 +1840,37 @@ async fn requeue_pending(
     }
 }
 
+/// [`decide_retry`] for a sequenced consumer. A FIFO queue has no per-message
+/// delay, so a `Defer` waits like a `Retry` and spends the retry budget.
+fn decide_sequenced(
+    outcome: &Outcome,
+    retry_count: u32,
+    max_retries: u32,
+    queue_url: &str,
+    key: &str,
+) -> RetryDecision {
+    let outcome = match outcome {
+        Outcome::Defer => {
+            warn!(
+                queue_url,
+                sequence_key = %key,
+                "Defer is not supported on sequenced (FIFO) consumers, treating as Retry"
+            );
+            &Outcome::Retry
+        }
+        other => other,
+    };
+    let decision = decide_retry(outcome, retry_count, max_retries);
+    if matches!(outcome, Outcome::Retry) && matches!(decision, RetryDecision::Dlq { .. }) {
+        warn!(
+            queue_url,
+            sequence_key = %key,
+            retry_count, max_retries, "message exceeded max retries, rejecting"
+        );
+    }
+    decision
+}
+
 /// Releases the buffered messages, then settles the running handlers.
 ///
 /// The buffered ones go first: they were never dispatched, so a visibility-0
@@ -1880,37 +1921,22 @@ async fn drain_on_shutdown(
                 ?outcome,
                 "draining in-flight message on shutdown"
             );
-            match outcome {
-                Outcome::Ack => {
+            match decide_sequenced(&outcome, retry_count, options.max_retries, queue_url, &key) {
+                RetryDecision::Ack => {
                     router::route_ack(sqs, queue_url, &receipt_handle).await;
                 }
-                Outcome::Reject => {
+                RetryDecision::Dlq { reason } => {
                     router::route_reject(
                         sqs,
                         queue_url,
                         &receipt_handle,
                         topology,
                         group,
-                        metrics::FailReason::Rejected,
+                        metrics::FailReason::for_dlq_reason(reason),
                     )
                     .await;
                 }
-                Outcome::Retry => {
-                    router::route_retry_fifo(
-                        sqs,
-                        queue_url,
-                        &receipt_handle,
-                        topology,
-                        retry_count,
-                    )
-                    .await;
-                }
-                Outcome::Defer => {
-                    warn!(
-                        queue_url,
-                        sequence_key = %key,
-                        "Defer is not supported on sequenced (FIFO) consumers, treating as Retry"
-                    );
+                RetryDecision::Hold { .. } => {
                     router::route_retry_fifo(
                         sqs,
                         queue_url,
@@ -2001,7 +2027,7 @@ async fn drain_pending_for_key<T, H>(
         };
 
         // Max retries check on buffered delivery.
-        if retry_count >= options.max_retries {
+        if budget_spent(retry_count, options.max_retries) {
             warn!(
                 queue_url,
                 sequence_key = %key,
@@ -3760,7 +3786,7 @@ mod key_identity_tests {
             assert!(counts.restore(&mut again), "{id} lost its count");
             let retry_count = classify_sequenced_delivery(&again).map(|(r, _)| r);
             assert_eq!(retry_count, Ok(0), "{id} counted its wait as retries");
-            assert!(retry_count.is_ok_and(|r| r < max_retries));
+            assert!(retry_count.is_ok_and(|r| !budget_spent(r, max_retries)));
         }
         let mut unknown = held("m3", "h3", "2");
         assert!(!counts.restore(&mut unknown));
@@ -3769,6 +3795,24 @@ mod key_identity_tests {
 
     fn retry_of(m: &Message) -> Option<u32> {
         classify_sequenced_delivery(m).ok().map(|(r, _)| r)
+    }
+
+    #[test]
+    fn a_message_released_on_a_reconnect_keeps_its_last_permitted_run() {
+        let max_retries = 1;
+        let mut counts = visibility::HeldCounts::default();
+        // Buffered on its second receive: its last permitted run.
+        counts.remember(&[held("m1", "h1", "2")], 1);
+        // The loop reconnected; nothing it tracked is held any more.
+        counts.trim(|_| false);
+        let mut again = held("m1", "fresh", "4");
+        assert_eq!(retry_of(&again), Some(3));
+        assert!(counts.restore(&mut again), "the reconnect lost its count");
+        assert_eq!(retry_of(&again), Some(1));
+        assert!(
+            retry_of(&again).is_some_and(|r| !budget_spent(r, max_retries)),
+            "the wait spent the message's last run"
+        );
     }
 
     #[test]

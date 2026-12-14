@@ -237,6 +237,16 @@ impl FailReason {
         }
     }
 
+    /// The failure a dead letter is counted under, from the reason
+    /// `routing::decide_retry` gave it: an explicit `Reject`, or a spent retry
+    /// budget.
+    pub(crate) fn for_dlq_reason(reason: &str) -> FailReason {
+        match reason {
+            "rejected" => FailReason::Rejected,
+            _ => FailReason::MaxRetriesExceeded,
+        }
+    }
+
     /// Classify a schema-registry DLQ death-reason into a metric reason.
     ///
     /// Frame-level failures (`schema_frame_invalid`, `schema_unsupported_codec`)

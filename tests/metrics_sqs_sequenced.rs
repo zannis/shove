@@ -22,7 +22,7 @@
 //! poisoned is redelivered until redrive retires it, and every one of those
 //! redeliveries hits the poisoned-key skip — the site marked
 //! `// Cascade: intentionally not counted`. They would satisfy
-//! `retry_count >= max_retries` too, since `retry_count` is derived from
+//! `retry_count > max_retries` too, since `retry_count` is derived from
 //! `ApproximateReceiveCount`. That makes arrival on the DLQ a *proof* that
 //! cascade discards happened, and a counter still reading 1 a proof that none
 //! of them were counted. Count either site and this test reads 3, not 1.
@@ -114,8 +114,8 @@ async fn wait_for_localstack_ready(endpoint_url: &str) {
 /// (`src/backends/sns/topology.rs`). Three is the smallest value that still
 /// leaves a cascade receive after the counted one in both scenarios: the
 /// reject key is counted on receive 1 and skipped on 2 and 3, and the retry key
-/// is counted on receive 2 (`retry_count = ApproximateReceiveCount - 1`
-/// reaching `max_retries`) and skipped on 3. So a regression that counted the
+/// is counted on receive 2 (its last permitted run, `retry_count =
+/// ApproximateReceiveCount - 1` reaching `max_retries`) and skipped on 3. So a regression that counted the
 /// cascade site would read 3 or 2 rather than 1, and the assertions stay exact.
 const SHORT_MAX_RECEIVE_COUNT: u32 = 3;
 
@@ -254,9 +254,9 @@ impl MessageHandler<RejectLedger> for RejectHandler {
     }
 }
 
-/// Always retries. With `max_retries(1)` the message comes back once, exhausts
-/// the budget before reaching the handler again, and poisons its key — so this
-/// count must stay at 1 as well.
+/// Always retries. With `max_retries(1)` the message runs twice, its second
+/// `Retry` exhausts the budget and poisons its key, and the redelivery that
+/// follows is cascade-skipped, so the failure count must stay at 1 as well.
 struct RetryHandler;
 impl MessageHandler<RetryLedger> for RetryHandler {
     type Context = Arc<AtomicU32>;
@@ -440,8 +440,7 @@ async fn sequenced_discards_are_counted_but_failall_cascades_are_not() {
     let shutdown = CancellationToken::new();
 
     // `max_retries(1)` = one initial attempt plus one retry, so the retry-key
-    // message is dead-lettered as soon as it comes back from its visibility
-    // timeout with `retry_count = 1`.
+    // message is dead-lettered when its second run returns `Retry`.
     let opts = || {
         ConsumerOptions::<Sqs>::new()
             .with_shutdown(shutdown.clone())
@@ -520,7 +519,7 @@ async fn sequenced_discards_are_counted_but_failall_cascades_are_not() {
     );
 
     // Retry budget exhausted is likewise an independent failure. Its
-    // redeliveries satisfy `retry_count >= max_retries` too — only the
+    // redeliveries satisfy `retry_count > max_retries` too — only the
     // poisoned-key check ahead of that branch keeps this at 1.
     assert_eq!(
         failed_total(&snapshot, "max_retries_exceeded"),
@@ -529,9 +528,9 @@ async fn sequenced_discards_are_counted_but_failall_cascades_are_not() {
     );
     assert_eq!(
         retry_calls.load(Ordering::SeqCst),
-        1,
-        "the retry-key message is dead-lettered on its way back in, so the \
-         handler must see it exactly once"
+        2,
+        "max_retries(1) gives the retry-key message one initial run and one \
+         retry, and its redelivery after that must skip the handler"
     );
 
     // SQS records no discard at all — not for the cascade, and not for the two

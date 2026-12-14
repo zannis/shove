@@ -385,6 +385,31 @@ pub(crate) async fn route_retry(
     .await;
 }
 
+/// Delete + re-send a message whose last permitted run returned `Retry`, with
+/// its `x-retry-count` past the budget and no delay, so the arrival gate
+/// rejects the copy and redrive moves it to the DLQ. A plain [`route_reject`]
+/// would leave the count at the last permitted run, and the handler would run
+/// again on every redelivery.
+pub(crate) async fn route_exhausted(
+    sqs: &aws_sdk_sqs::Client,
+    queue_url: &str,
+    receipt_handle: &str,
+    body: &str,
+    message_attributes: &std::collections::HashMap<String, MessageAttributeValue>,
+    retry_count: u32,
+) {
+    resend_to_queue(
+        sqs,
+        queue_url,
+        receipt_handle,
+        body,
+        message_attributes,
+        next_retry_count(retry_count),
+        0,
+    )
+    .await;
+}
+
 /// Change message visibility timeout for retry with escalating delay.
 ///
 /// Used by sequenced (FIFO) consumers where delete+re-send is not viable
