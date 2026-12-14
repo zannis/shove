@@ -241,24 +241,11 @@ impl NatsCoreConsumer {
             let Some(msg) = next else {
                 break subscription_ended(&self.client, dlq);
             };
-            metrics::record_message_size(queue, group, msg.payload.len());
-            if let Err(e) = validate_message_size(msg.payload.len(), options.max_message_size) {
-                tracing::warn!(
-                    error = %e,
-                    bytes = msg.payload.len(),
-                    dlq,
-                    "oversized DLQ message, discarding"
-                );
+            if check_size(queue, group, options.max_message_size, &msg).is_err() {
                 continue;
             }
-            let payload = match <T::Codec as crate::Codec<T::Message>>::decode_owned(
-                msg.payload.clone(),
-            ) {
-                Ok(payload) => payload,
-                Err(e) => {
-                    tracing::error!(error = %e, dlq, "failed to deserialize DLQ message, discarding");
-                    continue;
-                }
+            let Ok(payload) = decode::<T>(queue, &msg) else {
+                continue;
             };
             let metadata = dead_metadata(&msg);
             let call = guarded(
