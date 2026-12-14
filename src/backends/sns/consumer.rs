@@ -1055,6 +1055,7 @@ fn buffer_or_replace(
     buffer: &mut VecDeque<Message>,
     message_id: &str,
     msg: Message,
+    counts: &mut visibility::HeldCounts,
 ) -> Option<Message> {
     let Some(slot) = buffer
         .iter_mut()
@@ -1065,6 +1066,13 @@ fn buffer_or_replace(
     let held_count = visibility::receive_count(slot).cloned();
     let mut fresh = msg;
     if let Some(count) = held_count {
+        let parse = |c: &String| c.parse::<u64>().ok();
+        if let (Some(kept), Some(now)) = (
+            parse(&count),
+            visibility::receive_count(&fresh).and_then(parse),
+        ) {
+            counts.add_offset(message_id, now.saturating_sub(kept));
+        }
         visibility::set_receive_count(&mut fresh, count);
     }
     *slot = fresh;
@@ -1140,7 +1148,7 @@ where
 {
     let mut poisoned_keys = HashSet::new();
     let mut pending_deliveries: HashMap<String, VecDeque<Message>> = HashMap::new();
-    let mut held_counts = visibility::HeldCounts::default();
+    let mut held_counts = visibility::HeldCounts::new(usize::from(options.prefetch_count));
     let mut backoff = Backoff::default();
     let mut attempts = 0u32;
 
@@ -1298,6 +1306,7 @@ where
             match outcome {
                 Outcome::Ack => {
                     router::route_ack(sqs, queue_url, &receipt_handle).await;
+                    held_counts.forget(&message_id);
                     in_flight_count = in_flight_count.saturating_sub(1);
                     drain_pending_for_key::<T, H>(
                         sqs,
@@ -1319,6 +1328,7 @@ where
                     .await;
                 }
                 Outcome::Reject => {
+                    held_counts.forget(&message_id);
                     if on_failure == SequenceFailure::FailAll {
                         info!(
                             sequence_key = %key,
@@ -1435,6 +1445,7 @@ where
                 if let (Some(heartbeat), Some(clock)) = (heartbeat, beat.as_mut()) {
                     clock.rearm();
                     let held = visibility::held_handles(pending_deliveries);
+                    held_counts.observe(held.len());
                     let stale =
                         extend_held(sqs, queue_url, heartbeat, &held, &mut extend_cursor).await;
                     if !stale.is_empty() {
@@ -1551,6 +1562,7 @@ where
                             pending_deliveries.entry(seq_key.clone()).or_default(),
                             &message_id,
                             msg,
+                            held_counts,
                         ) else {
                             debug!(
                                 sequence_key = %seq_key,
@@ -1596,6 +1608,7 @@ where
 
                     // ── Max retries check ──
                     if retry_count >= options.max_retries {
+                        held_counts.forget(&message_id);
                         warn!(
                             queue_url,
                             retry_count,
@@ -3616,7 +3629,15 @@ mod key_identity_tests {
     fn redelivered_buffered_message_replaces_the_entry_in_place() {
         let mut buf: VecDeque<Message> =
             VecDeque::from([msg(Some("m1"), "old1"), msg(Some("m2"), "old2")]);
-        assert!(buffer_or_replace(&mut buf, "m1", msg(Some("m1"), "new1")).is_none());
+        assert!(
+            buffer_or_replace(
+                &mut buf,
+                "m1",
+                msg(Some("m1"), "new1"),
+                &mut visibility::HeldCounts::default()
+            )
+            .is_none()
+        );
         let handles: Vec<_> = buf.iter().map(|m| m.receipt_handle()).collect();
         assert_eq!(handles, [Some("new1"), Some("old2")]);
     }
@@ -3625,7 +3646,15 @@ mod key_identity_tests {
     fn a_redelivered_buffered_message_keeps_the_receive_count_it_was_buffered_with() {
         let mut buf: VecDeque<Message> = VecDeque::from([counted(Some("m1"), "2")]);
         let fresh = counted(Some("m1"), "5");
-        assert!(buffer_or_replace(&mut buf, "m1", fresh).is_none());
+        assert!(
+            buffer_or_replace(
+                &mut buf,
+                "m1",
+                fresh,
+                &mut visibility::HeldCounts::default()
+            )
+            .is_none()
+        );
         assert_eq!(buf.front().and_then(approximate_receive_count), Some(2));
         assert_eq!(
             buf.front()
@@ -3687,6 +3716,40 @@ mod key_identity_tests {
         assert_eq!(classify_sequenced_delivery(&unknown).map(|(r, _)| r), Ok(1));
     }
 
+    fn retry_of(m: &Message) -> Option<u32> {
+        classify_sequenced_delivery(m).ok().map(|(r, _)| r)
+    }
+
+    #[test]
+    fn a_corrected_count_survives_the_messages_real_retries() {
+        let mut counts = visibility::HeldCounts::default();
+        let mut buf: VecDeque<Message> = VecDeque::from([held("m1", "h1", "1")]);
+        assert!(buffer_or_replace(&mut buf, "m1", held("m1", "h2", "5"), &mut counts).is_none());
+        assert_eq!(buf.front().and_then(retry_of), Some(0));
+        // The handler returned Retry; SQS counts on from the inflated count.
+        let mut next = held("m1", "h3", "6");
+        counts.restore(&mut next);
+        assert_eq!(
+            retry_of(&next),
+            Some(1),
+            "the wait counted as retries after a Retry"
+        );
+
+        let mut pending =
+            HashMap::from([("k".to_string(), VecDeque::from([held("m2", "h4", "1")]))]);
+        visibility::drop_stale(&mut pending, &["h4".to_string()], &mut counts);
+        for (service, logical) in [("3", 0), ("4", 1), ("5", 2)] {
+            let mut again = held("m2", "x", service);
+            counts.restore(&mut again);
+            assert_eq!(retry_of(&again), Some(logical));
+        }
+
+        counts.forget("m2");
+        let mut settled = held("m2", "x", "6");
+        assert!(!counts.restore(&mut settled));
+        assert_eq!(retry_of(&settled), Some(5));
+    }
+
     #[test]
     fn remembered_counts_are_capped_at_the_most_messages_held_oldest_first() {
         let mut counts = visibility::HeldCounts::default();
@@ -3707,7 +3770,15 @@ mod key_identity_tests {
     #[test]
     fn unseen_message_is_handed_back_for_buffering() {
         let mut buf: VecDeque<Message> = VecDeque::from([msg(Some("m1"), "h1")]);
-        assert!(buffer_or_replace(&mut buf, "m3", msg(Some("m3"), "h3")).is_some());
+        assert!(
+            buffer_or_replace(
+                &mut buf,
+                "m3",
+                msg(Some("m3"), "h3"),
+                &mut visibility::HeldCounts::default()
+            )
+            .is_some()
+        );
         assert_eq!(buf.len(), 1);
     }
 }

@@ -196,18 +196,58 @@ pub(crate) fn set_receive_count(msg: &mut Message, count: String) {
         .insert(MessageSystemAttributeName::ApproximateReceiveCount, count);
 }
 
-/// Receive counts of buffered messages released before they were dispatched,
-/// by `MessageId`, so the receive that brings one back is not read as a retry.
-/// It never holds more entries than the shard has held messages at once, and
-/// drops the oldest first, so an entry for a message another consumer took
-/// cannot leak.
+/// What is known about one message's receive count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tracked {
+    /// Released from the buffer undispatched, with this logical count.
+    Released(u64),
+    /// SQS's count runs this far ahead of the logical one, because of
+    /// receives made while the message waited undispatched.
+    Offset(u64),
+}
+
+/// Receive counts of buffered messages, by `MessageId`, so the receives a
+/// message made while it waited undispatched are never read as retries:
+/// not when it comes back after being released, and not on the deliveries
+/// that follow its real retries. It never holds more entries than the shard
+/// has held messages at once plus its prefetch, and drops the oldest first,
+/// so an entry for a message another consumer took cannot leak.
 #[derive(Debug, Default)]
 pub(crate) struct HeldCounts {
-    entries: VecDeque<(String, String)>,
+    entries: VecDeque<(String, Tracked)>,
     capacity: usize,
+    headroom: usize,
+}
+
+fn parsed_count(msg: &Message) -> Option<u64> {
+    receive_count(msg).and_then(|c| c.parse().ok())
 }
 
 impl HeldCounts {
+    /// `in_flight` is the most messages the shard dispatches at once: their
+    /// offsets are kept alongside the held messages' counts.
+    pub(crate) fn new(in_flight: usize) -> Self {
+        Self {
+            headroom: in_flight,
+            ..Self::default()
+        }
+    }
+
+    fn put(&mut self, id: &str, tracked: Tracked) {
+        self.entries.retain(|(known, _)| known != id);
+        self.entries.push_back((id.to_string(), tracked));
+        while self.entries.len() > self.capacity {
+            self.entries.pop_front();
+        }
+    }
+
+    fn get(&self, id: &str) -> Option<Tracked> {
+        self.entries
+            .iter()
+            .find(|(known, _)| known == id)
+            .map(|(_, tracked)| *tracked)
+    }
+
     /// Remembers the counts of `released`; `held` is how many messages the
     /// shard held just before the release.
     pub(crate) fn remember<'a>(
@@ -215,31 +255,55 @@ impl HeldCounts {
         released: impl IntoIterator<Item = &'a Message>,
         held: usize,
     ) {
-        self.capacity = self.capacity.max(held);
+        self.capacity = self.capacity.max(held.saturating_add(self.headroom));
         for msg in released {
-            let (Some(id), Some(count)) = (msg.message_id(), receive_count(msg)) else {
-                continue;
-            };
-            self.entries.retain(|(known, _)| known != id);
-            self.entries.push_back((id.to_string(), count.clone()));
-        }
-        while self.entries.len() > self.capacity {
-            self.entries.pop_front();
+            if let (Some(id), Some(count)) = (msg.message_id(), parsed_count(msg)) {
+                self.put(id, Tracked::Released(count));
+            }
         }
     }
 
-    /// Gives `msg` back the count it was released with. Returns whether it had one.
+    /// Records that `message_id`'s SQS count ran `extra` ahead of its logical
+    /// count while it waited, on top of what was already known.
+    pub(crate) fn add_offset(&mut self, message_id: &str, extra: u64) {
+        if extra == 0 {
+            return;
+        }
+        let known = match self.get(message_id) {
+            Some(Tracked::Offset(o)) => o,
+            _ => 0,
+        };
+        self.capacity = self.capacity.max(self.headroom.saturating_add(1));
+        self.put(message_id, Tracked::Offset(known.saturating_add(extra)));
+    }
+
+    /// Raises the cap to cover `held` buffered messages.
+    pub(crate) fn observe(&mut self, held: usize) {
+        self.capacity = self.capacity.max(held.saturating_add(self.headroom));
+    }
+
+    /// Drops what is known about `message_id`, once it is settled for good.
+    pub(crate) fn forget(&mut self, message_id: &str) {
+        self.entries.retain(|(known, _)| known != message_id);
+    }
+
+    /// Rewrites `msg`'s count to its logical one. Returns whether anything
+    /// was known about it.
     pub(crate) fn restore(&mut self, msg: &mut Message) -> bool {
-        let Some(id) = msg.message_id() else {
+        let Some(id) = msg.message_id().map(str::to_string) else {
             return false;
         };
-        let Some(at) = self.entries.iter().position(|(known, _)| known == id) else {
+        let (Some(tracked), Some(service)) = (self.get(&id), parsed_count(msg)) else {
             return false;
         };
-        let Some((_, count)) = self.entries.remove(at) else {
-            return false;
+        let logical = match tracked {
+            Tracked::Released(count) => {
+                self.put(&id, Tracked::Offset(service.saturating_sub(count)));
+                count
+            }
+            Tracked::Offset(offset) => service.saturating_sub(offset).max(1),
         };
-        set_receive_count(msg, count);
+        set_receive_count(msg, logical.to_string());
         true
     }
 }
