@@ -945,7 +945,9 @@ async fn route_outcome(
     group: Option<&str>,
 ) {
     match outcome {
-        Outcome::Ack => router::route_ack(sqs, queue_url, receipt_handle).await,
+        Outcome::Ack => {
+            router::route_ack(sqs, queue_url, receipt_handle).await;
+        }
         Outcome::Retry => {
             let body = msg.body().unwrap_or_default();
             let empty_attrs = HashMap::new();
@@ -1056,6 +1058,7 @@ fn buffer_or_replace(
     message_id: &str,
     msg: Message,
     counts: &mut visibility::HeldCounts,
+    held: usize,
 ) -> Option<Message> {
     let Some(slot) = buffer
         .iter_mut()
@@ -1071,7 +1074,7 @@ fn buffer_or_replace(
             parse(&count),
             visibility::receive_count(&fresh).and_then(parse),
         ) {
-            counts.add_offset(message_id, now.saturating_sub(kept));
+            counts.add_offset(message_id, now.saturating_sub(kept), held);
         }
         visibility::set_receive_count(&mut fresh, count);
     }
@@ -1305,8 +1308,9 @@ where
 
             match outcome {
                 Outcome::Ack => {
-                    router::route_ack(sqs, queue_url, &receipt_handle).await;
-                    held_counts.forget(&message_id);
+                    if router::route_ack(sqs, queue_url, &receipt_handle).await {
+                        held_counts.forget(&message_id);
+                    }
                     in_flight_count = in_flight_count.saturating_sub(1);
                     drain_pending_for_key::<T, H>(
                         sqs,
@@ -1558,11 +1562,13 @@ where
                     if key_states.contains_key(&seq_key) && !is_awaited {
                         // Not the awaited retry: wait behind the key whatever the
                         // receive count; the retry gate applies when it is drained.
+                        let held = pending_deliveries.values().map(VecDeque::len).sum();
                         let Some(msg) = buffer_or_replace(
                             pending_deliveries.entry(seq_key.clone()).or_default(),
                             &message_id,
                             msg,
                             held_counts,
+                            held,
                         ) else {
                             debug!(
                                 sequence_key = %seq_key,
@@ -3634,7 +3640,8 @@ mod key_identity_tests {
                 &mut buf,
                 "m1",
                 msg(Some("m1"), "new1"),
-                &mut visibility::HeldCounts::default()
+                &mut visibility::HeldCounts::default(),
+                1,
             )
             .is_none()
         );
@@ -3651,7 +3658,8 @@ mod key_identity_tests {
                 &mut buf,
                 "m1",
                 fresh,
-                &mut visibility::HeldCounts::default()
+                &mut visibility::HeldCounts::default(),
+                1,
             )
             .is_none()
         );
@@ -3722,9 +3730,9 @@ mod key_identity_tests {
 
     #[test]
     fn a_corrected_count_survives_the_messages_real_retries() {
-        let mut counts = visibility::HeldCounts::default();
+        let mut counts = visibility::HeldCounts::new(1);
         let mut buf: VecDeque<Message> = VecDeque::from([held("m1", "h1", "1")]);
-        assert!(buffer_or_replace(&mut buf, "m1", held("m1", "h2", "5"), &mut counts).is_none());
+        assert!(buffer_or_replace(&mut buf, "m1", held("m1", "h2", "5"), &mut counts, 1).is_none());
         assert_eq!(buf.front().and_then(retry_of), Some(0));
         // The handler returned Retry; SQS counts on from the inflated count.
         let mut next = held("m1", "h3", "6");
@@ -3775,7 +3783,8 @@ mod key_identity_tests {
                 &mut buf,
                 "m3",
                 msg(Some("m3"), "h3"),
-                &mut visibility::HeldCounts::default()
+                &mut visibility::HeldCounts::default(),
+                1,
             )
             .is_some()
         );

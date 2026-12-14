@@ -21,15 +21,24 @@ pub(crate) const RETRY_COUNT_ATTR: &str = "x-retry-count";
 const INTERNAL_KEYS: &[&str] = &[RETRY_COUNT_ATTR, SHARD_ATTR];
 
 /// Delete a message from SQS (acknowledge).
-pub(crate) async fn route_ack(sqs: &aws_sdk_sqs::Client, queue_url: &str, receipt_handle: &str) {
-    if let Err(e) = sqs
+/// Returns whether SQS confirmed the delete.
+pub(crate) async fn route_ack(
+    sqs: &aws_sdk_sqs::Client,
+    queue_url: &str,
+    receipt_handle: &str,
+) -> bool {
+    match sqs
         .delete_message()
         .queue_url(queue_url)
         .receipt_handle(receipt_handle)
         .send()
         .await
     {
-        error!(queue_url, error = %e, "failed to delete (ack) SQS message");
+        Ok(_) => true,
+        Err(e) => {
+            error!(queue_url, error = %e, "failed to delete (ack) SQS message");
+            false
+        }
     }
 }
 

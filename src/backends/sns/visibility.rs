@@ -233,11 +233,17 @@ impl HeldCounts {
         }
     }
 
+    /// Over the cap, the oldest released entry goes first: those messages are
+    /// no longer here, while an offset belongs to one that came back.
     fn put(&mut self, id: &str, tracked: Tracked) {
         self.entries.retain(|(known, _)| known != id);
         self.entries.push_back((id.to_string(), tracked));
         while self.entries.len() > self.capacity {
-            self.entries.pop_front();
+            let released = self
+                .entries
+                .iter()
+                .position(|(_, t)| matches!(t, Tracked::Released(_)));
+            self.entries.remove(released.unwrap_or(0));
         }
     }
 
@@ -264,8 +270,9 @@ impl HeldCounts {
     }
 
     /// Records that `message_id`'s SQS count ran `extra` ahead of its logical
-    /// count while it waited, on top of what was already known.
-    pub(crate) fn add_offset(&mut self, message_id: &str, extra: u64) {
+    /// count while it waited, on top of what was already known; `held` is how
+    /// many messages the shard holds now.
+    pub(crate) fn add_offset(&mut self, message_id: &str, extra: u64, held: usize) {
         if extra == 0 {
             return;
         }
@@ -273,7 +280,7 @@ impl HeldCounts {
             Some(Tracked::Offset(o)) => o,
             _ => 0,
         };
-        self.capacity = self.capacity.max(self.headroom.saturating_add(1));
+        self.observe(held);
         self.put(message_id, Tracked::Offset(known.saturating_add(extra)));
     }
 
@@ -374,6 +381,45 @@ mod tests {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    fn counted(id: &str, count: &str) -> Message {
+        Message::builder()
+            .message_id(id)
+            .attributes(MessageSystemAttributeName::ApproximateReceiveCount, count)
+            .build()
+    }
+
+    fn logical(counts: &mut HeldCounts, id: &str, service: &str) -> Option<String> {
+        let mut m = counted(id, service);
+        counts
+            .restore(&mut m)
+            .then(|| receive_count(&m).cloned())
+            .flatten()
+    }
+
+    #[test]
+    fn offsets_of_a_growing_buffer_are_kept_before_any_heartbeat() {
+        let mut counts = HeldCounts::new(1);
+        for i in 0..5 {
+            counts.add_offset(&format!("m{i}"), 2, i + 1);
+        }
+        for i in 0..5 {
+            assert_eq!(
+                logical(&mut counts, &format!("m{i}"), "5").as_deref(),
+                Some("3"),
+                "m{i} lost its offset"
+            );
+        }
+    }
+
+    #[test]
+    fn released_entries_are_evicted_before_offsets_of_messages_held_here() {
+        let mut counts = HeldCounts::default();
+        counts.add_offset("held", 2, 1);
+        counts.remember(&[counted("gone", "1")], 1);
+        assert_eq!(logical(&mut counts, "held", "5").as_deref(), Some("3"));
+        assert_eq!(logical(&mut counts, "gone", "4"), None);
     }
 
     #[test]
