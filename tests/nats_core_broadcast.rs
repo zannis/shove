@@ -410,6 +410,11 @@ mod metrics {
             .expect("the subscriber stops in time")
             .expect("the subscriber task does not panic");
         assert_eq!((outcome.errors, outcome.panics), (0, 0));
+        assert_eq!(
+            discarded(&totals, "core-bcast-retry", "timeout"),
+            0,
+            "a settled message is not counted again by its guard"
+        );
     }
 
     #[tokio::test]
@@ -486,6 +491,11 @@ mod metrics {
             discarded(&totals, topic, "deserialize"),
             1,
             "deserialize counted once"
+        );
+        assert_eq!(
+            discarded(&totals, topic, "timeout"),
+            0,
+            "a settled message is not counted again by its guard"
         );
         assert_eq!(
             seen.lock().unwrap().len(),
