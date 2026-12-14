@@ -47,11 +47,11 @@ impl Backend for NatsCore {
         client.ping(timeout).await
     }
 
-    fn check_topology(topology: &QueueTopology) -> Result<()> {
-        validate_core_topology(topology)
-    }
-
-    fn check_reconnect_limit(max_reconnect_attempts: Option<u32>) -> Result<()> {
+    fn check_registration(
+        topology: &QueueTopology,
+        max_reconnect_attempts: Option<u32>,
+    ) -> Result<()> {
+        validate_core_topology(topology)?;
         refuse_reconnect_limit(max_reconnect_attempts)
     }
 }

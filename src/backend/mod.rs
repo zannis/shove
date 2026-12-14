@@ -68,17 +68,17 @@ pub trait Backend: sealed::Sealed + Sized + Send + Sync + 'static {
         timeout: std::time::Duration,
     ) -> impl Future<Output = Result<()>> + Send;
 
-    /// Refuses a topology this backend cannot honour. Every consume
-    /// registration calls it before spawning, so skipping `declare()` cannot
-    /// bypass it.
-    fn check_topology(_topology: &QueueTopology) -> Result<()> {
-        Ok(())
-    }
-
-    /// Refuses an explicit `max_reconnect_attempts` this backend has no
-    /// reconnect loop to apply to. Every consume registration calls it before
-    /// spawning.
-    fn check_reconnect_limit(_max_reconnect_attempts: Option<u32>) -> Result<()> {
+    /// Refuses a topology this backend cannot honour, then an explicit
+    /// `max_reconnect_attempts` it has no reconnect loop to apply to.
+    /// `ConsumerSupervisor::register` and `register_fifo`,
+    /// `BroadcastSubscriber::subscribe` and `BatchConsumer::run` call it
+    /// before spawning, so skipping `declare()` cannot bypass it.
+    /// `ConsumerGroup::register` does not: the only backend that overrides
+    /// it, `NatsCore`, has no consumer groups.
+    fn check_registration(
+        _topology: &QueueTopology,
+        _max_reconnect_attempts: Option<u32>,
+    ) -> Result<()> {
         Ok(())
     }
 }

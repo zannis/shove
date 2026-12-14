@@ -243,19 +243,14 @@ impl<B: HasBroadcast, Ctx: Clone + Send + Sync + 'static> BroadcastSubscriber<B,
                  topology, or use `broker.consumer_group()` / `broker.consumer_supervisor()`."
             )));
         }
-        B::check_topology(T::topology())?;
+        let mut inner = options.with_shutdown(self.shutdown.clone()).into_inner();
+        B::check_registration(T::topology(), inner.max_reconnect_attempts)?;
         if !self.registered.insert(queue) {
             return Err(ShoveError::Topology(format!(
                 "topic '{queue}' is already subscribed on this broadcast subscriber; \
                  a second subscription would split this instance's fan-out across two \
                  consumers instead of duplicating it"
             )));
-        }
-
-        let mut inner = options.with_shutdown(self.shutdown.clone()).into_inner();
-        if let Err(e) = B::check_reconnect_limit(inner.max_reconnect_attempts) {
-            self.registered.remove(queue);
-            return Err(e);
         }
         // The neutral check first: a start no backend can honour is refused
         // with the same error everywhere, before the backend names its own

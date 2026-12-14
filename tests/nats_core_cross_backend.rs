@@ -1,6 +1,6 @@
 #![cfg(all(feature = "nats-core", feature = "kafka"))]
 
-//! The NatsCore registration hooks are per backend: compiling `nats-core`
+//! The NatsCore registration hook is per backend: compiling `nats-core`
 //! next to `kafka` leaves Kafka's sequenced topics accepted.
 
 use shove::{
@@ -20,11 +20,10 @@ define_sequenced_topic!(
 
 #[test]
 fn kafka_sequenced_publish_is_unaffected_by_nats_core() {
-    <Kafka as Backend>::check_topology(Ledger::topology())
-        .expect("Kafka accepts a sequenced topic");
-    <Kafka as Backend>::check_reconnect_limit(Some(3)).expect("Kafka accepts a reconnect limit");
+    <Kafka as Backend>::check_registration(Ledger::topology(), Some(3))
+        .expect("Kafka accepts a sequenced topic and a reconnect limit");
 
-    let err = <NatsCore as Backend>::check_topology(Ledger::topology())
+    let err = <NatsCore as Backend>::check_registration(Ledger::topology(), None)
         .expect_err("NatsCore refuses a sequenced topic");
     assert!(matches!(err, ShoveError::Topology(_)), "{err:?}");
 }
