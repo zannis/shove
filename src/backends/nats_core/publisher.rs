@@ -24,13 +24,15 @@ const UNCONFIRMED: &str =
 
 /// Publishes over core NATS: at-most-once, with no server confirmation.
 ///
-/// `Ok` means the message was written to the connection and a `flush()`
-/// covering it returned on that same connection. It does not mean anyone
-/// received it: a message published while no consumer is subscribed is
-/// dropped by the server and still returns `Ok`. A reconnect between the
-/// write and the flush makes the publish unconfirmed, reported as an error,
-/// and so does a flush that does not return within 10 s, as while the server
-/// is down. Nothing is retried.
+/// `Ok` means the client accepted the message for transmission on the
+/// connection it was submitted on, and a bounded `flush()` returned on that
+/// same connection. It does not mean the message reached the socket or the
+/// server: under write backpressure it can still sit in the client's write
+/// buffer, and if the connection drops first it is lost. A message published
+/// while no consumer is subscribed is dropped by the server and still returns
+/// `Ok`. A reconnect, a flush failure or a flush that does not return within
+/// 10 s, as while the server is down, is reported as an unconfirmed error.
+/// Nothing is retried.
 #[derive(Clone)]
 pub struct NatsCorePublisher {
     client: NatsCoreClient,
@@ -123,8 +125,10 @@ impl NatsCorePublisher {
     /// flushes once at the end. A message the client refuses (oversize,
     /// invalid subject) is `failed` and the batch goes on; a send failure
     /// stops it, leaving that message and the rest `unattempted`. A submitted message counts as sent
-    /// only once the final flush returns on the connection it was written to;
-    /// otherwise it is `unattempted`.
+    /// once the client accepted it and the final flush returned on the
+    /// connection it was submitted on; it is not known to have reached the
+    /// socket. On a reconnect, flush failure or flush timeout it is
+    /// `unattempted`.
     pub(crate) async fn publish_batch_report<T: Topic>(
         &self,
         messages: &[T::Message],
