@@ -7097,6 +7097,12 @@ in_place_topic!(
     [3]
 );
 in_place_topic!(
+    InPlaceAbortOrders,
+    "test-in-place-abort",
+    SequenceFailure::Skip,
+    [3]
+);
+in_place_topic!(
     InPlaceUpgradeOrders,
     "test-in-place-upgrade",
     SequenceFailure::Skip,
@@ -7615,6 +7621,112 @@ async fn sequenced_shutdown_during_a_wait_hands_the_waiting_message_to_a_standby
     handler.wait_handled(4, 40).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(handler.order(), vec![1, 1, 2, 3]);
+
+    standby_shutdown.cancel();
+    standby.await.unwrap().unwrap();
+    client.shutdown().await;
+    ctx.cleanup().await;
+}
+
+/// Stalls the first handling of `seq` for `stall` after recording it.
+#[derive(Clone)]
+struct StallFirst {
+    inner: InPlaceHandler,
+    seq: u32,
+    stall: Duration,
+    stalled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl<T: Topic<Message = OrderMessage>> MessageHandler<T> for StallFirst {
+    type Context = ();
+
+    async fn handle(&self, msg: OrderMessage, meta: MessageMetadata, ctx: &()) -> Outcome {
+        let stall = msg.seq == self.seq && !self.stalled.swap(true, Ordering::SeqCst);
+        let outcome =
+            <InPlaceHandler as MessageHandler<T>>::handle(&self.inner, msg, meta, ctx).await;
+        if stall {
+            tokio::time::sleep(self.stall).await;
+        }
+        outcome
+    }
+}
+
+/// A drain timeout that aborts a shard while one key waits and another key's
+/// handler is stuck: a standby still handles the waiting message before the
+/// later ones for its key, including those the broker had not yet delivered.
+#[tokio::test]
+async fn sequenced_forced_shutdown_during_a_wait_hands_the_waiting_message_to_a_standby_first() {
+    let ctx = TestContext::new().await;
+    let client = RabbitMqClient::connect(&ctx.rmq_config()).await.unwrap();
+    let b = ctx.broker_from(client.clone());
+    b.topology().declare::<InPlaceAbortOrders>().await.unwrap();
+    let publisher = b.publisher().await.unwrap();
+    let handler = InPlaceHandler::new(retry_first_handling_of(1));
+    let stalling = StallFirst {
+        inner: handler.clone(),
+        seq: 100,
+        stall: Duration::from_secs(30),
+        stalled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+
+    let (fire, signal) = tokio::sync::oneshot::channel::<()>();
+    let active = {
+        let consumer = RabbitMqConsumer::new(client.clone());
+        tokio::spawn(async move {
+            let opts = ConsumerOptions::<RabbitMqMarker>::new()
+                .with_max_retries(5)
+                .with_prefetch_count(3);
+            consumer
+                .run_fifo_until_timeout::<InPlaceAbortOrders, _, _>(
+                    stalling,
+                    (),
+                    opts,
+                    async {
+                        let _ = signal.await;
+                    },
+                    Duration::from_millis(500),
+                )
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let standby_shutdown = CancellationToken::new();
+    let standby = spawn_in_place_consumer::<InPlaceAbortOrders>(
+        &client,
+        &handler,
+        standby_shutdown.clone(),
+        5,
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    publish_order::<InPlaceAbortOrders>(&publisher, "ACC-ABORT", 1).await;
+    handler.wait_handled(1, 30).await;
+    publish_order::<InPlaceAbortOrders>(&publisher, "ACC-STUCK", 100).await;
+    handler.wait_handled(2, 30).await;
+    for seq in 2..=4 {
+        publish_order::<InPlaceAbortOrders>(&publisher, "ACC-ABORT", seq).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    fire.send(()).unwrap();
+    assert!(
+        active.await.unwrap().timed_out,
+        "the drain must time out and abort"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let own = || {
+        handler
+            .order()
+            .into_iter()
+            .filter(|seq| *seq != 100)
+            .collect::<Vec<_>>()
+    };
+    while own().len() < 5 {
+        assert!(Instant::now() < deadline, "timed out, got {:?}", own());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(own(), vec![1, 1, 2, 3, 4]);
 
     standby_shutdown.cancel();
     standby.await.unwrap().unwrap();

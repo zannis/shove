@@ -415,6 +415,20 @@ fn start_retry_timer(
     guard
 }
 
+/// The sequence key of a hold-queue return, from its payload. The size limit is
+/// checked before the payload reaches the decoder, as on every other path.
+fn return_sequence_key<T: SequencedTopic>(
+    payload: &Bytes,
+    options: &ConsumerOptions,
+) -> std::result::Result<String, (metrics::FailReason, String)> {
+    options
+        .validate_payload_message_size(payload.len())
+        .map_err(|e| (metrics::FailReason::Oversize, e.to_string()))?;
+    <T::Codec as crate::Codec<T::Message>>::decode_owned(payload.clone())
+        .map(|message| T::sequence_key(&message))
+        .map_err(|e| (metrics::FailReason::Deserialize, e.to_string()))
+}
+
 /// Fails with a retryable connection error once the loop's channel is closed, so
 /// the caller reconnects and the broker's redelivery is handled fresh.
 fn ensure_channel_open(publisher: &ChannelPublisher, queue: &str) -> Result<()> {
@@ -924,23 +938,26 @@ impl RabbitMqConsumer {
                     // key, so its key comes from the payload, through the function
                     // the publisher routes with. Only returns pay this second decode.
                     let seq_key = if is_hold_queue_return(&received.delivery, queue) {
-                        match <T::Codec as crate::Codec<T::Message>>::decode_owned(
-                            received.payload.clone(),
-                        ) {
-                            Ok(message) => T::sequence_key(&message),
-                            Err(err) => {
+                        match return_sequence_key::<T>(&received.payload, options) {
+                            Ok(key) => key,
+                            Err((reason, err)) => {
                                 // No key to derive, so no key's state is touched.
+                                metrics::record_message_size(
+                                    &topic,
+                                    group.as_deref(),
+                                    received.payload.len(),
+                                );
                                 error!(
                                     error = %err,
                                     queue = %queue,
-                                    "failed to deserialize a message returned from a hold queue"
+                                    "rejecting a message returned from a hold queue"
                                 );
                                 router::route_reject(
                                     &received.delivery,
                                     topology,
                                     &publisher,
                                     group.as_deref(),
-                                    metrics::FailReason::Deserialize,
+                                    reason,
                                 )
                                 .await?;
                                 continue;
@@ -2808,7 +2825,56 @@ impl RabbitMqConsumer {
 mod tests {
     use super::*;
 
-    use crate::topology::TopologyBuilder;
+    use crate::topology::{SequenceFailure, TopologyBuilder};
+
+    #[derive(Debug, serde::Serialize, serde::Deserialize)]
+    struct ReturnEntry {
+        account: String,
+    }
+
+    crate::define_sequenced_topic!(
+        ReturnTopic,
+        ReturnEntry,
+        |m| m.account.clone(),
+        TopologyBuilder::new("return-key-test")
+            .sequenced(SequenceFailure::Skip)
+            .hold_queue(Duration::from_secs(1))
+            .dlq()
+            .build()
+    );
+
+    fn size_limited(max: usize) -> ConsumerOptions {
+        let mut options = ConsumerOptions::defaults_with_shutdown(CancellationToken::new());
+        options.max_message_size = Some(max);
+        options
+    }
+
+    #[test]
+    fn a_hold_queue_return_is_keyed_from_its_payload() {
+        let payload = Bytes::from_static(br#"{"account":"K"}"#);
+        assert_eq!(
+            return_sequence_key::<ReturnTopic>(&payload, &size_limited(1024)).ok(),
+            Some("K".to_string())
+        );
+    }
+
+    #[test]
+    fn an_oversized_hold_queue_return_is_refused_before_decoding() {
+        let payload = Bytes::from_static(b"not json, and longer than the limit");
+        assert!(matches!(
+            return_sequence_key::<ReturnTopic>(&payload, &size_limited(8)),
+            Err((metrics::FailReason::Oversize, _))
+        ));
+    }
+
+    #[test]
+    fn an_undecodable_hold_queue_return_is_a_deserialize_failure() {
+        let payload = Bytes::from_static(b"not json");
+        assert!(matches!(
+            return_sequence_key::<ReturnTopic>(&payload, &size_limited(1024)),
+            Err((metrics::FailReason::Deserialize, _))
+        ));
+    }
 
     #[tokio::test]
     async fn invoke_handler_returns_outcome_without_timeout() {
