@@ -171,7 +171,7 @@ scripts/bench.sh kafka
 | `inmemory` | `inmemory_stress` | `inmemory` | nothing |
 | `kafka` | `kafka_stress` | `kafka` | Docker |
 | `nats` | `nats_stress` | `nats` | Docker |
-| `nats-core` | `nats_core_stress` | `nats-core` | Docker |
+| `nats-core` | `nats_core_stress` | `nats-core` | Docker (supported by the harness, not yet in the published results document) |
 | `rabbitmq` | `rabbitmq_stress` | `rabbitmq` | Docker |
 | `redis` | `redis_stress` | `redis-streams` | Docker |
 | `sqs` | `sqs_stress` | `aws-sns-sqs` | Docker and `LOCALSTACK_AUTH_TOKEN` |
@@ -331,6 +331,9 @@ offered-load ladder alone: no drain row is written, and the matrix's
 `--drain-*` knobs are inert there (the harness says so rather than refusing
 them, so the one pinned matrix still runs). The script prints a `deviation:`
 line at the top of the log.
+
+NatsCore is not yet in the published results document: the committed document
+predates it, and adding it needs a fresh re-measure of every backend.
 
 The charts follow from that. A `nats-core` consume cell holds rungs only, so
 the throughput charts caption it as ladder-only by design (the legend reads
