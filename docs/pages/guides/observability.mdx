@@ -269,7 +269,8 @@ Available log levels used by `shove`:
 **Drain timeout event:**
 
 - `"drain timeout elapsed; aborting surviving tasks"` (`warn`) — `run_until_timeout` deadline elapsed. Fields: `timeout_ms`.
-- `"a consumer task ended before shutdown; stopping the supervisor"` (`warn`) — a `ConsumerSupervisor` consumer task returned or panicked with no shutdown asked for, so the supervisor drains the others and returns. A failed or panicked task is then logged as `"consumer task failed"` or `"consumer task panicked"`.
+- `"a consumer task ended before shutdown; stopping the rest"` (`warn`) — a `ConsumerSupervisor` task or a `run_fifo_until_timeout` shard returned or panicked with no shutdown asked for, so the rest are drained and the call returns. A failed or panicked task is then logged as `"consumer task failed"` or `"consumer task panicked"`.
+- `"a consumer group member ended before shutdown; stopping the groups"` (`warn`) — a `ConsumerGroup` member, or one shard of a FIFO member, ended without being scaled down or drained, so every group drains and `run_until_timeout` returns. Not logged by an autoscaled group on Kafka or NATS JetStream, whose autoscaler respawns the member.
 
 ## Header propagation
 

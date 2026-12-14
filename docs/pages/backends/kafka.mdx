@@ -347,10 +347,8 @@ let cfg = KafkaConsumerGroupConfig::new(1..=8)
   The same setting is available on `ConsumerOptions::<Kafka>` for the direct and supervisor paths, which have no group config to carry it.
   Under `None`, a group member with no usable committed offset ends with `ShoveError::KafkaOffsetReset`.
   A reconnect would only meet the same answer, so the member does not retry.
-  The error ends that member, not the group: the group run keeps waiting for its shutdown signal.
-  The error count the run reports in `SupervisorOutcome` at shutdown grows by one per member.
-  Without autoscaling nothing replaces the member, so the group stays below its configured minimum for the life of the process.
-  With autoscaling enabled, the autoscaler tick respawns the member through the respawn supervisor, and each replacement meets the same answer.
+  Without autoscaling nothing replaces the member, so its end stops the group run as a signal would: every group drains and `run_until_timeout` returns with the error counted in `SupervisorOutcome`.
+  With autoscaling enabled, the group keeps running: the autoscaler tick respawns the member through the respawn supervisor, and each replacement meets the same answer.
   The supervisor tops the group up in full on each of its first five rounds, at least 2, 4, 8 and 16 seconds apart.
   The fifth round opens the circuit and rests for 300 seconds.
   After that, each round spawns one probe member per 300-second cooldown.

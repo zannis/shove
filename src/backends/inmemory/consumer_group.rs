@@ -13,7 +13,7 @@ use crate::consumer::{
     DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MAX_PENDING_PER_KEY, HandlerTimeoutConfig,
     resolve_handler_timeout,
 };
-use crate::consumer_supervisor::{AbortOnDrop, ShutdownTally};
+use crate::consumer_supervisor::{AbortOnDrop, ShutdownTally, join_shards, watch_member};
 use crate::error::{Result, ShoveError};
 use crate::handler::MessageHandler;
 use crate::metrics;
@@ -173,6 +173,9 @@ pub struct InMemoryConsumerGroup {
     /// cancelled; retained here so the final drain awaits/aborts and tallies
     /// them instead of detaching the task.
     pub(crate) retiring: Vec<JoinHandle<()>>,
+    /// Cancelled when a member ends before its own shutdown; see
+    /// [`RegistryImpl::member_exited`](crate::backend::RegistryImpl::member_exited).
+    pub(crate) member_exits: CancellationToken,
 }
 
 impl InMemoryConsumerGroup {
@@ -188,6 +191,7 @@ impl InMemoryConsumerGroup {
         T: Topic + 'static,
         H: MessageHandler<T> + 'static,
     {
+        let member_exits = CancellationToken::new();
         let error_count = Arc::new(AtomicUsize::new(0));
         let ec_for_spawner = error_count.clone();
         let spawner: Spawner = Arc::new(move |options: ConsumerOptionsInner| {
@@ -212,6 +216,7 @@ impl InMemoryConsumerGroup {
             error_count,
             panic_count: Arc::new(AtomicUsize::new(0)),
             retiring: Vec::new(),
+            member_exits,
         }
     }
 
@@ -231,6 +236,7 @@ impl InMemoryConsumerGroup {
         T: SequencedTopic + 'static,
         H: MessageHandler<T> + 'static,
     {
+        let member_exits = CancellationToken::new();
         let error_count = Arc::new(AtomicUsize::new(0));
         let panic_count = Arc::new(AtomicUsize::new(0));
         let ec_for_spawner = error_count.clone();
@@ -241,13 +247,16 @@ impl InMemoryConsumerGroup {
         config.min_consumers = 1;
         config.max_consumers = 1;
 
+        let exits_for_spawner = member_exits.clone();
         let spawner: Spawner = Arc::new(move |options: ConsumerOptionsInner| {
             let handler = handler_factory();
             let consumer = InMemoryConsumer::new(broker.clone());
             let ec = ec_for_spawner.clone();
             let pc = pc_for_spawner.clone();
+            let exits = exits_for_spawner.clone();
             let ctx = ctx.clone();
             tokio::spawn(async move {
+                let shutdown = options.shutdown.clone();
                 let handles = match consumer.spawn_fifo_shards_inner::<T, H>(handler, ctx, options)
                 {
                     Ok(h) => h,
@@ -257,20 +266,19 @@ impl InMemoryConsumerGroup {
                         return;
                     }
                 };
-                for handle in handles {
-                    match handle.await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => {
-                            ec.fetch_add(1, Ordering::Relaxed);
-                            tracing::error!("sequenced shard exited with error: {e}");
-                        }
-                        Err(e) if e.is_cancelled() => {}
-                        Err(e) => {
-                            pc.fetch_add(1, Ordering::Relaxed);
-                            tracing::error!("sequenced shard panicked: {e}");
-                        }
+                join_shards(handles, &shutdown, &exits, |res| match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        ec.fetch_add(1, Ordering::Relaxed);
+                        tracing::error!("sequenced shard exited with error: {e}");
                     }
-                }
+                    Err(e) if e.is_cancelled() => {}
+                    Err(e) => {
+                        pc.fetch_add(1, Ordering::Relaxed);
+                        tracing::error!("sequenced shard panicked: {e}");
+                    }
+                })
+                .await;
             })
         });
 
@@ -283,6 +291,7 @@ impl InMemoryConsumerGroup {
             error_count,
             panic_count,
             retiring: Vec::new(),
+            member_exits: member_exits.clone(),
         }
     }
 
@@ -482,7 +491,7 @@ impl InMemoryConsumerGroup {
         options.processing = processing.clone();
         options.consumer_group = Some(Arc::from(self.queue.as_str()));
 
-        let handle = (self.spawner)(options);
+        let handle = watch_member((self.spawner)(options), &child_token, &self.member_exits);
         self.consumers.push((child_token, processing, handle));
         debug!(group = %self.queue, consumer_index = self.consumers.len() - 1, "spawned consumer");
     }
@@ -499,6 +508,14 @@ pub struct InMemoryConsumerGroupRegistry {
 }
 
 impl InMemoryConsumerGroupRegistry {
+    /// Each group's token that a member ending before its shutdown cancels.
+    pub(crate) fn member_exit_tokens(&self) -> Vec<CancellationToken> {
+        self.groups
+            .values()
+            .map(|group| group.member_exits.clone())
+            .collect()
+    }
+
     pub fn new(broker: InMemoryBroker) -> Self {
         Self {
             groups: HashMap::new(),
@@ -699,7 +716,12 @@ impl InMemoryConsumerGroupRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::autoscaler::AutoscalerConfig;
+    use crate::backend::RegistryImpl;
     use crate::consumer::DEFAULT_HANDLER_TIMEOUT;
+    use crate::consumer_group::ConsumerGroup;
+    use crate::consumer_supervisor::SupervisorOutcome;
+    use crate::markers::InMemory;
 
     #[test]
     fn inherit_config_uses_library_default_with_no_registry_default() {
@@ -759,6 +781,7 @@ mod tests {
             error_count: Arc::new(AtomicUsize::new(0)),
             panic_count: Arc::new(AtomicUsize::new(0)),
             retiring: Vec::new(),
+            member_exits: CancellationToken::new(),
         }
     }
 
@@ -831,6 +854,7 @@ mod tests {
             error_count: Arc::new(AtomicUsize::new(0)),
             panic_count: Arc::new(AtomicUsize::new(0)),
             retiring: Vec::new(),
+            member_exits: CancellationToken::new(),
         }
     }
 
@@ -981,5 +1005,116 @@ mod tests {
             aborted.load(Ordering::Acquire),
             "AbortSentinel must have been dropped: the in-flight handle was detached, not aborted"
         );
+    }
+
+    // --- a member that ends before shutdown ends the group's run ---
+
+    /// A group whose one member fails at once, the way the real spawner
+    /// reports a consumer that returned `Err`.
+    fn failing_group() -> InMemoryConsumerGroup {
+        let mut group = test_group(InMemoryConsumerGroupConfig::new(1..=1));
+        group.queue = "failing".into();
+        let errors = Arc::clone(&group.error_count);
+        group.spawner = Arc::new(move |_options: ConsumerOptionsInner| {
+            let errors = Arc::clone(&errors);
+            tokio::spawn(async move {
+                errors.fetch_add(1, Ordering::Relaxed);
+            })
+        });
+        group
+    }
+
+    /// A group whose member, once cancelled, takes a moment to finish and
+    /// then records that it was drained.
+    fn draining_group(drained: &Arc<AtomicBool>) -> InMemoryConsumerGroup {
+        let mut group = test_group(InMemoryConsumerGroupConfig::new(1..=1));
+        let drained = Arc::clone(drained);
+        group.spawner = Arc::new(move |options: ConsumerOptionsInner| {
+            let drained = Arc::clone(&drained);
+            tokio::spawn(async move {
+                options.shutdown.cancelled().await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                drained.store(true, Ordering::SeqCst);
+            })
+        });
+        group
+    }
+
+    fn registry_of(groups: Vec<InMemoryConsumerGroup>) -> InMemoryConsumerGroupRegistry {
+        let mut registry = InMemoryConsumerGroupRegistry::from_groups(HashMap::new());
+        for group in groups {
+            registry.groups.insert(group.queue.clone(), group);
+        }
+        registry
+    }
+
+    #[tokio::test]
+    async fn run_until_timeout_returns_when_a_member_fails_without_a_signal() {
+        let drained = Arc::new(AtomicBool::new(false));
+        let registry = registry_of(vec![failing_group(), draining_group(&drained)]);
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            RegistryImpl::run_until_timeout(
+                registry,
+                std::future::pending::<()>(),
+                Duration::from_secs(5),
+            ),
+        )
+        .await
+        .expect("the group returns without a signal");
+
+        assert_eq!(
+            outcome,
+            SupervisorOutcome {
+                errors: 1,
+                panics: 0,
+                timed_out: false,
+            }
+        );
+        assert!(
+            drained.load(Ordering::SeqCst),
+            "the other member is drained"
+        );
+    }
+
+    #[tokio::test]
+    async fn autoscaled_run_until_timeout_returns_when_a_member_fails_without_a_signal() {
+        let drained = Arc::new(AtomicBool::new(false));
+        let registry = registry_of(vec![failing_group(), draining_group(&drained)]);
+        let group = ConsumerGroup::<InMemory>::new(registry, InMemoryBroker::new())
+            .enable_autoscaling(AutoscalerConfig::default());
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            group.run_until_timeout(std::future::pending::<()>(), Duration::from_secs(5)),
+        )
+        .await
+        .expect("the autoscaled group returns without a signal");
+
+        assert_eq!(
+            outcome,
+            SupervisorOutcome {
+                errors: 1,
+                panics: 0,
+                timed_out: false,
+            }
+        );
+        assert!(
+            drained.load(Ordering::SeqCst),
+            "the other member is drained"
+        );
+    }
+
+    #[tokio::test]
+    async fn scaling_a_member_down_does_not_end_the_run() {
+        let mut group = test_group(InMemoryConsumerGroupConfig::new(1..=2));
+        group.start();
+        assert!(group.scale_up());
+        assert!(group.scale_down());
+        let exits = group.member_exits.clone();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!exits.is_cancelled(), "a retired member ended on request");
+        group.shutdown().await;
     }
 }

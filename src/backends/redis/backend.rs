@@ -23,7 +23,7 @@ use crate::backend::{
     capability::{HasAutoscaling, HasBatchConsumption, HasBroadcast, HasCoordinatedGroups},
     sealed,
 };
-use crate::consumer_supervisor::{ShutdownTally, SupervisorOutcome};
+use crate::consumer_supervisor::{ShutdownTally, SupervisorOutcome, any_cancelled};
 use crate::error::Result;
 use crate::handler::{BatchMessageHandler, MessageHandler};
 use crate::markers::Redis;
@@ -255,23 +255,8 @@ impl RegistryImpl for RedisConsumerGroupRegistry {
         }
     }
 
-    async fn run_until_timeout<S>(mut self, signal: S, drain_timeout: Duration) -> SupervisorOutcome
-    where
-        S: Future<Output = ()> + Send + 'static,
-    {
-        self.start_all();
-
-        let shutdown = self.broker_shutdown_token();
-        let signal_handle = tokio::spawn(signal);
-        tokio::select! {
-            _ = shutdown.cancelled() => {}
-            res = signal_handle => {
-                let _ = res;
-                shutdown.cancel();
-            }
-        }
-
-        self.drain_until_timeout(drain_timeout).await
+    fn member_exited(&self) -> impl Future<Output = ()> + Send + 'static {
+        any_cancelled(self.member_exit_tokens())
     }
 }
 

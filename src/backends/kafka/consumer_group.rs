@@ -21,7 +21,7 @@ use crate::backends::kafka::topology::KafkaTopologyDeclarer;
 use crate::consumer::RetryStrategy;
 use crate::consumer::{HandlerTimeoutConfig, resolve_handler_timeout};
 use crate::consumer_group::reject_fifo_concurrency;
-use crate::consumer_supervisor::{AbortOnDrop, ShutdownTally};
+use crate::consumer_supervisor::{AbortOnDrop, ShutdownTally, join_shards, watch_member};
 use crate::error::{Result, ShoveError};
 use crate::handler::MessageHandler;
 use crate::metrics;
@@ -760,6 +760,9 @@ pub struct KafkaConsumerGroup {
     pub(crate) retiring: Vec<JoinHandle<()>>,
     /// Backoff + circuit-breaker state driving [`Self::ensure_min`].
     pub(crate) respawn: RespawnSupervisor,
+    /// Cancelled when a member ends before its own shutdown; see
+    /// [`RegistryImpl::member_exited`](crate::backend::RegistryImpl::member_exited).
+    pub(crate) member_exits: CancellationToken,
 }
 
 impl KafkaConsumerGroup {
@@ -775,6 +778,7 @@ impl KafkaConsumerGroup {
         T: Topic + 'static,
         H: MessageHandler<T> + 'static,
     {
+        let member_exits = CancellationToken::new();
         let queue_str: String = queue.into();
         let concurrent = config.concurrent_processing;
         // arch-K-8: surface the silent override of prefetch_count when the
@@ -830,6 +834,7 @@ impl KafkaConsumerGroup {
             error_count,
             panic_count: Arc::new(AtomicUsize::new(0)),
             retiring: Vec::new(),
+            member_exits,
             respawn: RespawnSupervisor::default(),
         }
     }
@@ -856,6 +861,7 @@ impl KafkaConsumerGroup {
         T: SequencedTopic + 'static,
         H: MessageHandler<T> + 'static,
     {
+        let member_exits = CancellationToken::new();
         let error_count = Arc::new(AtomicUsize::new(0));
         let panic_count = Arc::new(AtomicUsize::new(0));
         let ec_for_spawner = error_count.clone();
@@ -865,13 +871,16 @@ impl KafkaConsumerGroup {
         config.min_consumers = 1;
         config.max_consumers = 1;
 
+        let exits_for_spawner = member_exits.clone();
         let spawner: Spawner = Arc::new(move |options: ConsumerOptions| {
             let handler = handler_factory();
             let consumer = KafkaConsumer::new(client.clone());
             let ec = ec_for_spawner.clone();
             let pc = pc_for_spawner.clone();
+            let exits = exits_for_spawner.clone();
             let ctx = ctx.clone();
             tokio::spawn(async move {
+                let shutdown = options.shutdown.clone();
                 // `spawn_fifo_shards` is sync for Kafka — no `.await` needed.
                 let handles = match consumer.spawn_fifo_shards::<T, H>(handler, ctx, options) {
                     Ok(h) => h,
@@ -881,25 +890,19 @@ impl KafkaConsumerGroup {
                         return;
                     }
                 };
-                // A dropped `JoinHandle` detaches its task; abort the shards with this wrapper.
-                let _shards: Vec<AbortOnDrop> = handles
-                    .iter()
-                    .map(|handle| AbortOnDrop(handle.abort_handle()))
-                    .collect();
-                for handle in handles {
-                    match handle.await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => {
-                            count_one(&ec);
-                            tracing::error!("sequenced shard exited with error: {e}");
-                        }
-                        Err(e) if e.is_cancelled() => {}
-                        Err(e) => {
-                            count_one(&pc);
-                            tracing::error!("sequenced shard panicked: {e}");
-                        }
+                join_shards(handles, &shutdown, &exits, |res| match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        count_one(&ec);
+                        tracing::error!("sequenced shard exited with error: {e}");
                     }
-                }
+                    Err(e) if e.is_cancelled() => {}
+                    Err(e) => {
+                        count_one(&pc);
+                        tracing::error!("sequenced shard panicked: {e}");
+                    }
+                })
+                .await;
             })
         });
 
@@ -919,6 +922,7 @@ impl KafkaConsumerGroup {
             error_count,
             panic_count,
             retiring: Vec::new(),
+            member_exits,
             respawn: RespawnSupervisor::default(),
         }
     }
@@ -1210,7 +1214,7 @@ impl KafkaConsumerGroup {
             options.schema_accepted_subjects = self.config.schema_accepted_subjects.clone();
             options.schema_message_index = self.config.schema_message_index.clone();
         }
-        let handle = (self.spawner)(options);
+        let handle = watch_member((self.spawner)(options), &child_token, &self.member_exits);
         // Raw vec position of the new entry, not a liveness count.
         let consumer_index = self.consumers.len();
         self.consumers.push((child_token, processing, handle));
@@ -1237,6 +1241,14 @@ pub struct KafkaConsumerGroupRegistry {
 }
 
 impl KafkaConsumerGroupRegistry {
+    /// Each group's token that a member ending before its shutdown cancels.
+    pub(crate) fn member_exit_tokens(&self) -> Vec<CancellationToken> {
+        self.groups
+            .values()
+            .map(|group| group.member_exits.clone())
+            .collect()
+    }
+
     pub fn new(client: KafkaClient) -> Self {
         Self {
             groups: HashMap::new(),
@@ -1532,6 +1544,7 @@ mod tests {
             error_count: Arc::new(AtomicUsize::new(0)),
             panic_count: Arc::new(AtomicUsize::new(0)),
             retiring: Vec::new(),
+            member_exits: CancellationToken::new(),
             respawn: RespawnSupervisor::default(),
         }
     }

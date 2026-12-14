@@ -118,6 +118,8 @@ let outcome = group
 std::process::exit(outcome.exit_code());
 ```
 
+A member that ends on its own, such as one that failed for good, stops the group like a signal would: the other members drain and the member's error is counted. On Kafka and NATS JetStream the autoscaler respawns such a member instead, with backoff, so an autoscaled group there keeps running.
+
 The consumer count stays within the per-group `ConsumerGroupConfig` min/max range; the autoscaler uses `Stabilized<ThresholdStrategy>` derived from the `AutoscalerConfig`. A panic in the autoscaler task (observed before its stop deadline) surfaces in the returned `SupervisorOutcome` as a panic. SQS has no `consumer_group()` entry point, so it wires the autoscaler manually — see the [SQS autoscaler example](/backends/sqs/examples/autoscaler).
 
 ## Shutdown semantics

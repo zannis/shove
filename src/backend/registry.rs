@@ -88,31 +88,46 @@ pub(crate) trait RegistryImpl: Send {
         drain_timeout: Duration,
     ) -> impl Future<Output = SupervisorOutcome> + Send;
 
-    /// Run the registered consumer-group loops until `signal` resolves or
-    /// the group's cancellation token fires, then drain in-flight work
-    /// with a bounded grace window and return a `SupervisorOutcome`.
+    /// Completes when a member task of any registered group ends while its own
+    /// shutdown token is still live: a member that failed, panicked or
+    /// returned on its own, as opposed to one cancelled by `scale_down` or a
+    /// drain.
+    fn member_exited(&self) -> impl Future<Output = ()> + Send + 'static;
+
+    /// Whether the backend's autoscaler tops a group back up when a member
+    /// ends, so an autoscaled group keeps running past a member's exit
+    /// rather than stop on it.
+    const AUTOSCALER_RESPAWNS_MEMBERS: bool = false;
+
+    /// Start every group, then wait until `signal` resolves, the
+    /// cancellation token fires or a member task ends on its own
+    /// ([`member_exited`](Self::member_exited)). Then cancel the token and drain
+    /// in-flight work within `drain_timeout`, returning the tally.
     ///
-    /// # Implementor notes
-    ///
-    /// - The registry is consumed (`self`, not `&mut self`). Any task
-    ///   handles or `JoinSet`s held by the implementation are owned by
-    ///   the returned future and drop at the end of the async body.
-    ///   Conventional shape: hold per-task handles in a `JoinSet`,
-    ///   drive them with `join_next()` until the drain deadline, then
-    ///   call `abort_all()` and let `Drop` finalize surviving tasks.
-    /// - Implementations MUST NOT call `std::process::exit` or panic;
-    ///   the caller decides exit policy based on the returned outcome.
-    /// - `drain_timeout == Duration::ZERO` is allowed and means "abort
-    ///   immediately after `signal` fires" — implementations should
-    ///   not treat zero as "no timeout".
-    /// - The `signal` future is `'static` because implementations may
-    ///   `tokio::spawn` it onto a task for concurrent selection with the
-    ///   cancellation token.
+    /// `drain_timeout == Duration::ZERO` means "abort immediately after the
+    /// wait ends".
     fn run_until_timeout<S>(
-        self,
+        mut self,
         signal: S,
         drain_timeout: Duration,
     ) -> impl Future<Output = SupervisorOutcome> + Send
     where
-        S: Future<Output = ()> + Send + 'static;
+        S: Future<Output = ()> + Send + 'static,
+        Self: Sized,
+    {
+        async move {
+            self.start_all();
+            let shutdown = self.cancellation_token();
+            let member_exited = self.member_exited();
+            tokio::select! {
+                _ = signal => {}
+                _ = shutdown.cancelled() => {}
+                () = member_exited => {
+                    tracing::warn!("a consumer group member ended before shutdown; stopping the groups");
+                }
+            }
+            shutdown.cancel();
+            self.drain_until_timeout(drain_timeout).await
+        }
+    }
 }

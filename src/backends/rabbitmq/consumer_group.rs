@@ -14,7 +14,7 @@ use crate::backend::ConsumerOptionsInner as ConsumerOptions;
 use crate::backends::rabbitmq::client::RabbitMqClient;
 use crate::backends::rabbitmq::consumer::RabbitMqConsumer;
 use crate::consumer::{HandlerTimeoutConfig, resolve_handler_timeout};
-use crate::consumer_supervisor::{AbortOnDrop, ShutdownTally};
+use crate::consumer_supervisor::{AbortOnDrop, ShutdownTally, join_shards, watch_member};
 use crate::error::{Result, ShoveError};
 use crate::handler::MessageHandler;
 use crate::topic::{SequencedTopic, Topic};
@@ -222,6 +222,9 @@ pub struct RabbitMqConsumerGroup {
     /// cancelled; retained here so the final drain awaits/aborts and tallies
     /// them instead of detaching the task.
     pub(crate) retiring: Vec<JoinHandle<()>>,
+    /// Cancelled when a member ends before its own shutdown; see
+    /// [`RegistryImpl::member_exited`](crate::backend::RegistryImpl::member_exited).
+    pub(crate) member_exits: CancellationToken,
 }
 
 impl RabbitMqConsumerGroup {
@@ -248,6 +251,7 @@ impl RabbitMqConsumerGroup {
         T: Topic + 'static,
         H: MessageHandler<T> + 'static,
     {
+        let member_exits = CancellationToken::new();
         let concurrent = config.concurrent_processing;
         let error_count = Arc::new(AtomicUsize::new(0));
         let ec_for_spawner = error_count.clone();
@@ -313,6 +317,7 @@ impl RabbitMqConsumerGroup {
             panic_count: Arc::new(AtomicUsize::new(0)),
             pool,
             retiring: Vec::new(),
+            member_exits,
         })
     }
 
@@ -332,6 +337,7 @@ impl RabbitMqConsumerGroup {
         T: SequencedTopic + 'static,
         H: MessageHandler<T> + 'static,
     {
+        let member_exits = CancellationToken::new();
         let error_count = Arc::new(AtomicUsize::new(0));
         let panic_count = Arc::new(AtomicUsize::new(0));
         let ec_for_spawner = error_count.clone();
@@ -355,14 +361,17 @@ impl RabbitMqConsumerGroup {
         let next: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
 
         let pool_for_spawner = pool.clone();
+        let exits_for_spawner = member_exits.clone();
         let spawner: Spawner = Arc::new(move |options: ConsumerOptions| {
             let consumer = next_connection(&pool_for_spawner, &next)
                 .map(|client| RabbitMqConsumer::new(client.clone()));
             let handler = handler_factory();
             let ec = ec_for_spawner.clone();
             let pc = pc_for_spawner.clone();
+            let exits = exits_for_spawner.clone();
             let ctx = ctx.clone();
             tokio::spawn(async move {
+                let shutdown = options.shutdown.clone();
                 let handles = match consumer
                     .and_then(|consumer| consumer.spawn_fifo_shards::<T, H>(handler, ctx, options))
                 {
@@ -373,20 +382,19 @@ impl RabbitMqConsumerGroup {
                         return;
                     }
                 };
-                for handle in handles {
-                    match handle.await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => {
-                            ec.fetch_add(1, Ordering::Relaxed);
-                            tracing::error!("sequenced shard exited with error: {e}");
-                        }
-                        Err(e) if e.is_cancelled() => {}
-                        Err(e) => {
-                            pc.fetch_add(1, Ordering::Relaxed);
-                            tracing::error!("sequenced shard panicked: {e}");
-                        }
+                join_shards(handles, &shutdown, &exits, |res| match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        ec.fetch_add(1, Ordering::Relaxed);
+                        tracing::error!("sequenced shard exited with error: {e}");
                     }
-                }
+                    Err(e) if e.is_cancelled() => {}
+                    Err(e) => {
+                        pc.fetch_add(1, Ordering::Relaxed);
+                        tracing::error!("sequenced shard panicked: {e}");
+                    }
+                })
+                .await;
             })
         });
 
@@ -402,6 +410,7 @@ impl RabbitMqConsumerGroup {
             panic_count,
             pool,
             retiring: Vec::new(),
+            member_exits,
         })
     }
 
@@ -628,7 +637,7 @@ impl RabbitMqConsumerGroup {
         options.max_message_size = self.config.max_message_size;
         options.consumer_group = Some(Arc::from(self.name.as_str()));
         let consumer_index = self.consumers.len();
-        let handle = (self.spawner)(options);
+        let handle = watch_member((self.spawner)(options), &child_token, &self.member_exits);
         self.consumers.push((child_token, processing, handle));
         debug!(group = %self.name, consumer_index, "spawned consumer");
     }
@@ -693,6 +702,7 @@ mod tests {
             panic_count: Arc::new(AtomicUsize::new(0)),
             pool: Arc::new(Vec::new()),
             retiring: Vec::new(),
+            member_exits: CancellationToken::new(),
         }
     }
 

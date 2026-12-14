@@ -268,6 +268,9 @@ impl<B: HasCoordinatedGroups, Ctx: Clone + Send + Sync + 'static> ConsumerGroup<
         // Token we race the external signal against; cancelling it cascades to
         // consumers exactly as the non-autoscaling path's broker token does.
         let consumer_token = inner.cancellation_token();
+        // A backend whose autoscaler respawns members never stops on one ending.
+        let member_exited = (!<B::RegistryImpl as RegistryImpl>::AUTOSCALER_RESPAWNS_MEMBERS)
+            .then(|| inner.member_exited());
         inner.start_all();
 
         let registry = Arc::new(Mutex::new(inner));
@@ -279,8 +282,19 @@ impl<B: HasCoordinatedGroups, Ctx: Clone + Send + Sync + 'static> ConsumerGroup<
 
         // Wait for the external signal or an externally-triggered cancel.
         let mut signal_task = tokio::spawn(signal);
+        let member_exited = async move {
+            match member_exited {
+                Some(exited) => exited.await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             _ = consumer_token.cancelled() => {
+                signal_task.abort();
+                let _ = signal_task.await;
+            }
+            () = member_exited => {
+                tracing::warn!("a consumer group member ended before shutdown; stopping the groups");
                 signal_task.abort();
                 let _ = signal_task.await;
             }

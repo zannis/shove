@@ -269,6 +269,7 @@ mod tests {
             error_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             panic_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             retiring: Vec::new(),
+            member_exits: CancellationToken::new(),
             respawn: RespawnSupervisor::default(),
         };
         if started {

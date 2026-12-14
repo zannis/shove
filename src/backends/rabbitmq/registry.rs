@@ -29,6 +29,14 @@ pub struct ConsumerGroupRegistry {
 }
 
 impl ConsumerGroupRegistry {
+    /// Each group's token that a member ending before its shutdown cancels.
+    pub(crate) fn member_exit_tokens(&self) -> Vec<CancellationToken> {
+        self.groups
+            .values()
+            .map(|group| group.member_exits.clone())
+            .collect()
+    }
+
     pub fn new(client: RabbitMqClient) -> Self {
         Self {
             groups: HashMap::new(),

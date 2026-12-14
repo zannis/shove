@@ -91,6 +91,108 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// Cancels `exits` on drop unless `shutdown` was cancelled first, so a task
+/// holding it that returns, panics or is dropped while its own shutdown token
+/// is still live reports that it ended before shutdown.
+#[allow(dead_code)] // held only by coordinated-group backends
+pub(crate) struct ExitGuard {
+    shutdown: CancellationToken,
+    exits: CancellationToken,
+}
+
+#[allow(dead_code)]
+impl ExitGuard {
+    pub(crate) fn new(shutdown: &CancellationToken, exits: &CancellationToken) -> Self {
+        Self {
+            shutdown: shutdown.clone(),
+            exits: exits.clone(),
+        }
+    }
+}
+
+impl Drop for ExitGuard {
+    fn drop(&mut self) {
+        if !self.shutdown.is_cancelled() {
+            self.exits.cancel();
+        }
+    }
+}
+
+/// Wraps a consumer group member's task so that its end before `shutdown`
+/// cancels `exits`. Aborting the wrapper aborts the task, and a panic in the
+/// task resurfaces as the wrapper's own.
+#[allow(dead_code)] // every caller is feature-gated
+pub(crate) fn watch_member(
+    handle: tokio::task::JoinHandle<()>,
+    shutdown: &CancellationToken,
+    exits: &CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    let guard = ExitGuard::new(shutdown, exits);
+    let abort_guard = AbortOnDrop(handle.abort_handle());
+    tokio::spawn(async move {
+        let _guard = guard;
+        let _abort_guard = abort_guard;
+        if let Err(e) = handle.await
+            && e.is_panic()
+        {
+            std::panic::resume_unwind(e.into_panic());
+        }
+    })
+}
+
+/// Completes once any of `tokens` is cancelled; never with none given.
+#[allow(dead_code)] // every caller is feature-gated
+pub(crate) async fn any_cancelled(tokens: Vec<CancellationToken>) {
+    let mut waits = JoinSet::new();
+    for token in tokens {
+        waits.spawn(token.cancelled_owned());
+    }
+    if waits.join_next().await.is_none() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Awaits a FIFO shard's task from inside a wrapper task: an abort of the
+/// shard reads as `Ok(())`, a panic resurfaces as the wrapper's own, and
+/// aborting the wrapper aborts the shard instead of detaching it.
+fn shard_task(
+    handle: tokio::task::JoinHandle<Result<()>>,
+) -> impl Future<Output = Result<()>> + Send + 'static {
+    let abort_guard = AbortOnDrop(handle.abort_handle());
+    async move {
+        let _abort_guard = abort_guard;
+        match handle.await {
+            Ok(r) => r,
+            Err(e) if e.is_cancelled() => Ok(()),
+            Err(e) => std::panic::resume_unwind(e.into_panic()),
+        }
+    }
+}
+
+/// Awaits every shard of a FIFO group member and hands each result to
+/// `on_end` as it lands. A shard that ends while `shutdown` is still live
+/// cancels `exits` at once, so the group stops without waiting on the others.
+#[allow(dead_code)] // every caller is feature-gated
+pub(crate) async fn join_shards(
+    handles: Vec<tokio::task::JoinHandle<Result<()>>>,
+    shutdown: &CancellationToken,
+    exits: &CancellationToken,
+    mut on_end: impl FnMut(std::result::Result<Result<()>, JoinError>),
+) {
+    let mut shards = JoinSet::new();
+    for handle in handles {
+        let guard = ExitGuard::new(shutdown, exits);
+        let shard = shard_task(handle);
+        shards.spawn(async move {
+            let _guard = guard;
+            shard.await
+        });
+    }
+    while let Some(res) = shards.join_next().await {
+        on_end(res);
+    }
+}
+
 /// Map a `JoinSet::join_next` result onto running `errors` / `panics`
 /// counters. Shared by `ConsumerSupervisor::run_until_timeout` and each
 /// backend's `run_fifo_until_timeout`.
@@ -118,27 +220,14 @@ pub(crate) fn tally_join_result(
     }
 }
 
-/// Drive an already-spawned set of FIFO shard task handles to completion or
-/// timeout, mirroring [`ConsumerSupervisor::run_until_timeout`] for
-/// sequenced topics.
+/// Drive an already-spawned set of FIFO shard task handles the way
+/// [`ConsumerSupervisor::run_until_timeout`] drives its tasks: until
+/// `signal` completes, `shutdown` is cancelled or any shard ends on its own,
+/// then cancel `shutdown` and drain the rest within `drain_timeout`.
 ///
-/// Each handle is wrapped in a [`JoinSet`] entry that maps
-/// abort-cancellation to `Ok(())` and re-panics on real panics, so the
-/// outer drain can use [`tally_join_result`] uniformly.
-///
-/// - Races `signal` against shards finishing on their own. `biased` puts
-///   `signal` first so a shutdown trigger that's already ready wins ties
-///   with a shard that has just completed — `shards_done` then runs as the
-///   post-cancel drain instead.
-/// - On signal, cancels `shutdown` and waits up to `drain_timeout` for
-///   shards to finish.
-/// - On timeout, calls `JoinSet::abort_all` and sets
-///   [`SupervisorOutcome::timed_out`] = `true`. The wrapper holds an
-///   [`AbortOnDrop`] guard around the inner shard `JoinHandle`, so aborting
-///   the wrapper task aborts the inner shard task too — without it,
-///   `JoinHandle::drop` would just *detach* the inner task, leaking it.
-/// - `drain_timeout = Duration::ZERO` means "abort immediately after
-///   `signal` fires" (no grace period); this is honored verbatim.
+/// Each handle is wrapped so that an abort reads as `Ok(())`, a panic
+/// resurfaces, and aborting the wrapper on a drain timeout aborts the shard
+/// instead of detaching it. `drain_timeout = Duration::ZERO` aborts at once.
 #[allow(dead_code)] // every caller is feature-gated; unused under --no-default-features
 pub(crate) async fn drive_fifo_until_timeout<S>(
     handles: Vec<tokio::task::JoinHandle<Result<()>>>,
@@ -149,78 +238,62 @@ pub(crate) async fn drive_fifo_until_timeout<S>(
 where
     S: Future<Output = ()> + Send + 'static,
 {
-    let mut joinset: JoinSet<Result<()>> = JoinSet::new();
+    let mut tasks: JoinSet<Result<()>> = JoinSet::new();
     for handle in handles {
-        let abort_guard = AbortOnDrop(handle.abort_handle());
-        joinset.spawn(async move {
-            // Bind the guard to the wrapper task's stack so it drops with
-            // the wrapper future — including when the wrapper is itself
-            // aborted by `JoinSet::abort_all`. Calling `abort()` on an
-            // already-finished inner task is a no-op.
-            let _abort_guard = abort_guard;
-            match handle.await {
-                Ok(r) => r,
-                Err(e) if e.is_cancelled() => Ok(()),
-                Err(e) => std::panic::resume_unwind(e.into_panic()),
-            }
-        });
+        tasks.spawn(shard_task(handle));
     }
+    drive_until_timeout(&mut tasks, &shutdown, signal, drain_timeout).await
+}
 
+/// Waits until `signal` completes, `shutdown` is cancelled or any task in
+/// `tasks` ends on its own, then cancels `shutdown` and waits up to
+/// `drain_timeout` for the rest, aborting whatever still runs after that.
+/// Every task's error or panic is counted, the early one's included.
+async fn drive_until_timeout<S>(
+    tasks: &mut JoinSet<Result<()>>,
+    shutdown: &CancellationToken,
+    signal: S,
+    drain_timeout: Duration,
+) -> SupervisorOutcome
+where
+    S: Future<Output = ()> + Send + 'static,
+{
     let mut errors = 0usize;
     let mut panics = 0usize;
 
-    let shards_done = {
-        let errors = &mut errors;
-        let panics = &mut panics;
-        let joinset = &mut joinset;
-        async move {
-            while let Some(res) = joinset.join_next().await {
-                tally_join_result(res, errors, panics);
-            }
-        }
-    };
-
-    let signal_won = tokio::select! {
+    // `join_next` yields `None` with no task left, which disables that arm,
+    // so an empty set still waits for its signal.
+    tokio::select! {
         biased;
-        _ = signal => true,
-        _ = shards_done => false,
-    };
-
-    if !signal_won {
-        return SupervisorOutcome {
-            errors,
-            panics,
-            timed_out: false,
-        };
+        _ = signal => {}
+        _ = shutdown.cancelled() => {}
+        Some(res) = tasks.join_next() => {
+            tracing::warn!("a consumer task ended before shutdown; stopping the rest");
+            tally_join_result(res, &mut errors, &mut panics);
+        }
     }
-
     shutdown.cancel();
+
     let drain = async {
-        while let Some(res) = joinset.join_next().await {
+        while let Some(res) = tasks.join_next().await {
             tally_join_result(res, &mut errors, &mut panics);
         }
     };
-    match tokio::time::timeout(drain_timeout, drain).await {
-        Ok(()) => SupervisorOutcome {
-            errors,
-            panics,
-            timed_out: false,
-        },
-        Err(_) => {
-            tracing::warn!(
-                timeout_ms = drain_timeout.as_millis() as u64,
-                "run_fifo_until_timeout: drain timed out; aborting surviving shards"
-            );
-            joinset.abort_all();
-            while let Some(res) = joinset.join_next().await {
-                tally_join_result(res, &mut errors, &mut panics);
-            }
-            SupervisorOutcome {
-                errors,
-                panics,
-                timed_out: true,
-            }
+    let timed_out = tokio::time::timeout(drain_timeout, drain).await.is_err();
+    if timed_out {
+        tracing::warn!(
+            timeout_ms = drain_timeout.as_millis() as u64,
+            "drain timeout elapsed; aborting surviving tasks"
+        );
+        tasks.abort_all();
+        while let Some(res) = tasks.join_next().await {
+            tally_join_result(res, &mut errors, &mut panics);
         }
+    }
+    SupervisorOutcome {
+        errors,
+        panics,
+        timed_out,
     }
 }
 
@@ -367,19 +440,7 @@ impl<B: Backend, Ctx: Clone + Send + Sync + 'static> ConsumerSupervisor<B, Ctx> 
             .spawn_fifo_shards::<T, H>(handler, ctx, inner)
             .await?;
         for handle in handles {
-            // Hold an AbortOnDrop guard on the inner shard handle so that
-            // when the supervisor's JoinSet aborts this wrapper (e.g. on
-            // drain timeout escalation in `run_until_timeout`), the inner
-            // shard task is aborted instead of detached.
-            let abort_guard = AbortOnDrop(handle.abort_handle());
-            self.tasks.spawn(async move {
-                let _abort_guard = abort_guard;
-                match handle.await {
-                    Ok(r) => r,
-                    Err(e) if e.is_cancelled() => Ok(()),
-                    Err(e) => std::panic::resume_unwind(e.into_panic()),
-                }
-            });
+            self.tasks.spawn(shard_task(handle));
         }
         Ok(())
     }
@@ -405,60 +466,15 @@ impl<B: Backend, Ctx: Clone + Send + Sync + 'static> ConsumerSupervisor<B, Ctx> 
     where
         S: Future<Output = ()> + Send + 'static,
     {
-        let mut errors = 0usize;
-        let mut panics = 0usize;
-
-        // `join_next` yields `None` with no task registered, which disables
-        // that arm, so an empty supervisor still waits for its signal.
-        tokio::select! {
-            biased;
-            _ = signal => {}
-            _ = self.shutdown.cancelled() => {}
-            Some(res) = self.tasks.join_next() => {
-                tracing::warn!("a consumer task ended before shutdown; stopping the supervisor");
-                tally_join_result(res, &mut errors, &mut panics);
-            }
-        }
-        self.shutdown.cancel();
-
-        let drain = {
-            let tasks = &mut self.tasks;
-            let errors = &mut errors;
-            let panics = &mut panics;
-            async move {
-                while let Some(res) = tasks.join_next().await {
-                    tally_join_result(res, errors, panics);
-                }
-            }
-        };
-
-        match tokio::time::timeout(drain_timeout, drain).await {
-            Ok(()) => SupervisorOutcome {
-                errors,
-                panics,
-                timed_out: false,
-            },
-            Err(_) => {
-                tracing::warn!(
-                    timeout_ms = drain_timeout.as_millis() as u64,
-                    "drain timeout elapsed; aborting surviving tasks"
-                );
-                self.tasks.abort_all();
-                while let Some(res) = self.tasks.join_next().await {
-                    tally_join_result(res, &mut errors, &mut panics);
-                }
-                SupervisorOutcome {
-                    errors,
-                    panics,
-                    timed_out: true,
-                }
-            }
-        }
+        drive_until_timeout(&mut self.tasks, &self.shutdown, signal, drain_timeout).await
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
 
     #[test]
@@ -571,26 +587,66 @@ mod tests {
 
     #[tokio::test]
     async fn drive_fifo_until_timeout_clean_completion_no_signal() {
-        // All shards finish on their own before the signal fires. The
-        // `shards_done` arm of the biased select wins, so the function
-        // returns a clean outcome without ever cancelling the shutdown token.
+        // Shards that end on their own with no signal end the drive: the rest
+        // are cancelled and drained, and a clean end counts nothing.
         let handles: Vec<tokio::task::JoinHandle<Result<()>>> = vec![
             tokio::spawn(async { Ok(()) }),
             tokio::spawn(async { Ok(()) }),
         ];
         let shutdown = CancellationToken::new();
-        let outcome = drive_fifo_until_timeout(
-            handles,
-            shutdown.clone(),
-            std::future::pending::<()>(),
-            Duration::from_secs(1),
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            drive_fifo_until_timeout(
+                handles,
+                shutdown.clone(),
+                std::future::pending::<()>(),
+                Duration::from_secs(1),
+            ),
         )
-        .await;
+        .await
+        .expect("the drive returns without a signal");
         assert!(outcome.is_clean(), "unexpected outcome: {outcome:?}");
-        assert!(
-            !shutdown.is_cancelled(),
-            "shutdown must not be cancelled when shards complete on their own"
+        assert!(shutdown.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn drive_fifo_until_timeout_returns_when_one_shard_fails_without_a_signal() {
+        let shutdown = CancellationToken::new();
+        let drained = Arc::new(AtomicBool::new(false));
+        let survivor = tokio::spawn({
+            let shutdown = shutdown.clone();
+            let drained = Arc::clone(&drained);
+            async move {
+                shutdown.cancelled().await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                drained.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        });
+        let failing = tokio::spawn(async { Err(ShoveError::Topology("shard ended".into())) });
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            drive_fifo_until_timeout(
+                vec![survivor, failing],
+                shutdown.clone(),
+                std::future::pending::<()>(),
+                Duration::from_secs(5),
+            ),
+        )
+        .await
+        .expect("the drive returns without a signal");
+
+        assert_eq!(
+            outcome,
+            SupervisorOutcome {
+                errors: 1,
+                panics: 0,
+                timed_out: false,
+            }
         );
+        assert!(shutdown.is_cancelled(), "the other shards are cancelled");
+        assert!(drained.load(Ordering::SeqCst), "and drained, not aborted");
     }
 
     #[tokio::test]

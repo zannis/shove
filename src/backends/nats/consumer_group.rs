@@ -14,11 +14,11 @@ use tracing::{debug, info, warn};
 use crate::backend::ConsumerOptionsInner as ConsumerOptions;
 use crate::backends::nats::client::NatsClient;
 use crate::backends::nats::constants::UNBOUNDED_ACK_PENDING;
-use crate::backends::nats::consumer::{NatsConsumer, abort_on_drop, derive_ack_wait};
+use crate::backends::nats::consumer::{NatsConsumer, derive_ack_wait};
 use crate::backends::nats::topology::NatsTopologyDeclarer;
 use crate::consumer::{HandlerTimeoutConfig, resolve_handler_timeout};
 use crate::consumer_group::reject_fifo_concurrency;
-use crate::consumer_supervisor::{AbortOnDrop, ShutdownTally};
+use crate::consumer_supervisor::{AbortOnDrop, ShutdownTally, join_shards, watch_member};
 use crate::error::{Result, ShoveError};
 use crate::handler::MessageHandler;
 use crate::metrics;
@@ -253,6 +253,9 @@ pub struct NatsConsumerGroup {
     pub(crate) retiring: Vec<JoinHandle<()>>,
     /// Backoff + circuit-breaker state driving [`Self::ensure_min`].
     pub(crate) respawn: RespawnSupervisor,
+    /// Cancelled when a member ends before its own shutdown; see
+    /// [`RegistryImpl::member_exited`](crate::backend::RegistryImpl::member_exited).
+    pub(crate) member_exits: CancellationToken,
 }
 
 impl NatsConsumerGroup {
@@ -268,6 +271,7 @@ impl NatsConsumerGroup {
         T: Topic + 'static,
         H: MessageHandler<T> + 'static,
     {
+        let member_exits = CancellationToken::new();
         let concurrent = config.concurrent_processing;
         let max_ack_pending = durable_max_ack_pending(&config);
         let error_count = Arc::new(AtomicUsize::new(0));
@@ -305,6 +309,7 @@ impl NatsConsumerGroup {
             error_count,
             panic_count: Arc::new(AtomicUsize::new(0)),
             retiring: Vec::new(),
+            member_exits,
             respawn: RespawnSupervisor::default(),
         }
     }
@@ -325,6 +330,7 @@ impl NatsConsumerGroup {
         T: SequencedTopic + 'static,
         H: MessageHandler<T> + 'static,
     {
+        let member_exits = CancellationToken::new();
         let error_count = Arc::new(AtomicUsize::new(0));
         let panic_count = Arc::new(AtomicUsize::new(0));
         let ec_for_spawner = error_count.clone();
@@ -334,13 +340,16 @@ impl NatsConsumerGroup {
         config.min_consumers = 1;
         config.max_consumers = 1;
 
+        let exits_for_spawner = member_exits.clone();
         let spawner: Spawner = Arc::new(move |options: ConsumerOptions| {
             let handler = handler_factory();
             let consumer = NatsConsumer::new(client.clone());
             let ec = ec_for_spawner.clone();
             let pc = pc_for_spawner.clone();
+            let exits = exits_for_spawner.clone();
             let ctx = ctx.clone();
             tokio::spawn(async move {
+                let shutdown = options.shutdown.clone();
                 // `spawn_fifo_shards` is async for NATS — `.await` is required.
                 let handles = match consumer
                     .spawn_fifo_shards::<T, H>(handler, ctx, options)
@@ -353,21 +362,19 @@ impl NatsConsumerGroup {
                         return;
                     }
                 };
-                let _shards = abort_on_drop(&handles);
-                for handle in handles {
-                    match handle.await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => {
-                            count_one(&ec);
-                            tracing::error!("sequenced shard exited with error: {e}");
-                        }
-                        Err(e) if e.is_cancelled() => {}
-                        Err(e) => {
-                            count_one(&pc);
-                            tracing::error!("sequenced shard panicked: {e}");
-                        }
+                join_shards(handles, &shutdown, &exits, |res| match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        count_one(&ec);
+                        tracing::error!("sequenced shard exited with error: {e}");
                     }
-                }
+                    Err(e) if e.is_cancelled() => {}
+                    Err(e) => {
+                        count_one(&pc);
+                        tracing::error!("sequenced shard panicked: {e}");
+                    }
+                })
+                .await;
             })
         });
 
@@ -381,6 +388,7 @@ impl NatsConsumerGroup {
             error_count,
             panic_count,
             retiring: Vec::new(),
+            member_exits,
             respawn: RespawnSupervisor::default(),
         }
     }
@@ -639,7 +647,7 @@ impl NatsConsumerGroup {
         options.max_message_size = self.config.max_message_size;
         options.max_reconnect_attempts = self.config.max_reconnect_attempts;
         options.consumer_group = Some(Arc::from(self.queue.as_str()));
-        let handle = (self.spawner)(options);
+        let handle = watch_member((self.spawner)(options), &child_token, &self.member_exits);
         self.consumers.push((child_token, processing, handle));
         // Raw vec position of the new entry, not a liveness count.
         debug!(
@@ -661,6 +669,14 @@ pub struct NatsConsumerGroupRegistry {
 }
 
 impl NatsConsumerGroupRegistry {
+    /// Each group's token that a member ending before its shutdown cancels.
+    pub(crate) fn member_exit_tokens(&self) -> Vec<CancellationToken> {
+        self.groups
+            .values()
+            .map(|group| group.member_exits.clone())
+            .collect()
+    }
+
     pub fn new(client: NatsClient) -> Self {
         Self {
             groups: HashMap::new(),
@@ -1039,6 +1055,7 @@ mod tests {
             error_count: Arc::new(AtomicUsize::new(0)),
             panic_count: Arc::new(AtomicUsize::new(0)),
             retiring: Vec::new(),
+            member_exits: CancellationToken::new(),
             respawn: RespawnSupervisor::default(),
         }
     }

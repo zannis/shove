@@ -434,6 +434,7 @@ mod tests {
                 error_count: Arc::new(AtomicUsize::new(0)),
                 panic_count: Arc::new(AtomicUsize::new(0)),
                 retiring: Vec::new(),
+                member_exits: CancellationToken::new(),
             };
             if started {
                 g.start();

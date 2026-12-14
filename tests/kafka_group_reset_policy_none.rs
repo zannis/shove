@@ -3,12 +3,11 @@
 //!
 //! `None` is librdkafka's `auto.offset.reset=error`. A group member with no
 //! usable committed offset receives `AutoOffsetReset` instead of a first
-//! record and ends with `ShoveError::KafkaOffsetReset`. That ends the
-//! **member**, not the group: the group's spawner logs the error, adds one to
-//! the group's error count and returns, and the group run keeps waiting for
-//! its shutdown signal. Without autoscaling nothing respawns the member, so
-//! the group runs below its minimum until it is shut down, and the count comes
-//! back in `SupervisorOutcome::errors`.
+//! record and ends with `ShoveError::KafkaOffsetReset`. The group's spawner
+//! logs the error and adds one to the group's error count. Without
+//! autoscaling nothing respawns the member, so the group run stops on its
+//! own, as on a signal: it drains and returns with the count in
+//! `SupervisorOutcome::errors`.
 //!
 //! The direct-consumer path, where `KafkaConsumer::run` returns the error to
 //! its caller, is covered in `kafka_offset_reset_integration.rs`; the respawn
@@ -58,12 +57,6 @@ const EARLIEST_GROUP: &str = "control-group-under-earliest";
 /// is already behind us, but the member still has to join the group and be
 /// assigned partitions on a small Docker host.
 const LEG_TIMEOUT: Duration = Duration::from_secs(60);
-/// After the member has ended, how long to watch for a second start or a
-/// second exit before concluding that nothing respawned it. The autoscaler
-/// tick that would drive a respawn defaults to 5 s; without autoscaling there
-/// is no tick at all, and the window only has to outlast a reconnect attempt
-/// that the permanent classification says must not happen.
-const RESPAWN_WATCH: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 struct Tick {
@@ -203,7 +196,7 @@ fn group_config(group_id: &str, policy: KafkaAutoOffsetReset) -> ConsumerGroupCo
 /// broker drains the seeded records with no error, which proves the records
 /// were there and that the captured diagnostics are the ones this test counts.
 #[tokio::test]
-async fn reset_policy_none_on_a_fresh_group_ends_the_member_and_not_the_group() {
+async fn reset_policy_none_on_a_fresh_group_ends_the_member_and_the_group_run() {
     let logs = CapturedLogs::default();
     let subscriber = tracing_subscriber::fmt()
         .with_writer(logs.clone())
@@ -243,35 +236,25 @@ async fn reset_policy_none_on_a_fresh_group_ends_the_member_and_not_the_group() 
         .await
         .unwrap();
     let token = group.cancellation_token();
-    let run = group.run_until_timeout(token.clone().cancelled_owned(), Duration::from_secs(10));
-    tokio::pin!(run);
+    let run = group.run_until_timeout(token.cancelled_owned(), Duration::from_secs(10));
 
-    // The spawner's exit line marks the member's end. It carries no fields of
-    // its own, only the error's text, so it is matched on its message alone:
-    // this binary runs one group at a time. The run is polled in the same
-    // select so a group run that returns on its own fails here, with the
-    // outcome it returned, instead of hanging the wait.
+    // The member's end stops the run with no signal: nothing respawns it.
+    let outcome = tokio::time::timeout(LEG_TIMEOUT, run)
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "the group run did not end on its own within {LEG_TIMEOUT:?}; captured output:\n{}",
+                logs.contents()
+            )
+        });
+    assert_eq!(
+        outcome.errors, 1,
+        "the member's error is reported once: {outcome:?}"
+    );
+    assert_eq!(outcome.panics, 0, "{outcome:?}");
+    assert!(!outcome.timed_out, "{outcome:?}");
+
     let member_exit = ["consumer task exited with error"];
-    let deadline = Instant::now() + LEG_TIMEOUT;
-    while logs.lines_with(&member_exit).is_empty() {
-        assert!(
-            Instant::now() < deadline,
-            "no member ended within {LEG_TIMEOUT:?}; captured output:\n{}",
-            logs.contents()
-        );
-        tokio::select! {
-            outcome = &mut run => panic!("the group run ended on its own with {outcome:?}"),
-            () = tokio::time::sleep(Duration::from_millis(100)) => {}
-        }
-    }
-
-    // Watch for a respawn. The run must still be pending when the window
-    // closes: the member's error ends the member, not the group.
-    tokio::select! {
-        outcome = &mut run => panic!("the group run ended after its member did, with {outcome:?}"),
-        () = tokio::time::sleep(RESPAWN_WATCH) => {}
-    }
-
     // The receive diagnostic is what tells librdkafka's answer to a fetch from
     // a client that refused its configuration before ever fetching.
     let recv_errors = logs.lines_with(&["consumer recv error", QUEUE]);
@@ -306,14 +289,6 @@ async fn reset_policy_none_on_a_fresh_group_ends_the_member_and_not_the_group() 
         handler.sorted_ids()
     );
 
-    token.cancel();
-    let outcome = run.await;
-    assert_eq!(
-        outcome.errors, 1,
-        "the member's error is reported once at shutdown: {outcome:?}"
-    );
-    assert_eq!(outcome.panics, 0, "{outcome:?}");
-    assert!(!outcome.timed_out, "{outcome:?}");
     broker.close().await;
     logs.clear();
 
