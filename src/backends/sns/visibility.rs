@@ -209,9 +209,11 @@ enum Tracked {
 /// Receive counts of buffered messages, by `MessageId`, so the receives a
 /// message made while it waited undispatched are never read as retries:
 /// not when it comes back after being released, and not on the deliveries
-/// that follow its real retries. It never holds more entries than the shard
-/// has held messages at once plus its prefetch, and drops the oldest first,
-/// so an entry for a message another consumer took cannot leak.
+/// that follow its real retries. An entry for a message still held here
+/// (buffered, running or awaiting its retry) is never evicted. Entries for
+/// messages no longer held are capped at the most messages the shard has held
+/// at once plus its prefetch, oldest evicted first, so an entry for a message
+/// another consumer took cannot leak.
 #[derive(Debug, Default)]
 pub(crate) struct HeldCounts {
     entries: VecDeque<(String, Tracked)>,
@@ -233,18 +235,9 @@ impl HeldCounts {
         }
     }
 
-    /// Over the cap, the oldest released entry goes first: those messages are
-    /// no longer here, while an offset belongs to one that came back.
     fn put(&mut self, id: &str, tracked: Tracked) {
         self.entries.retain(|(known, _)| known != id);
         self.entries.push_back((id.to_string(), tracked));
-        while self.entries.len() > self.capacity {
-            let released = self
-                .entries
-                .iter()
-                .position(|(_, t)| matches!(t, Tracked::Released(_)));
-            self.entries.remove(released.unwrap_or(0));
-        }
     }
 
     fn get(&self, id: &str) -> Option<Tracked> {
@@ -287,6 +280,19 @@ impl HeldCounts {
     /// Raises the cap to cover `held` buffered messages.
     pub(crate) fn observe(&mut self, held: usize) {
         self.capacity = self.capacity.max(held.saturating_add(self.headroom));
+    }
+
+    /// Evicts entries over the cap, oldest first, but only among messages
+    /// `is_live` says are no longer held here.
+    pub(crate) fn trim(&mut self, is_live: impl Fn(&str) -> bool) {
+        let mut gone = self.entries.iter().filter(|(id, _)| !is_live(id)).count();
+        self.entries.retain(|(id, _)| {
+            if gone <= self.capacity || is_live(id) {
+                return true;
+            }
+            gone = gone.saturating_sub(1);
+            false
+        });
     }
 
     /// Drops what is known about `message_id`, once it is settled for good.
@@ -414,12 +420,43 @@ mod tests {
     }
 
     #[test]
-    fn released_entries_are_evicted_before_offsets_of_messages_held_here() {
+    fn retry_churn_on_live_messages_never_evicts_their_counts() {
+        let mut counts = HeldCounts::new(1);
+        let live: Vec<String> = (0..50).map(|i| format!("live{i}")).collect();
+        for round in 0..5 {
+            for id in &live {
+                counts.add_offset(id, 1, 1);
+            }
+            counts.remember(&[counted(&format!("gone{round}"), "1")], 1);
+            counts.trim(|id| id.starts_with("live"));
+        }
+        for id in &live {
+            assert_eq!(
+                logical(&mut counts, id, "10").as_deref(),
+                Some("5"),
+                "{id} lost its count"
+            );
+        }
+        counts.trim(|id| id.starts_with("live"));
+        let gone_kept = (0..5)
+            .filter(|r| logical(&mut counts, &format!("gone{r}"), "9").is_some())
+            .count();
+        assert_eq!(
+            gone_kept, 2,
+            "entries no longer held here are capped, oldest first"
+        );
+    }
+
+    #[test]
+    fn only_entries_no_longer_held_are_evicted_oldest_first() {
         let mut counts = HeldCounts::default();
         counts.add_offset("held", 2, 1);
-        counts.remember(&[counted("gone", "1")], 1);
+        counts.remember(&[counted("gone1", "1")], 1);
+        counts.remember(&[counted("gone2", "1")], 1);
+        counts.trim(|id| id == "held");
         assert_eq!(logical(&mut counts, "held", "5").as_deref(), Some("3"));
-        assert_eq!(logical(&mut counts, "gone", "4"), None);
+        assert_eq!(logical(&mut counts, "gone1", "4"), None);
+        assert_eq!(logical(&mut counts, "gone2", "4").as_deref(), Some("1"));
     }
 
     #[test]

@@ -193,6 +193,9 @@ async fn next_beat(beat: &Option<BeatClock>) {
 /// The next completed handler key to settle, or `None` once the heartbeat is
 /// overdue while messages are held: settling runs SQS calls back to back, and
 /// a steady stream of completions would otherwise postpone the extension.
+/// One completion still settles to the end, so the heartbeat can wait behind a
+/// single blocking call, or one key's cascade settlement (a FailAll reject or
+/// a stale key's tail release, up to `max_pending_per_key` calls).
 fn next_completion(
     completed_rx: &mut mpsc::UnboundedReceiver<String>,
     beat: Option<&BeatClock>,
@@ -1184,6 +1187,7 @@ where
                 let held = pending_deliveries.values().map(VecDeque::len).sum();
                 held_counts.remember(pending_deliveries.values().flatten(), held);
                 requeue_pending(sqs, queue_url, &mut pending_deliveries).await;
+                held_counts.trim(|_| false);
                 if options.shutdown.is_cancelled() {
                     return Ok(());
                 }
@@ -1461,6 +1465,7 @@ where
                         for handle in visibility::drop_stale(pending_deliveries, &stale, held_counts) {
                             router::route_requeue(sqs, queue_url, &handle).await;
                         }
+                        trim_held_counts(held_counts, pending_deliveries, &key_states);
                     }
                 }
             }
@@ -1768,9 +1773,30 @@ where
                     in_flight_count = in_flight_count.saturating_add(1);
                     options.processing.store(true, Ordering::Relaxed);
                 }
+                trim_held_counts(held_counts, pending_deliveries, &key_states);
             }
         }
     }
+}
+
+/// Caps the count map, never evicting an entry for a message still held here:
+/// buffered, running or awaiting its retry.
+fn trim_held_counts(
+    counts: &mut visibility::HeldCounts,
+    pending_deliveries: &HashMap<String, VecDeque<Message>>,
+    key_states: &HashMap<String, KeyState>,
+) {
+    let live: HashSet<&str> = pending_deliveries
+        .values()
+        .flatten()
+        .filter_map(Message::message_id)
+        .chain(key_states.values().map(|state| match state {
+            KeyState::InFlight { message_id, .. } | KeyState::AwaitingRetry { message_id } => {
+                message_id.as_str()
+            }
+        }))
+        .collect();
+    counts.trim(|id| live.contains(id));
 }
 
 /// Requeues every buffered message (visibility 0) and empties the buffers.
@@ -3763,6 +3789,7 @@ mod key_identity_tests {
         let mut counts = visibility::HeldCounts::default();
         counts.remember(&[held("m1", "h1", "1"), held("m2", "h2", "1")], 2);
         counts.remember(&[held("m3", "h3", "1")], 1);
+        counts.trim(|_| false);
         let mut m1 = held("m1", "x", "4");
         assert!(!counts.restore(&mut m1), "the oldest entry was not evicted");
         for id in ["m2", "m3"] {
