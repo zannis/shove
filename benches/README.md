@@ -171,6 +171,7 @@ scripts/bench.sh kafka
 | `inmemory` | `inmemory_stress` | `inmemory` | nothing |
 | `kafka` | `kafka_stress` | `kafka` | Docker |
 | `nats` | `nats_stress` | `nats` | Docker |
+| `nats-core` | `nats_core_stress` | `nats-core` | Docker |
 | `rabbitmq` | `rabbitmq_stress` | `rabbitmq` | Docker |
 | `redis` | `redis_stress` | `redis-streams` | Docker |
 | `sqs` | `sqs_stress` | `aws-sns-sqs` | Docker and `LOCALSTACK_AUTH_TOKEN` |
@@ -319,6 +320,29 @@ sweep (every handler timeout, floored at 30 s), so at most about a second of
 acknowledged traffic is resident at once instead of up to 48 GB of it at the
 64 KiB rung. It is a retention choice for the container, recorded here rather
 than in the matrix because no other backend has the knob.
+
+### The NatsCore drain deviation
+
+Core NATS keeps nothing for a consumer that is not yet listening, so a corpus
+published before the consumers start is never delivered and a drain would
+measure nothing. The `nats-core` binary declares this to the harness
+(`HarnessConfig::without_drain`), which runs every consume cell on the
+offered-load ladder alone: no drain row is written, and the matrix's
+`--drain-*` knobs are inert there (the harness says so rather than refusing
+them, so the one pinned matrix still runs). The script prints a `deviation:`
+line at the top of the log.
+
+The charts follow from that. A `nats-core` consume cell holds rungs only, so
+the throughput charts caption it as ladder-only by design (the legend reads
+`nats-core (no drain)`), never as a lost drain; chartgen keys this on its
+`DRAINLESS_BACKENDS` list, which mirrors the harness. Its sustained rungs feed
+the dispatch-latency chart like every other backend's, which is where its
+numbers are published.
+
+The binary also declares the flows core NATS cannot run, with the backend's
+own reasons: `consumer_group` (no coordinated groups), `consume_fifo`
+(sequenced topics are refused) and `dlq_drain` (its `run_dlq` reads the DLQ
+subject live, so there is no backlog to drain).
 
 ### The SQS corpus deviation
 
