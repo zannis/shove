@@ -1,5 +1,6 @@
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::ShoveError;
@@ -8,6 +9,8 @@ use crate::backends::nats_common::connection::{
 };
 use crate::error::Result;
 use crate::metrics::{self, FailReason};
+
+use super::observer::{ConnectionObserver, ConnectionStatus};
 
 const DEFAULT_SUBSCRIPTION_CAPACITY: usize = 65_536;
 
@@ -48,40 +51,98 @@ fn on_event(event: &async_nats::Event) {
     }
 }
 
+/// The event hook: slow-consumer accounting plus the connection observer.
+fn event_hook(
+    observer: &Arc<ConnectionObserver>,
+) -> impl Fn(&async_nats::Event) + Clone + Send + Sync + 'static {
+    let observer = Arc::clone(observer);
+    move |event| {
+        on_event(event);
+        observer.on_event(event);
+    }
+}
+
+/// Shared by every clone of a client. Dropping the last clone stops the
+/// connection observer, which then releases its `async_nats::Client`.
+struct ClientOwner {
+    observer_token: CancellationToken,
+    #[cfg(test)]
+    observer_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for ClientOwner {
+    fn drop(&mut self) {
+        self.observer_token.cancel();
+    }
+}
+
 #[derive(Clone)]
 pub struct NatsCoreClient {
     core: CoreConnection,
     subscription_capacity: usize,
+    observer: Arc<ConnectionObserver>,
+    owner: Arc<ClientOwner>,
 }
 
 impl NatsCoreClient {
     pub async fn connect(config: &NatsCoreConfig) -> Result<Self> {
         validate_subscription_capacity(config.subscription_capacity)?;
+        let observer = Arc::new(ConnectionObserver::new());
         let core = connect_core(
             &config.connection,
-            on_event,
+            event_hook(&observer),
             Some(config.subscription_capacity),
         )
         .await?;
-        Ok(Self {
-            core,
-            subscription_capacity: config.subscription_capacity,
-        })
+        Ok(Self::observed(core, config.subscription_capacity, observer))
     }
 
     pub async fn connect_with_retry(config: &NatsCoreConfig, max_attempts: u32) -> Result<Self> {
         validate_subscription_capacity(config.subscription_capacity)?;
+        let observer = Arc::new(ConnectionObserver::new());
         let core = connect_core_with_retry(
             &config.connection,
-            on_event,
+            event_hook(&observer),
             Some(config.subscription_capacity),
             max_attempts,
         )
         .await?;
-        Ok(Self {
+        Ok(Self::observed(core, config.subscription_capacity, observer))
+    }
+
+    fn observed(
+        core: CoreConnection,
+        subscription_capacity: usize,
+        observer: Arc<ConnectionObserver>,
+    ) -> Self {
+        let observer_token = CancellationToken::new();
+        let _observer_task = observer.start(core.client.clone(), observer_token.clone());
+        Self {
             core,
-            subscription_capacity: config.subscription_capacity,
-        })
+            subscription_capacity,
+            observer,
+            owner: Arc::new(ClientOwner {
+                observer_token,
+                #[cfg(test)]
+                observer_task: std::sync::Mutex::new(Some(_observer_task)),
+            }),
+        }
+    }
+
+    /// The connection's health, updated on every connection event and at
+    /// least once a second. See [`ConnectionStatus`] for what each field
+    /// means and how exact it is.
+    pub fn connection_status(&self) -> watch::Receiver<ConnectionStatus> {
+        self.observer.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_observer_task(&self) -> Option<tokio::task::JoinHandle<()>> {
+        self.owner
+            .observer_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     pub(crate) fn inner(&self) -> &async_nats::Client {
@@ -104,6 +165,7 @@ impl NatsCoreClient {
     }
 
     pub async fn shutdown(&self) {
+        self.owner.observer_token.cancel();
         shutdown_core(&self.core).await;
     }
 }

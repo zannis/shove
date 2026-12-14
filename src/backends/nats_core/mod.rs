@@ -1,6 +1,7 @@
 mod client;
 mod consumer;
 mod guards;
+mod observer;
 mod publisher;
 mod topology;
 
@@ -9,5 +10,6 @@ mod test_support;
 
 pub use client::{NatsCoreClient, NatsCoreConfig};
 pub use consumer::NatsCoreConsumer;
+pub use observer::ConnectionStatus;
 pub use publisher::NatsCorePublisher;
 pub use topology::NatsCoreTopologyDeclarer;

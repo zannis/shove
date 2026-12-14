@@ -349,7 +349,7 @@ pub mod nats {
 pub mod nats_core {
     pub use crate::backends::nats_common::connection::NatsConfig;
     pub use crate::backends::nats_core::{
-        NatsCoreClient, NatsCoreConfig, NatsCoreConsumer, NatsCorePublisher,
+        ConnectionStatus, NatsCoreClient, NatsCoreConfig, NatsCoreConsumer, NatsCorePublisher,
         NatsCoreTopologyDeclarer,
     };
     pub use crate::markers::NatsCore;

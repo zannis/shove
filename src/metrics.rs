@@ -63,6 +63,10 @@ pub(crate) struct MetricNames {
     pub autoscaler_messages_in_flight: String,
     pub autoscaler_active_consumers: String,
     pub backend_errors_total: String,
+    pub connection_events_total: String,
+    pub connection_gap_seconds: String,
+    pub connection_gaps_unknown_total: String,
+    pub connection_outage_seconds: String,
 }
 
 #[allow(dead_code)] // used by emission helpers when the `metrics` feature is on
@@ -85,6 +89,10 @@ pub(crate) fn names() -> &'static MetricNames {
             autoscaler_messages_in_flight: format!("{p}_autoscaler_messages_in_flight"),
             autoscaler_active_consumers: format!("{p}_autoscaler_active_consumers"),
             backend_errors_total: format!("{p}_backend_errors_total"),
+            connection_events_total: format!("{p}_connection_events_total"),
+            connection_gap_seconds: format!("{p}_connection_gap_seconds"),
+            connection_gaps_unknown_total: format!("{p}_connection_gaps_unknown_total"),
+            connection_outage_seconds: format!("{p}_connection_outage_seconds"),
         }
     })
 }
@@ -296,6 +304,26 @@ impl BackendLabel {
             BackendLabel::NatsCore => "nats_core",
             BackendLabel::Redis => "redis",
             BackendLabel::SnsSqs => "sns_sqs",
+        }
+    }
+}
+
+/// Event label values for `connection_events_total{event}`.
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
+pub(crate) enum ConnectionEvent {
+    Disconnected,
+    Reconnected,
+    ServerError,
+}
+
+#[allow(dead_code)]
+impl ConnectionEvent {
+    pub(crate) fn as_label(self) -> &'static str {
+        match self {
+            ConnectionEvent::Disconnected => "disconnected",
+            ConnectionEvent::Reconnected => "reconnected",
+            ConnectionEvent::ServerError => "server_error",
         }
     }
 }
@@ -904,6 +932,57 @@ pub(crate) fn record_backend_error(backend: BackendLabel, kind: BackendErrorKind
 #[allow(dead_code)] // Callers gated behind backend features.
 pub(crate) fn record_backend_error(_: BackendLabel, _: BackendErrorKind) {}
 
+#[cfg(feature = "metrics")]
+#[allow(dead_code)] // Callers gated behind backend features.
+pub(crate) fn record_connection_events(backend: BackendLabel, event: ConnectionEvent, count: u64) {
+    if count == 0 {
+        return;
+    }
+    ::metrics::counter!(
+        names().connection_events_total.as_str(),
+        "backend" => backend.as_str(),
+        "event" => event.as_label(),
+    )
+    .increment(count);
+}
+
+#[cfg(not(feature = "metrics"))]
+#[allow(dead_code)] // Callers gated behind backend features.
+pub(crate) fn record_connection_events(_: BackendLabel, _: ConnectionEvent, _: u64) {}
+
+#[cfg(feature = "metrics")]
+#[allow(dead_code)] // Callers gated behind backend features.
+pub(crate) fn record_connection_gap(gap: std::time::Duration) {
+    ::metrics::histogram!(names().connection_gap_seconds.as_str()).record(gap.as_secs_f64());
+}
+
+#[cfg(not(feature = "metrics"))]
+#[allow(dead_code)] // Callers gated behind backend features.
+pub(crate) fn record_connection_gap(_: std::time::Duration) {}
+
+#[cfg(feature = "metrics")]
+#[allow(dead_code)] // Callers gated behind backend features.
+pub(crate) fn record_connection_gaps_unknown(count: u64) {
+    if count == 0 {
+        return;
+    }
+    ::metrics::counter!(names().connection_gaps_unknown_total.as_str()).increment(count);
+}
+
+#[cfg(not(feature = "metrics"))]
+#[allow(dead_code)] // Callers gated behind backend features.
+pub(crate) fn record_connection_gaps_unknown(_: u64) {}
+
+#[cfg(feature = "metrics")]
+#[allow(dead_code)] // Callers gated behind backend features.
+pub(crate) fn record_connection_outage(seconds: f64) {
+    ::metrics::gauge!(names().connection_outage_seconds.as_str()).set(seconds);
+}
+
+#[cfg(not(feature = "metrics"))]
+#[allow(dead_code)] // Callers gated behind backend features.
+pub(crate) fn record_connection_outage(_: f64) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -952,6 +1031,22 @@ mod tests {
         assert_eq!(
             n.backend_errors_total.as_str(),
             "shove_backend_errors_total"
+        );
+        assert_eq!(
+            n.connection_events_total.as_str(),
+            "shove_connection_events_total"
+        );
+        assert_eq!(
+            n.connection_gap_seconds.as_str(),
+            "shove_connection_gap_seconds"
+        );
+        assert_eq!(
+            n.connection_gaps_unknown_total.as_str(),
+            "shove_connection_gaps_unknown_total"
+        );
+        assert_eq!(
+            n.connection_outage_seconds.as_str(),
+            "shove_connection_outage_seconds"
         );
     }
 
