@@ -1,6 +1,5 @@
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
@@ -43,8 +42,7 @@ impl BrokerStatsProvider {
 impl InMemoryQueueStatsProvider for BrokerStatsProvider {
     async fn get_queue_stats(&self, queue: &str) -> Result<InMemoryQueueStats> {
         let q = self.broker.lookup(queue)?;
-        let messages_ready = q.buffer.lock().await.len() as u64;
-        let messages_in_flight = q.in_flight.load(Ordering::Acquire);
+        let (messages_ready, messages_in_flight) = q.snapshot().await;
         Ok(InMemoryQueueStats {
             messages_ready,
             messages_in_flight,
@@ -311,5 +309,62 @@ mod tests {
             .unwrap()
             .active_consumers();
         assert_eq!(count, 2);
+    }
+
+    /// Ready plus in-flight always equals what the queue holds, however
+    /// often envelopes move between the buffer and `in_flight` under the
+    /// buffer lock. Statistical: many reads race a mover thread.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queue_stats_never_count_a_pulled_message_twice() {
+        use crate::backends::inmemory::client::{Envelope, InMemoryConfig};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const TOTAL: u64 = 1_000;
+        let broker = InMemoryBroker::with_config(InMemoryConfig {
+            default_capacity: 2_000,
+        });
+        let queue = broker.declare("stats-snapshot");
+        for _ in 0..TOTAL {
+            broker
+                .enqueue(
+                    &queue,
+                    Envelope::new(bytes::Bytes::from_static(b"m"), HashMap::new()),
+                )
+                .await
+                .expect("enqueue");
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mover = {
+            let queue = Arc::clone(&queue);
+            let stop = Arc::clone(&stop);
+            tokio::spawn(async move {
+                while !stop.load(Ordering::Acquire) {
+                    let pulled = queue.drain_up_to(100).await;
+                    let mut buf = queue.buffer.lock().await;
+                    let n = pulled.len() as u64;
+                    for env in pulled {
+                        buf.push_back(env);
+                    }
+                    queue.in_flight.fetch_sub(n, Ordering::Release);
+                }
+            })
+        };
+
+        let provider = BrokerStatsProvider::new(broker.clone());
+        let mut violations = 0u32;
+        for _ in 0..100_000 {
+            let stats = provider
+                .get_queue_stats("stats-snapshot")
+                .await
+                .expect("stats");
+            if stats.messages_ready + stats.messages_in_flight != TOTAL {
+                violations += 1;
+            }
+        }
+        stop.store(true, Ordering::Release);
+        mover.await.expect("mover");
+
+        assert_eq!(violations, 0, "a snapshot counted pulled messages twice");
     }
 }
