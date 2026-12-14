@@ -17,6 +17,7 @@ use crate::backends::nats_common::headers::{
     extract_string_headers, get_retry_count, header_value,
 };
 use crate::backends::nats_common::invoke::{Guarded, guarded, invoke_handler};
+use crate::backends::nats_common::shutdown::cancelled_by_either;
 use crate::consumer::validate_message_size;
 use crate::error::{Result, ShoveError};
 use crate::handler::MessageHandler;
@@ -66,7 +67,7 @@ impl NatsCoreConsumer {
         &self,
         handler: H,
         ctx: H::Context,
-        options: ConsumerOptionsInner,
+        mut options: ConsumerOptionsInner,
     ) -> Result<()>
     where
         T: Topic,
@@ -75,6 +76,9 @@ impl NatsCoreConsumer {
         let topology = T::topology();
         let queue = topology.queue();
         check_entry(topology, &options, "NatsCoreConsumer::run")?;
+        let (merged, _forward) =
+            cancelled_by_either(&options.shutdown, &self.client.shutdown_token());
+        options.shutdown = merged;
 
         let subscriber = self
             .client
@@ -202,7 +206,7 @@ impl NatsCoreConsumer {
         &self,
         handler: H,
         ctx: H::Context,
-        options: ConsumerOptionsInner,
+        mut options: ConsumerOptionsInner,
     ) -> Result<()>
     where
         T: Topic,
@@ -211,6 +215,9 @@ impl NatsCoreConsumer {
         let topology = T::topology();
         let queue = topology.queue();
         check_entry(topology, &options, "NatsCoreConsumer::run_dlq")?;
+        let (merged, _forward) =
+            cancelled_by_either(&options.shutdown, &self.client.shutdown_token());
+        options.shutdown = merged;
         let dlq = topology.dlq().ok_or_else(|| {
             ShoveError::Topology(format!(
                 "topic '{queue}': run_dlq requires a DLQ to be configured"
@@ -1137,6 +1144,44 @@ mod tests {
         assert!(a.is_disjoint(&b), "no message reached both consumers");
         let union: HashSet<Vec<u8>> = a.union(&b).cloned().collect();
         assert_eq!(union, sent);
+    }
+
+    #[tokio::test]
+    async fn client_shutdown_stops_run_while_every_slot_defers() {
+        #[cfg(feature = "metrics")]
+        use crate::backends::nats_core::test_support::totals::{discarded, install};
+        #[cfg(feature = "metrics")]
+        let totals = install();
+        let server = start_server().await;
+        let client = connect(&server.url).await;
+        let (raw, _) = subscribe(&server.url, "unused").await;
+        let handler = Probe::always(Outcome::Defer);
+        let (mut opts, _token) = options();
+        opts.prefetch_count = 2;
+        let drain = shutdown_drain_timeout(opts.handler_timeout);
+        let run = spawn_run::<RetryTopic>(&client, handler.clone(), opts);
+        wait_ready(&raw, "core-con-retry", &[&handler]).await;
+        tokio::time::sleep(QUIET).await;
+
+        let before = handler.call_count();
+        publish_many(&raw, "core-con-retry", 2).await;
+        wait_until("both slots hold a deferring message", || {
+            handler.call_count() >= before + 4
+        })
+        .await;
+
+        client.shutdown().await;
+        tokio::time::timeout(drain + Duration::from_secs(2), run)
+            .await
+            .expect("a client shutdown stops the consumer within the drain deadline")
+            .expect("the consumer task does not panic")
+            .expect("the consumer stops cleanly");
+        #[cfg(feature = "metrics")]
+        {
+            tokio::time::sleep(QUIET).await;
+            assert_eq!(discarded(&totals, &[("reason", "timeout")]), 2);
+            assert_eq!(discarded(&totals, &[]), 2);
+        }
     }
 
     #[tokio::test]

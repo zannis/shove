@@ -18,6 +18,7 @@ use crate::backend::batch_consumer::{
     BatchConsumerOptionsInner, BatchSettlement, settle_batch_outcome, validate_batch_topic,
 };
 use crate::backends::nats_common::headers::get_retry_count;
+use crate::backends::nats_common::shutdown::cancelled_by_either;
 use crate::error::{Result, ShoveError};
 use crate::handler::BatchMessageHandler;
 use crate::metadata::MessageMetadata;
@@ -93,7 +94,7 @@ impl BatchConsumerImpl for NatsCoreBatchConsumer {
         &self,
         handler: H,
         ctx: H::Context,
-        options: BatchConsumerOptionsInner,
+        mut options: BatchConsumerOptionsInner,
     ) -> Result<()>
     where
         T: NotSequenced,
@@ -103,6 +104,9 @@ impl BatchConsumerImpl for NatsCoreBatchConsumer {
         let topology = T::topology();
         validate_core_topology(topology)?;
         refuse_reconnect_limit(options.max_reconnect_attempts)?;
+        let (merged, _forward) =
+            cancelled_by_either(&options.shutdown, &self.client.shutdown_token());
+        options.shutdown = merged;
         let queue = topology.queue();
 
         let subscriber = self
@@ -592,5 +596,69 @@ mod tests {
             0,
             "a dead letter refused by a closed client is not counted again by its guard"
         );
+    }
+
+    define_topic!(
+        Retrying,
+        Vec<u8>,
+        TopologyBuilder::new("core-batch-retry").build(),
+        codec = RawBytesCodec
+    );
+
+    #[tokio::test]
+    async fn client_shutdown_stops_batch_while_the_handler_retries() {
+        #[cfg(feature = "metrics")]
+        use crate::backends::nats_core::test_support::totals::{discarded, install};
+        #[cfg(feature = "metrics")]
+        let totals = install();
+        let server = start_server().await;
+        let client = connect(&server.url).await;
+        let raw = async_nats::connect(&server.url).await.expect("raw connect");
+        let handler = Gated::new(Outcome::Retry);
+        handler.gate.add_permits(10_000);
+        let options = options(3);
+        let drain = shutdown_drain_timeout(options.handler_timeout);
+        let consumer = NatsCoreBatchConsumer::new(client.clone());
+        let run = tokio::spawn({
+            let handler = handler.clone();
+            async move {
+                BatchConsumerImpl::run_batch::<Retrying, _>(&consumer, handler, (), options).await
+            }
+        });
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !handler.ready.load(Ordering::Acquire) {
+            assert!(tokio::time::Instant::now() < deadline, "never subscribed");
+            raw.publish("core-batch-retry", PROBE.to_vec().into())
+                .await
+                .expect("raw publish");
+            raw.flush().await.expect("raw flush");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(AGE * 2).await;
+        for i in 0..3 {
+            raw.publish("core-batch-retry", format!("m{i}").into())
+                .await
+                .expect("raw publish");
+        }
+        raw.flush().await.expect("raw flush");
+        while handler.batches.lock().unwrap().len() < 2 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the batch was never retried"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        client.shutdown().await;
+        tokio::time::timeout(drain + Duration::from_secs(2), run)
+            .await
+            .expect("a client shutdown stops the batch consumer within the drain deadline")
+            .expect("the consumer task does not panic")
+            .expect("the consumer stops cleanly");
+        #[cfg(feature = "metrics")]
+        {
+            assert_eq!(discarded(&totals, &[("reason", "timeout")]), 3);
+        }
     }
 }

@@ -15,6 +15,7 @@ use crate::backend::broadcast::{
 };
 use crate::backend::{BroadcastImpl, ConsumerOptionsInner};
 use crate::backends::nats_common::invoke::invoke_handler;
+use crate::backends::nats_common::shutdown::cancelled_by_either;
 use crate::error::{Result, ShoveError};
 use crate::handler::MessageHandler;
 use crate::metrics::{self, FailReason};
@@ -56,7 +57,7 @@ impl BroadcastImpl for NatsCoreBroadcast {
         &self,
         handler: H,
         ctx: H::Context,
-        options: ConsumerOptionsInner,
+        mut options: ConsumerOptionsInner,
     ) -> Result<()>
     where
         T: Topic,
@@ -66,6 +67,9 @@ impl BroadcastImpl for NatsCoreBroadcast {
         let queue = topology.queue();
         validate_core_topology(topology)?;
         refuse_reconnect_limit(options.max_reconnect_attempts)?;
+        let (merged, _forward) =
+            cancelled_by_either(&options.shutdown, &self.client.shutdown_token());
+        options.shutdown = merged;
 
         let subscriber = self
             .client
@@ -196,10 +200,12 @@ fn discard_unhandled(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use tokio_util::sync::CancellationToken;
 
     use super::*;
-    use crate::backends::nats_core::test_support::{connect, start_server};
+    use crate::backends::nats_core::test_support::{TIMEOUT, connect, start_server};
     use crate::codec::RawBytesCodec;
     use crate::metadata::MessageMetadata;
     use crate::outcome::Outcome;
@@ -257,5 +263,72 @@ mod tests {
             matches!(&err, ShoveError::Topology(msg) if msg.contains("with_max_reconnect_attempts")),
             "{err:?}"
         );
+    }
+
+    define_topic!(
+        Deferring,
+        Vec<u8>,
+        TopologyBuilder::new("core-bcast-defer").broadcast().build(),
+        codec = RawBytesCodec
+    );
+
+    #[derive(Clone, Default)]
+    struct AlwaysDefer(Arc<AtomicUsize>);
+
+    impl<T: Topic<Message = Vec<u8>>> MessageHandler<T> for AlwaysDefer {
+        type Context = ();
+        async fn handle(&self, _: Vec<u8>, _: MessageMetadata, _: &()) -> Outcome {
+            self.0.fetch_add(1, Ordering::AcqRel);
+            Outcome::Defer
+        }
+    }
+
+    #[tokio::test]
+    async fn client_shutdown_stops_broadcast_while_the_handler_defers() {
+        #[cfg(feature = "metrics")]
+        use crate::backends::nats_core::test_support::totals::{discarded, install};
+        #[cfg(feature = "metrics")]
+        let totals = install();
+        let server = start_server().await;
+        let client = connect(&server.url).await;
+        let raw = async_nats::connect(&server.url).await.expect("raw connect");
+        let handler = AlwaysDefer::default();
+        let options = ConsumerOptionsInner::defaults_with_shutdown(CancellationToken::new());
+        let drain = shutdown_drain_timeout(options.handler_timeout);
+        let broadcast = NatsCoreBroadcast::new(client.clone());
+        let run = tokio::spawn({
+            let handler = handler.clone();
+            async move {
+                broadcast
+                    .run_broadcast::<Deferring, _>(handler, (), options)
+                    .await
+            }
+        });
+
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        while handler.0.load(Ordering::Acquire) < 3 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the handler never deferred"
+            );
+            if handler.0.load(Ordering::Acquire) == 0 {
+                raw.publish("core-bcast-defer", "m".into())
+                    .await
+                    .expect("raw publish");
+                raw.flush().await.expect("raw flush");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        client.shutdown().await;
+        tokio::time::timeout(drain + Duration::from_secs(2), run)
+            .await
+            .expect("a client shutdown stops the subscription within the drain deadline")
+            .expect("the consumer task does not panic")
+            .expect("the subscription stops cleanly");
+        #[cfg(feature = "metrics")]
+        {
+            assert!(discarded(&totals, &[("reason", "timeout")]) >= 1);
+        }
     }
 }
