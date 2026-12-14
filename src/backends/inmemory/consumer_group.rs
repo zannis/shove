@@ -1107,6 +1107,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_until_timeout_drains_when_the_signal_panics() {
+        let drained = Arc::new(AtomicBool::new(false));
+        let registry = registry_of(vec![draining_group(&drained)]);
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            RegistryImpl::run_until_timeout(
+                registry,
+                async { panic!("the signal panics on purpose") },
+                Duration::from_secs(5),
+            ),
+        )
+        .await
+        .expect("a panicking signal still ends the run");
+
+        assert!(outcome.is_clean(), "unexpected outcome: {outcome:?}");
+        assert!(drained.load(Ordering::SeqCst), "the member is drained");
+    }
+
+    #[tokio::test]
     async fn scaling_a_member_down_does_not_end_the_run() {
         let mut group = test_group(InMemoryConsumerGroupConfig::new(1..=2));
         group.start();

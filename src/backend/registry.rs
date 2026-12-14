@@ -119,11 +119,18 @@ pub(crate) trait RegistryImpl: Send {
             self.start_all();
             let shutdown = self.cancellation_token();
             let member_exited = self.member_exited();
+            // Spawned, so a signal that panics still starts the drain.
+            let mut signal = tokio::spawn(signal);
             tokio::select! {
-                _ = signal => {}
-                _ = shutdown.cancelled() => {}
+                _ = &mut signal => {}
+                _ = shutdown.cancelled() => {
+                    signal.abort();
+                    let _ = signal.await;
+                }
                 () = member_exited => {
                     tracing::warn!("a consumer group member ended before shutdown; stopping the groups");
+                    signal.abort();
+                    let _ = signal.await;
                 }
             }
             shutdown.cancel();

@@ -181,15 +181,14 @@ pub(crate) async fn join_shards(
 ) {
     let mut shards = JoinSet::new();
     for handle in handles {
-        let guard = ExitGuard::new(shutdown, exits);
-        let shard = shard_task(handle);
-        shards.spawn(async move {
-            let _guard = guard;
-            shard.await
-        });
+        shards.spawn(shard_task(handle));
     }
     while let Some(res) = shards.join_next().await {
+        // Recorded before it is reported, so a drain that aborts at once keeps it.
         on_end(res);
+        if !shutdown.is_cancelled() {
+            exits.cancel();
+        }
     }
 }
 
@@ -647,6 +646,44 @@ mod tests {
         );
         assert!(shutdown.is_cancelled(), "the other shards are cancelled");
         assert!(drained.load(Ordering::SeqCst), "and drained, not aborted");
+    }
+
+    #[tokio::test]
+    async fn join_shards_records_a_shard_before_reporting_its_exit() {
+        let shutdown = CancellationToken::new();
+        let exits = CancellationToken::new();
+        let recorded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let failing = tokio::spawn(async { Err(ShoveError::Topology("shard ended".into())) });
+        let survivor = tokio::spawn({
+            let shutdown = shutdown.clone();
+            async move {
+                shutdown.cancelled().await;
+                Ok(())
+            }
+        });
+        let member = tokio::spawn({
+            let (shutdown, exits, recorded) =
+                (shutdown.clone(), exits.clone(), Arc::clone(&recorded));
+            async move {
+                join_shards(vec![failing, survivor], &shutdown, &exits, |res| {
+                    if matches!(res, Ok(Err(_))) {
+                        recorded.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+                .await;
+            }
+        });
+
+        exits.cancelled().await;
+        // A drain with no grace aborts the member as soon as the exit is seen.
+        member.abort();
+        let _ = member.await;
+
+        assert_eq!(
+            recorded.load(Ordering::SeqCst),
+            1,
+            "the shard that triggered the exit is recorded before the exit is reported"
+        );
     }
 
     #[tokio::test]
