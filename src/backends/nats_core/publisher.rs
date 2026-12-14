@@ -5,6 +5,7 @@ use std::time::Duration;
 use async_nats::client::FlushError;
 use async_nats::{HeaderMap, PublishError, PublishErrorKind};
 use bytes::Bytes;
+use tokio::time::Instant;
 
 use crate::backend::PublisherImpl;
 use crate::backends::nats_common::publish::{build_headers, resolve_subject_and_key};
@@ -14,6 +15,7 @@ use crate::publisher_internal::validate_headers;
 use crate::topic::Topic;
 
 use super::client::NatsCoreClient;
+use super::session;
 use super::topology::validate_core_topology;
 
 // Bounds submission and flush together. async-nats 0.52's default request
@@ -56,15 +58,28 @@ impl NatsCorePublisher {
         }
     }
 
-    /// Flushes the connection, bounded by `deadline`.
-    async fn flush(&self, deadline: tokio::time::Instant) -> Result<()> {
-        match tokio::time::timeout_at(deadline, self.client.inner().flush()).await {
-            Ok(flushed) => flushed.map_err(flush_error),
-            Err(_) => Err(ShoveError::Connection(format!(
-                "publish unconfirmed: the flush timed out after {:?}",
-                self.flush_timeout
-            ))),
+    /// The one deadline a publish's submission and flush share. `None`
+    /// past the clock's range, for no bound.
+    fn deadline(&self) -> Option<Instant> {
+        Instant::now().checked_add(self.flush_timeout)
+    }
+
+    /// Flushes the connection, bounded by `deadline`, and checks the
+    /// connection is still the one generation `before` submitted on.
+    async fn confirm(&self, deadline: Option<Instant>, before: u64) -> Result<()> {
+        match session::before(deadline, self.client.inner().flush()).await {
+            Some(flushed) => flushed.map_err(flush_error)?,
+            None => {
+                return Err(ShoveError::Connection(format!(
+                    "publish unconfirmed: the flush timed out after {:?}",
+                    self.flush_timeout
+                )));
+            }
         }
+        if self.generation() != before {
+            return Err(ShoveError::Connection(UNCONFIRMED.into()));
+        }
+        Ok(())
     }
 
     /// Submits one message, bounded by `deadline`. async-nats stops draining
@@ -72,10 +87,10 @@ impl NatsCorePublisher {
     /// forever.
     async fn submit(
         &self,
-        deadline: tokio::time::Instant,
+        deadline: Option<Instant>,
         prepared: Prepared,
     ) -> std::result::Result<(), SubmitError> {
-        let submitted = tokio::time::timeout_at(
+        let submitted = session::before(
             deadline,
             self.client.inner().publish_with_headers(
                 prepared.subject,
@@ -85,9 +100,9 @@ impl NatsCorePublisher {
         )
         .await;
         match submitted {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(SubmitError::Refused(e)),
-            Err(_) => Err(SubmitError::TimedOut(ShoveError::Connection(format!(
+            Some(Ok(())) => Ok(()),
+            Some(Err(e)) => Err(SubmitError::Refused(e)),
+            None => Err(SubmitError::TimedOut(ShoveError::Connection(format!(
                 "publish unconfirmed: submission timed out after {:?}, the client could not accept it in time",
                 self.flush_timeout
             )))),
@@ -120,15 +135,11 @@ impl NatsCorePublisher {
 
     async fn publish_one(&self, prepared: Prepared) -> Result<()> {
         let before = self.generation();
-        let deadline = tokio::time::Instant::now() + self.flush_timeout;
+        let deadline = self.deadline();
         self.submit(deadline, prepared)
             .await
             .map_err(SubmitError::into_shove)?;
-        self.flush(deadline).await?;
-        if self.generation() != before {
-            return Err(ShoveError::Connection(UNCONFIRMED.into()));
-        }
-        Ok(())
+        self.confirm(deadline, before).await
     }
 
     pub async fn publish<T: Topic>(&self, message: &T::Message) -> Result<()> {
@@ -175,7 +186,7 @@ impl NatsCorePublisher {
             Err(e) => return BatchReport::wholly_unattempted(total, e),
         };
         let before = self.generation();
-        let deadline = tokio::time::Instant::now() + self.flush_timeout;
+        let deadline = self.deadline();
         let mut failed: Vec<usize> = Vec::new();
         let mut submitted: Vec<usize> = Vec::new();
         let mut unattempted: Vec<usize> = Vec::new();
@@ -185,39 +196,26 @@ impl NatsCorePublisher {
         for (i, prepared) in prepared.into_iter().enumerate() {
             match self.submit(deadline, prepared).await {
                 Ok(()) => submitted.push(i),
-                Err(SubmitError::TimedOut(e)) => {
-                    first_err = Some(e);
+                Err(e) if e.breaks_batch() => {
+                    first_err = Some(e.into_shove());
                     unattempted.extend(i..total);
                     send_broke = true;
                     break;
                 }
-                Err(SubmitError::Refused(e)) if e.kind() == PublishErrorKind::Send => {
-                    first_err = Some(publish_error(e));
-                    unattempted.extend(i..total);
-                    send_broke = true;
-                    break;
-                }
-                Err(SubmitError::Refused(e)) => {
+                Err(e) => {
                     failed.push(i);
-                    first_err.get_or_insert(publish_error(e));
+                    first_err.get_or_insert(e.into_shove());
                 }
             }
         }
 
-        if !submitted.is_empty() {
-            let unconfirmed = match self.flush(deadline).await {
-                Err(e) => Some(e),
-                Ok(()) if self.generation() != before => {
-                    Some(ShoveError::Connection(UNCONFIRMED.into()))
-                }
-                Ok(()) => None,
-            };
-            if let Some(err) = unconfirmed {
-                unattempted.extend(submitted);
-                // The send failure that stopped the batch stays the cause.
-                if !send_broke {
-                    first_err = Some(err);
-                }
+        if !submitted.is_empty()
+            && let Err(err) = self.confirm(deadline, before).await
+        {
+            unattempted.extend(submitted);
+            // The send failure that stopped the batch stays the cause.
+            if !send_broke {
+                first_err = Some(err);
             }
         }
 
@@ -234,6 +232,14 @@ enum SubmitError {
 }
 
 impl SubmitError {
+    /// A send failure or timeout stops a batch; a refused message does not.
+    fn breaks_batch(&self) -> bool {
+        match self {
+            Self::TimedOut(_) => true,
+            Self::Refused(e) => e.kind() == PublishErrorKind::Send,
+        }
+    }
+
     fn into_shove(self) -> ShoveError {
         match self {
             Self::Refused(e) => publish_error(e),
