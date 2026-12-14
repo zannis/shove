@@ -78,6 +78,8 @@ supervisor.register::<Prices, _>(PriceHandler, ConsumerOptions::<NatsCore>::new(
 let outcome = supervisor.run_until_timeout(signal, drain_timeout).await;
 ```
 
+If a consumer's subscription ends while the client is not shut down, its task returns an error and `run_until_timeout` returns: it drains the other consumers and counts the error in the `SupervisorOutcome`.
+
 Every consumer of a topic joins the topic's queue group, so the server hands each message to one of them. `PREFETCH_COUNT` (`ConsumerOptions::with_prefetch_count`) means the maximum number of concurrent handlers on NatsCore.
 
 Registering a consumer, broadcast subscriber or batch consumer returns once its task is spawned, **not** once the server has installed the subscription. Messages published before then are not delivered to it. An application that needs the first messages should re-sync after startup.

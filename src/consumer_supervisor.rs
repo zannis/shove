@@ -384,6 +384,19 @@ impl<B: Backend, Ctx: Clone + Send + Sync + 'static> ConsumerSupervisor<B, Ctx> 
         Ok(())
     }
 
+    /// Runs the registered consumers until one of three things happens:
+    /// `signal` completes, the [`cancellation_token`](Self::cancellation_token)
+    /// is cancelled, or any consumer task ends on its own. Then it cancels
+    /// the remaining tasks and waits up to `drain_timeout` for them to
+    /// finish, aborting any still running after that.
+    ///
+    /// A consumer task returns only at shutdown or on a failure it could not
+    /// recover from, such as an exhausted reconnect budget or a subscription
+    /// that ended. The supervisor stops on the first one rather than run on
+    /// with that consumer gone, and the returned [`SupervisorOutcome`] counts
+    /// its error or panic with those of the drained tasks.
+    ///
+    /// With no consumer registered it waits for `signal` or the token.
     pub async fn run_until_timeout<S>(
         mut self,
         signal: S,
@@ -392,13 +405,21 @@ impl<B: Backend, Ctx: Clone + Send + Sync + 'static> ConsumerSupervisor<B, Ctx> 
     where
         S: Future<Output = ()> + Send + 'static,
     {
-        tokio::select! {
-            _ = signal => { self.shutdown.cancel(); }
-            _ = self.shutdown.cancelled() => {}
-        }
-
         let mut errors = 0usize;
         let mut panics = 0usize;
+
+        // `join_next` yields `None` with no task registered, which disables
+        // that arm, so an empty supervisor still waits for its signal.
+        tokio::select! {
+            biased;
+            _ = signal => {}
+            _ = self.shutdown.cancelled() => {}
+            Some(res) = self.tasks.join_next() => {
+                tracing::warn!("a consumer task ended before shutdown; stopping the supervisor");
+                tally_join_result(res, &mut errors, &mut panics);
+            }
+        }
+        self.shutdown.cancel();
 
         let drain = {
             let tasks = &mut self.tasks;
@@ -678,10 +699,13 @@ mod tests {
 
 #[cfg(all(test, feature = "inmemory"))]
 mod inmemory_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use serde::{Deserialize, Serialize};
 
+    use super::SupervisorOutcome;
     use crate::consumer::ConsumerOptions;
     use crate::error::ShoveError;
     use crate::inmemory::InMemoryConfig;
@@ -1001,5 +1025,129 @@ mod inmemory_tests {
             "expected drain timeout, got: {outcome:?}"
         );
         assert_eq!(outcome.exit_code(), 3);
+    }
+
+    // -----------------------------------------------------------------------
+    // A consumer task that ends before shutdown ends the supervisor
+    // -----------------------------------------------------------------------
+
+    define_topic!(
+        Undeclared,
+        Note,
+        TopologyBuilder::new("supervisor-undeclared-test").build()
+    );
+
+    struct UndeclaredHandler;
+    impl MessageHandler<Undeclared> for UndeclaredHandler {
+        type Context = ();
+        async fn handle(&self, _: Note, _: MessageMetadata, _: &()) -> Outcome {
+            Outcome::Ack
+        }
+    }
+
+    /// Counts the calls it has entered and the ones it has finished.
+    #[derive(Clone, Default)]
+    struct SlowHandler {
+        entered: Arc<AtomicUsize>,
+        finished: Arc<AtomicUsize>,
+    }
+    impl MessageHandler<Notes> for SlowHandler {
+        type Context = ();
+        async fn handle(&self, _: Note, _: MessageMetadata, _: &()) -> Outcome {
+            self.entered.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            self.finished.fetch_add(1, Ordering::SeqCst);
+            Outcome::Ack
+        }
+    }
+
+    #[tokio::test]
+    async fn run_until_timeout_returns_when_a_task_fails_without_a_signal() {
+        let broker = Broker::<InMemory>::new(InMemoryConfig::default())
+            .await
+            .expect("broker");
+        broker.topology().declare::<Notes>().await.expect("declare");
+        let handler = SlowHandler::default();
+        let mut sup = broker.consumer_supervisor();
+        sup.register::<Notes, _>(handler.clone(), ConsumerOptions::<InMemory>::new())
+            .expect("register");
+        let publisher = broker.publisher().await.expect("publisher");
+        publisher
+            .publish::<Notes>(&Note {
+                body: "in flight".into(),
+            })
+            .await
+            .expect("publish");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while handler.entered.load(Ordering::SeqCst) == 0 {
+            assert!(tokio::time::Instant::now() < deadline, "never handled");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Its queue was never declared, so this consumer task fails at once.
+        sup.register::<Undeclared, _>(UndeclaredHandler, ConsumerOptions::<InMemory>::new())
+            .expect("register");
+        let token = sup.cancellation_token();
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            sup.run_until_timeout(std::future::pending::<()>(), Duration::from_secs(5)),
+        )
+        .await
+        .expect("the supervisor returns without a signal");
+
+        assert_eq!(
+            outcome,
+            SupervisorOutcome {
+                errors: 1,
+                panics: 0,
+                timed_out: false,
+            }
+        );
+        assert!(token.is_cancelled(), "the other tasks are cancelled");
+        assert_eq!(
+            handler.finished.load(Ordering::SeqCst),
+            1,
+            "the other task's message in flight is drained, not aborted"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_until_timeout_drains_on_a_signal_as_before() {
+        let broker = Broker::<InMemory>::new(InMemoryConfig::default())
+            .await
+            .expect("broker");
+        broker.topology().declare::<Notes>().await.expect("declare");
+        let mut sup = broker.consumer_supervisor();
+        sup.register::<Notes, _>(NoteHandler, ConsumerOptions::<InMemory>::new())
+            .expect("register");
+        let token = sup.cancellation_token();
+        let started = tokio::time::Instant::now();
+
+        let outcome = sup
+            .run_until_timeout(
+                tokio::time::sleep(Duration::from_millis(200)),
+                Duration::from_secs(5),
+            )
+            .await;
+
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        assert!(outcome.is_clean(), "unexpected outcome: {outcome:?}");
+        assert!(token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn run_until_timeout_without_tasks_waits_for_the_signal() {
+        let broker = Broker::<InMemory>::new(InMemoryConfig::default())
+            .await
+            .expect("broker");
+        let sup = broker.consumer_supervisor();
+
+        let waited = tokio::time::timeout(
+            Duration::from_millis(200),
+            sup.run_until_timeout(std::future::pending::<()>(), Duration::from_secs(1)),
+        )
+        .await;
+
+        assert!(waited.is_err(), "returned with no task ended: {waited:?}");
     }
 }

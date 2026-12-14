@@ -269,6 +269,7 @@ Available log levels used by `shove`:
 **Drain timeout event:**
 
 - `"drain timeout elapsed; aborting surviving tasks"` (`warn`) — `run_until_timeout` deadline elapsed. Fields: `timeout_ms`.
+- `"a consumer task ended before shutdown; stopping the supervisor"` (`warn`) — a `ConsumerSupervisor` consumer task returned or panicked with no shutdown asked for, so the supervisor drains the others and returns. A failed or panicked task is then logged as `"consumer task failed"` or `"consumer task panicked"`.
 
 ## Header propagation
 
