@@ -19,7 +19,10 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::autoscaler::AutoscalerConfig;
-use crate::backend::{Backend, BatchConsumerImpl, BroadcastImpl, RegistryImpl};
+use crate::backend::{
+    AutoscalerBackendImpl, Backend, BatchConsumerImpl, BroadcastImpl, QueueStatsProviderImpl,
+    RegistryImpl,
+};
 
 /// Capability: this backend has a broker-level coordinated-group primitive
 /// (Kafka consumer groups, RabbitMQ consistent-hash exchange, NATS
@@ -171,4 +174,11 @@ pub trait HasBatchConsumption: Backend {
     message = "`{Self}` keeps no broker-side backlog, so it has no queue stats or autoscaler.",
     note = "NatsCore (core NATS, no JetStream) is the only backend without `HasAutoscaling`."
 )]
-pub trait HasAutoscaling: Backend {}
+#[allow(private_interfaces, private_bounds)]
+pub trait HasAutoscaling: Backend {
+    type AutoscalerImpl: AutoscalerBackendImpl + Send + Sync + 'static;
+    type QueueStatsImpl: QueueStatsProviderImpl + Send + Sync + 'static;
+
+    fn make_autoscaler(client: &Self::Client) -> Self::AutoscalerImpl;
+    fn make_stats_provider(client: &Self::Client) -> Self::QueueStatsImpl;
+}

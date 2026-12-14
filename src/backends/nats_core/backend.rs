@@ -6,7 +6,6 @@ use crate::error::Result;
 use crate::markers::NatsCore;
 use crate::topology::QueueTopology;
 
-use super::autoscaler::{NatsCoreAutoscalerBackend, NatsCoreStatsProvider};
 use super::batch::NatsCoreBatchConsumer;
 use super::broadcast::NatsCoreBroadcast;
 use super::client::{NatsCoreClient, NatsCoreConfig};
@@ -23,8 +22,6 @@ impl Backend for NatsCore {
     type PublisherImpl = NatsCorePublisher;
     type ConsumerImpl = NatsCoreConsumer;
     type TopologyImpl = NatsCoreTopologyDeclarer;
-    type AutoscalerImpl = NatsCoreAutoscalerBackend;
-    type QueueStatsImpl = NatsCoreStatsProvider;
 
     async fn connect(config: Self::Config) -> Result<Self::Client> {
         NatsCoreClient::connect(&config).await
@@ -40,14 +37,6 @@ impl Backend for NatsCore {
 
     fn make_declarer(client: &Self::Client) -> Self::TopologyImpl {
         NatsCoreTopologyDeclarer::new(client.clone())
-    }
-
-    fn make_autoscaler(_client: &Self::Client) -> Self::AutoscalerImpl {
-        NatsCoreAutoscalerBackend::new()
-    }
-
-    fn make_stats_provider(_client: &Self::Client) -> Self::QueueStatsImpl {
-        NatsCoreStatsProvider::new()
     }
 
     async fn close(client: &Self::Client) {

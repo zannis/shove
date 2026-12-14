@@ -54,8 +54,6 @@ impl Backend for Kafka {
     // Bound to the default stats-provider parameterisation — autoscaler impls
     // built with a custom `KafkaQueueStatsProvider` go through a different
     // constructor and don't flow through this trait.
-    type AutoscalerImpl = KafkaAutoscalerBackend<KafkaLagStatsProvider>;
-    type QueueStatsImpl = KafkaLagStatsProvider;
 
     async fn connect(config: Self::Config) -> Result<Self::Client> {
         KafkaClient::connect(&config).await
@@ -73,6 +71,19 @@ impl Backend for Kafka {
         KafkaTopologyDeclarer::new(client.clone())
     }
 
+    async fn close(client: &Self::Client) {
+        client.shutdown().await;
+    }
+
+    async fn ping(client: &Self::Client, timeout: std::time::Duration) -> Result<()> {
+        client.ping(timeout).await
+    }
+}
+
+impl HasAutoscaling for Kafka {
+    type AutoscalerImpl = KafkaAutoscalerBackend<KafkaLagStatsProvider>;
+    type QueueStatsImpl = KafkaLagStatsProvider;
+
     fn make_autoscaler(client: &Self::Client) -> Self::AutoscalerImpl {
         use std::sync::Arc;
         use tokio::sync::Mutex;
@@ -83,17 +94,7 @@ impl Backend for Kafka {
     fn make_stats_provider(client: &Self::Client) -> Self::QueueStatsImpl {
         KafkaLagStatsProvider::new(client.clone())
     }
-
-    async fn close(client: &Self::Client) {
-        client.shutdown().await;
-    }
-
-    async fn ping(client: &Self::Client, timeout: std::time::Duration) -> Result<()> {
-        client.ping(timeout).await
-    }
 }
-
-impl HasAutoscaling for Kafka {}
 
 impl HasCoordinatedGroups for Kafka {
     type ConsumerGroupConfig = KafkaConsumerGroupConfig;

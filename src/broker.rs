@@ -97,7 +97,7 @@ impl<B: Backend> Broker<B> {
 }
 
 impl<B: HasAutoscaling> Broker<B> {
-    /// Return a [`QueueStatsImpl`](crate::backend::Backend::QueueStatsImpl) for
+    /// Return a [`QueueStatsImpl`](crate::backend::capability::HasAutoscaling::QueueStatsImpl) for
     /// reading queue depth from the underlying broker.
     pub fn queue_stats_provider(&self) -> B::QueueStatsImpl {
         B::make_stats_provider(&self.client)
@@ -123,7 +123,7 @@ impl<B: HasAutoscaling> Broker<B> {
         QueueDepthSampler::new(self.queue_stats_provider())
     }
 
-    /// Return a [`Backend::AutoscalerImpl`](crate::backend::Backend::AutoscalerImpl)
+    /// Return a [`HasAutoscaling::AutoscalerImpl`](crate::backend::capability::HasAutoscaling::AutoscalerImpl)
     /// for driving generic autoscaling through the
     /// [`AutoscalerBackend`](crate::autoscaler::AutoscalerBackend) interface.
     ///

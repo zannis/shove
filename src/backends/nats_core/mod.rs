@@ -1,4 +1,3 @@
-mod autoscaler;
 mod backend;
 mod batch;
 mod broadcast;

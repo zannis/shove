@@ -98,6 +98,32 @@ pub const Nats: NatsJetStream = NatsJetStream;
 /// # Ok(())
 /// # }
 /// ```
+///
+/// The autoscaler and queue-stats factories live on `HasAutoscaling`, so they
+/// are out of reach below `Broker` too: calling one on the marker directly
+/// does not compile.
+///
+/// ```compile_fail
+/// # #[cfg(all(feature = "nats-core", feature = "inmemory"))]
+/// # fn _x(client: &<shove::NatsCore as shove::Backend>::Client) {
+/// use shove::{Backend, HasAutoscaling, NatsCore as B};
+///
+/// // error: no `make_autoscaler` on `NatsCore`, which lacks `HasAutoscaling`
+/// let _ = B::make_autoscaler(client);
+/// # }
+/// ```
+///
+/// Its control, identical except for the marker and the comment:
+///
+/// ```rust,no_run
+/// # #[cfg(all(feature = "nats-core", feature = "inmemory"))]
+/// # fn _x(client: &<shove::InMemory as shove::Backend>::Client) {
+/// use shove::{Backend, HasAutoscaling, InMemory as B};
+///
+/// // compiles: `InMemory` has `HasAutoscaling`
+/// let _ = B::make_autoscaler(client);
+/// # }
+/// ```
 #[cfg(feature = "nats-core")]
 #[cfg_attr(docsrs, doc(cfg(feature = "nats-core")))]
 pub struct NatsCore;

@@ -46,8 +46,6 @@ pub trait Backend: sealed::Sealed + Sized + Send + Sync + 'static {
     type PublisherImpl: PublisherImpl + Clone + Send + Sync + 'static;
     type ConsumerImpl: ConsumerImpl + Clone + Send + Sync + 'static;
     type TopologyImpl: TopologyImpl + Send + Sync + 'static;
-    type AutoscalerImpl: AutoscalerBackendImpl + Send + Sync + 'static;
-    type QueueStatsImpl: QueueStatsProviderImpl + Send + Sync + 'static;
 
     fn connect(config: Self::Config) -> impl Future<Output = Result<Self::Client>> + Send;
 
@@ -57,8 +55,6 @@ pub trait Backend: sealed::Sealed + Sized + Send + Sync + 'static {
 
     fn make_consumer(client: &Self::Client) -> Self::ConsumerImpl;
     fn make_declarer(client: &Self::Client) -> Self::TopologyImpl;
-    fn make_autoscaler(client: &Self::Client) -> Self::AutoscalerImpl;
-    fn make_stats_provider(client: &Self::Client) -> Self::QueueStatsImpl;
 
     /// Graceful shutdown of the underlying connection. Takes `&Self::Client`
     /// (not owned) so it works on an `Arc<Broker<B>>`. Subsequent calls
@@ -100,7 +96,7 @@ mod bounds_smoke {
     //! through `Broker<B>`/`Publisher<B>`/etc.
 
     use super::*;
-    use crate::backend::capability::HasCoordinatedGroups;
+    use crate::backend::capability::{HasAutoscaling, HasCoordinatedGroups};
     // Imports below feed the per-backend `_anchor_*` functions, which are
     // each gated behind their backend's feature flag — so without any
     // backend feature enabled these imports go unused.
@@ -124,6 +120,10 @@ mod bounds_smoke {
         needs_send_sync_static::<B::PublisherImpl>();
         needs_send_sync_static::<B::ConsumerImpl>();
         needs_send_sync_static::<B::TopologyImpl>();
+    }
+
+    fn _require_has_autoscaling<B: HasAutoscaling>() {
+        fn needs_send_sync_static<T: Send + Sync + 'static>() {}
         needs_send_sync_static::<B::AutoscalerImpl>();
         needs_send_sync_static::<B::QueueStatsImpl>();
     }
@@ -138,28 +138,32 @@ mod bounds_smoke {
     #[cfg(feature = "inmemory")]
     fn _anchor_inmemory() {
         _require_backend::<InMemory>();
+        _require_has_autoscaling::<InMemory>();
         _require_has_coordinated_groups::<InMemory>();
     }
 
     #[cfg(feature = "kafka")]
     fn _anchor_kafka() {
         _require_backend::<Kafka>();
+        _require_has_autoscaling::<Kafka>();
         _require_has_coordinated_groups::<Kafka>();
     }
 
     #[cfg(feature = "nats")]
     fn _anchor_nats() {
         _require_backend::<NatsJetStream>();
+        _require_has_autoscaling::<NatsJetStream>();
         _require_has_coordinated_groups::<NatsJetStream>();
     }
 
     #[cfg(feature = "rabbitmq")]
     fn _anchor_rabbitmq() {
         _require_backend::<RabbitMq>();
+        _require_has_autoscaling::<RabbitMq>();
         _require_has_coordinated_groups::<RabbitMq>();
     }
 
-    // NatsCore has no coordinated-group primitive either.
+    // NatsCore has neither a coordinated-group primitive nor autoscaling.
     #[cfg(feature = "nats-core")]
     fn _anchor_nats_core() {
         _require_backend::<NatsCore>();
@@ -167,10 +171,11 @@ mod bounds_smoke {
 
     // SQS deliberately does NOT implement `HasCoordinatedGroups` — its
     // "group" is N parallel independent pollers (covered by
-    // `ConsumerSupervisor<Sqs>`). Anchor only the `Backend` bound.
+    // `ConsumerSupervisor<Sqs>`).
     #[cfg(feature = "aws-sns-sqs")]
     fn _anchor_sqs() {
         _require_backend::<Sqs>();
+        _require_has_autoscaling::<Sqs>();
     }
 
     // Per-method anchoring: exercise every internal trait method once
@@ -297,15 +302,15 @@ mod bounds_smoke {
     }
 
     #[cfg(feature = "inmemory")]
-    async fn _anchor_autoscaler_impl(a: &<InMemory as Backend>::AutoscalerImpl) {
+    async fn _anchor_autoscaler_impl(a: &<InMemory as HasAutoscaling>::AutoscalerImpl) {
         use crate::autoscaler::AutoscalerBackend;
         // Verify that `AutoscalerImpl` exposes the full `AutoscalerBackend`
-        // interface through the generic `Backend` bound.
+        // interface through the generic `HasAutoscaling` bound.
         let _ = a.list_groups().await;
     }
 
     #[cfg(feature = "inmemory")]
-    async fn _anchor_stats_impl(s: &<InMemory as Backend>::QueueStatsImpl) {
+    async fn _anchor_stats_impl(s: &<InMemory as HasAutoscaling>::QueueStatsImpl) {
         let _ = <_ as QueueStatsProviderImpl>::snapshot(s, "q").await;
     }
 

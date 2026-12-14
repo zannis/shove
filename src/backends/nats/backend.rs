@@ -51,8 +51,6 @@ impl Backend for NatsJetStream {
     type PublisherImpl = NatsPublisher;
     type ConsumerImpl = NatsConsumer;
     type TopologyImpl = NatsTopologyDeclarer;
-    type AutoscalerImpl = NatsAutoscalerBackend<JetStreamStatsProvider>;
-    type QueueStatsImpl = JetStreamStatsProvider;
 
     async fn connect(config: Self::Config) -> Result<Self::Client> {
         NatsClient::connect(&config).await
@@ -70,6 +68,19 @@ impl Backend for NatsJetStream {
         NatsTopologyDeclarer::new(client.clone())
     }
 
+    async fn close(client: &Self::Client) {
+        client.shutdown().await;
+    }
+
+    async fn ping(client: &Self::Client, timeout: std::time::Duration) -> Result<()> {
+        client.ping(timeout).await
+    }
+}
+
+impl HasAutoscaling for NatsJetStream {
+    type AutoscalerImpl = NatsAutoscalerBackend<JetStreamStatsProvider>;
+    type QueueStatsImpl = JetStreamStatsProvider;
+
     fn make_autoscaler(client: &Self::Client) -> Self::AutoscalerImpl {
         use std::sync::Arc;
         use tokio::sync::Mutex;
@@ -80,17 +91,7 @@ impl Backend for NatsJetStream {
     fn make_stats_provider(client: &Self::Client) -> Self::QueueStatsImpl {
         JetStreamStatsProvider::new(client.clone())
     }
-
-    async fn close(client: &Self::Client) {
-        client.shutdown().await;
-    }
-
-    async fn ping(client: &Self::Client, timeout: std::time::Duration) -> Result<()> {
-        client.ping(timeout).await
-    }
 }
-
-impl HasAutoscaling for NatsJetStream {}
 
 impl HasCoordinatedGroups for NatsJetStream {
     type ConsumerGroupConfig = NatsConsumerGroupConfig;
