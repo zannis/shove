@@ -80,7 +80,7 @@ Key metrics to compare across backends:
 
 ### `run_all_scenarios` — coordinated group path
 
-NATS implements `HasCoordinatedGroups`, so `run_all_scenarios` is used (not `run_supervisor_scenarios`). Each scenario creates a fresh `Broker\<Nats\>`, which provisions a new JetStream connection and durable consumer. The purge closure ensures the stream is empty before each scenario's publish phase.
+NATS implements `HasCoordinatedGroups`, so `run_all_scenarios` is used (not `run_supervisor_scenarios`). Each scenario creates a fresh `Broker\<NatsJetStream\>`, which provisions a new JetStream connection and durable consumer. The purge closure ensures the stream is empty before each scenario's publish phase.
 
 ## What to try next
 

@@ -69,6 +69,7 @@ The contract above is backend-independent. How each backend delivers it is not: 
 | **InMemory** | Available | A private buffer per subscriber; publishes clone into each. | The test substrate for broadcast semantics. |
 | **Kafka** | Available | Manual `assign()` of every partition at the latest offset; never `subscribe()`, never commits. | No JoinGroup and no OffsetCommit, so no `__consumer_offsets` churn and no rebalance on boot. See the caveat below. |
 | **NATS** | Available | Ephemeral pull consumer — `durable_name: None`, `DeliverPolicy::New`, `AckPolicy::None` — on an `Interest`-retention stream. | The stream *declaration* changes — see the caveat below. Teardown deletes the consumer itself; server-side inactivity GC is only the crash backstop. |
+| **NatsCore** | Available | A plain core subscription per process, from the tail. | At most once; see [Core NATS](/backends/nats-core#broadcast). |
 | **RabbitMQ** | Available | A `fanout` exchange `{queue}-fanout`; each instance declares an exclusive, auto-delete, server-named queue bound to it. | The publisher route changes — see the caveat below. |
 | **Redis** | Available | Plain `XREAD` from `$` — **not** `XREADGROUP`. | No `XGROUP` means no PEL, no consumer registry, and nothing to reap. See the caveat below. |
 | **SQS** | Not supported | — | A compile error, not a runtime one. |

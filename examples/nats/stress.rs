@@ -14,7 +14,7 @@ use std::time::Duration;
 use async_nats::jetstream;
 use shove::batch_consumer::BatchConsumerOptions;
 use shove::nats::{NatsConfig, NatsConsumer, NatsConsumerGroupConfig};
-use shove::{Backend, Broker, Nats};
+use shove::{Backend, Broker, NatsJetStream};
 use testcontainers::ImageExt;
 use testcontainers::runners::AsyncRunner;
 use testcontainers_modules::nats::{Nats as NatsImage, NatsServerCmd};
@@ -83,7 +83,7 @@ async fn main() {
 
     // The drain shares the fill phase's client, so it reads the DLQ the fill
     // just populated instead of racing a second connection against it.
-    let dlq_drain: DlqDrainFn<Nats> = Box::new(|client, handler, _stop| {
+    let dlq_drain: DlqDrainFn<NatsJetStream> = Box::new(|client, handler, _stop| {
         // This backend's `run_dlq` exits when the teardown closes the client;
         // the stop token is for backends without that path (see `DlqDrainFn`).
         Box::pin(async move {
@@ -101,9 +101,9 @@ async fn main() {
     // topology adjustment — where Kafka has to be declared with a partition
     // per consumer before a second member can be assigned any work, a
     // JetStream durable hands its next pull to whichever attached client asks.
-    let batch_consume: BatchConsumeFn<Nats> = Box::new(|client, handler, opts, stop| {
+    let batch_consume: BatchConsumeFn<NatsJetStream> = Box::new(|client, handler, opts, stop| {
         Box::pin(async move {
-            Broker::<Nats>::from_client(client)
+            Broker::<NatsJetStream>::from_client(client)
                 .batch_consumer()
                 .run::<StressTestTopic, _>(
                     handler,
@@ -115,7 +115,7 @@ async fn main() {
         })
     });
 
-    let hcfg = HarnessConfig::<Nats>::new("nats")
+    let hcfg = HarnessConfig::<NatsJetStream>::new("nats")
         .with_purge(purge)
         .with_broker("NATS JetStream", NATS_VERSION, "docker single-node")
         .with_dlq_drain(dlq_drain)
@@ -128,7 +128,7 @@ async fn main() {
                 harness::connect_with_retries("NATS", 10, Duration::from_secs(1), || {
                     let url = url.clone();
                     async move {
-                        <Nats as Backend>::connect(NatsConfig::new(&url))
+                        <NatsJetStream as Backend>::connect(NatsConfig::new(&url))
                             .await
                             .map_err(|e| e.to_string())
                     }
@@ -152,7 +152,7 @@ async fn main() {
 /// dropped. Everything except the two mapped fields stays at shove's
 /// defaults — the scenario's knobs are handed to the primitive, never
 /// re-derived here.
-fn batch_consumer_options(opts: harness::BatchOptions) -> BatchConsumerOptions<Nats> {
+fn batch_consumer_options(opts: harness::BatchOptions) -> BatchConsumerOptions<NatsJetStream> {
     BatchConsumerOptions::new()
         .with_max_batch_size(opts.max_batch_size.get())
         .with_max_batch_age(Duration::from_millis(opts.max_batch_age_ms.get()))

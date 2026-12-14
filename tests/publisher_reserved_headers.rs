@@ -250,7 +250,7 @@ mod kafka {
 mod nats {
     use shove::nats::{NatsClient, NatsConfig};
     use shove::topology::TopologyBuilder;
-    use shove::{Broker, Nats};
+    use shove::{Broker, NatsJetStream};
     use testcontainers::ImageExt;
     use testcontainers::runners::AsyncRunner;
     use testcontainers_modules::nats::{Nats as NatsContainer, NatsServerCmd};
@@ -281,7 +281,7 @@ mod nats {
             NatsClient::connect_with_retry(&NatsConfig::new(format!("nats://{host}:{port}")), 10)
                 .await
                 .expect("connect to NATS");
-        let broker = Broker::<Nats>::from_client(client.clone());
+        let broker = Broker::<NatsJetStream>::from_client(client.clone());
         broker
             .topology()
             .declare::<ReservedTopic>()

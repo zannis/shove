@@ -45,7 +45,7 @@ On NATS, shove's sequenced delivery uses JetStream subjects as shards. Each shar
 
 ### Backend-specific `NatsConsumer::run_fifo`
 
-Because `run_fifo` is not yet available on the generic `ConsumerGroup\<Nats\>` API, the example constructs `NatsConsumer::new(client)` and calls `run_fifo::<UserEventTopic, _>(handler, ctx, opts)` directly. `ConsumerOptions::<Nats>::new().with_shutdown(shutdown)` carries the cancellation token that stops the consumer after the 5-second timer fires.
+Because `run_fifo` is not yet available on the generic `ConsumerGroup\<NatsJetStream\>` API, the example constructs `NatsConsumer::new(client)` and calls `run_fifo::<UserEventTopic, _>(handler, ctx, opts)` directly. `ConsumerOptions::<NatsJetStream>::new().with_shutdown(shutdown)` carries the cancellation token that stops the consumer after the 5-second timer fires.
 
 ### Deduplication window
 

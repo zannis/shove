@@ -43,7 +43,7 @@ use tokio::sync::Notify;
 use shove::broker::Broker;
 use shove::consumer::ConsumerOptions;
 use shove::handler::MessageHandler;
-use shove::markers::Nats;
+use shove::markers::NatsJetStream;
 use shove::metadata::MessageMetadata;
 use shove::nats::{NatsClient, NatsConfig};
 use shove::outcome::Outcome;
@@ -171,7 +171,7 @@ async fn an_oversized_broadcast_message_is_discarded_as_it_is_read() {
         NatsClient::connect_with_retry(&NatsConfig::new(format!("nats://{host}:{port}")), 30)
             .await
             .expect("connect to NATS");
-    let broker = Broker::<Nats>::from_client(client.clone());
+    let broker = Broker::<NatsJetStream>::from_client(client.clone());
     broker
         .topology()
         .declare::<CacheInvalidations>()
@@ -187,7 +187,7 @@ async fn an_oversized_broadcast_message_is_discarded_as_it_is_read() {
     subscriber
         .subscribe::<CacheInvalidations, _>(
             handler.clone(),
-            ConsumerOptions::<Nats>::new().with_max_message_size(LIMIT),
+            ConsumerOptions::<NatsJetStream>::new().with_max_message_size(LIMIT),
         )
         .expect("subscribe");
 

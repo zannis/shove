@@ -1,6 +1,6 @@
 # NATS — Basic
 
-Use this as your starting point for NATS JetStream integration. Three `OrderCreated` events are published and consumed via a coordinated consumer group, showing how `shove`'s generic `Broker\<Nats\>` API maps to JetStream streams and durable consumers with hold queues and DLQ.
+Use this as your starting point for NATS JetStream integration. Three `OrderCreated` events are published and consumed via a coordinated consumer group, showing how `shove`'s generic `Broker\<NatsJetStream\>` API maps to JetStream streams and durable consumers with hold queues and DLQ.
 
 ## Prerequisites
 
@@ -41,9 +41,9 @@ Done.
 
 `OrderTopic` uses `TopologyBuilder::new("orders").hold_queue(Duration::from_secs(1)).hold_queue(Duration::from_secs(5)).dlq()`. On NATS, shove provisions one JetStream stream per topic name and separate durable consumers for the main queue, each hold queue, and the DLQ. The hold queue durations determine how long a retried message waits before redelivery — 1 s then 5 s in this example.
 
-### Consumer group via `Broker<Nats>`
+### Consumer group via `Broker<NatsJetStream>`
 
-`broker.consumer_group()` returns a `ConsumerGroup\<Nats\>`. `group.register::<OrderTopic, _>(ConsumerGroupConfig::new(NatsConsumerGroupConfig::new(1..=1)), || OrderHandler)` wires the handler factory to the topic with a fixed pool of one worker. The `NatsConsumerGroupConfig` maps to a JetStream durable consumer, and each worker pulls only as many messages as its prefetch count lets it start, so the durable keeps `max_ack_pending` unbounded. The factory closure `|| OrderHandler` is called once per spawned worker.
+`broker.consumer_group()` returns a `ConsumerGroup\<NatsJetStream\>`. `group.register::<OrderTopic, _>(ConsumerGroupConfig::new(NatsConsumerGroupConfig::new(1..=1)), || OrderHandler)` wires the handler factory to the topic with a fixed pool of one worker. The `NatsConsumerGroupConfig` maps to a JetStream durable consumer, and each worker pulls only as many messages as its prefetch count lets it start, so the durable keeps `max_ack_pending` unbounded. The factory closure `|| OrderHandler` is called once per spawned worker.
 
 ### Run until timeout
 
