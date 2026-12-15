@@ -1785,16 +1785,24 @@ define_topic!(
 );
 
 #[derive(Clone)]
-struct CountingBatchHandler {
-    count: Arc<AtomicUsize>,
+struct SeqRecordingBatchHandler {
+    seqs: Arc<Mutex<Vec<u32>>>,
 }
 
-impl BatchMessageHandler<ShareTopic> for CountingBatchHandler {
+impl BatchMessageHandler<ShareTopic> for SeqRecordingBatchHandler {
     type Context = ();
     async fn handle_batch(&self, batch: Vec<(BatchMessage, MessageMetadata)>, _: &()) -> Outcome {
-        self.count.fetch_add(batch.len(), Ordering::Relaxed);
+        if let Ok(mut seqs) = self.seqs.lock() {
+            seqs.extend(batch.iter().map(|(msg, _)| msg.seq));
+        }
         Outcome::Ack
     }
+}
+
+fn delivered(seqs: &[Arc<Mutex<Vec<u32>>>]) -> usize {
+    seqs.iter()
+        .map(|s| s.lock().map(|v| v.len()).unwrap_or(0))
+        .sum()
 }
 
 /// Two batch consumers on one queue both get work when messages arrive a few
@@ -1802,6 +1810,8 @@ impl BatchMessageHandler<ShareTopic> for CountingBatchHandler {
 /// every new arrival from an idle peer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn idle_batch_consumers_share_messages_that_arrive_in_small_rounds() {
+    const ROUNDS: u32 = 50;
+    const PER_ROUND: u32 = 4;
     let broker = Broker::<InMemory>::new(InMemoryConfig::default())
         .await
         .expect("connect inmemory");
@@ -1809,13 +1819,13 @@ async fn idle_batch_consumers_share_messages_that_arrive_in_small_rounds() {
     let publisher = broker.publisher().await.unwrap();
 
     let shutdown = CancellationToken::new();
-    let counts: Vec<Arc<AtomicUsize>> = (0..2).map(|_| Arc::new(AtomicUsize::new(0))).collect();
-    let runs: Vec<_> = counts
+    let seqs: Vec<Arc<Mutex<Vec<u32>>>> = (0..2).map(|_| Arc::default()).collect();
+    let runs: Vec<_> = seqs
         .iter()
-        .map(|count| {
+        .map(|seqs| {
             let consumer = broker.batch_consumer();
-            let handler = CountingBatchHandler {
-                count: Arc::clone(count),
+            let handler = SeqRecordingBatchHandler {
+                seqs: Arc::clone(seqs),
             };
             let shutdown = shutdown.clone();
             tokio::spawn(async move {
@@ -1832,28 +1842,42 @@ async fn idle_batch_consumers_share_messages_that_arrive_in_small_rounds() {
             })
         })
         .collect();
+    // No public readiness signal: a consumer that starts late only misses the
+    // first rounds, and every later round still lands on idle consumers.
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    for round in 0..50u32 {
-        publish_seq::<ShareTopic>(&publisher, round * 4..round * 4 + 4).await;
-        tokio::time::sleep(Duration::from_millis(3)).await;
-    }
+    // Each round is fully delivered before the next is published, so every
+    // round arrives at consumers that are both idle.
     let deadline = Instant::now() + TIMEOUT;
-    while counts
-        .iter()
-        .map(|c| c.load(Ordering::Relaxed))
-        .sum::<usize>()
-        < 200
-    {
-        assert!(Instant::now() < deadline, "every message delivered");
-        tokio::time::sleep(Duration::from_millis(5)).await;
+    for round in 0..ROUNDS {
+        let start = round * PER_ROUND;
+        publish_seq::<ShareTopic>(&publisher, start..start + PER_ROUND).await;
+        let want = usize::try_from(start + PER_ROUND).expect("small count");
+        while delivered(&seqs) < want {
+            assert!(Instant::now() < deadline, "round {round} not delivered");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
     shutdown.cancel();
     for run in runs {
-        run.await.unwrap().ok();
+        let joined = tokio::time::timeout(TIMEOUT, run)
+            .await
+            .expect("consumer stops after shutdown");
+        joined.expect("consumer task").expect("consumer run");
     }
 
-    let got: Vec<usize> = counts.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let per_consumer: Vec<Vec<u32>> = seqs
+        .iter()
+        .map(|s| s.lock().expect("seqs").clone())
+        .collect();
+    let mut all: Vec<u32> = per_consumer.iter().flatten().copied().collect();
+    all.sort_unstable();
+    assert_eq!(
+        all,
+        (0..ROUNDS * PER_ROUND).collect::<Vec<_>>(),
+        "every message delivered exactly once"
+    );
+    let got: Vec<usize> = per_consumer.iter().map(Vec::len).collect();
     assert!(
         got.iter().all(|n| *n > 0),
         "both consumers must receive messages, got {got:?}"
