@@ -746,17 +746,17 @@ fn build_producer(
     pid: Option<Arc<PidWatch>>,
     #[cfg(feature = "kafka-msk-iam")] msk_context: Option<MskIamContext>,
 ) -> Result<KafkaProducerInner> {
-    let watched;
-    let config = if pid.is_some() {
-        let mut with_stats = config.clone();
-        with_stats.set(
-            "statistics.interval.ms",
-            WARM_UP_STATS_INTERVAL_MS.to_string(),
-        );
-        watched = with_stats;
-        &watched
-    } else {
-        config
+    let mut with_stats;
+    let config = match pid {
+        Some(_) => {
+            with_stats = config.clone();
+            with_stats.set(
+                "statistics.interval.ms",
+                WARM_UP_STATS_INTERVAL_MS.to_string(),
+            );
+            &with_stats
+        }
+        None => config,
     };
     #[cfg(feature = "kafka-msk-iam")]
     if let Some(ctx) = msk_context {
