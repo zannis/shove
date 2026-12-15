@@ -25,6 +25,22 @@ Broker<B>
 - `consumer_supervisor()` — register multiple topic consumers in one process and manage their lifecycle together: shared shutdown signal, unified exit code, graceful drain.
 - `consumer_group()` — register handlers into a coordinated, min/max-bounded consumer group with autoscaling.
 
+### Warming a publisher
+
+Some publishers do setup at the first publish, and every message published behind it waits for that setup.
+`Publisher::warm_up` does it ahead of time. Call it at startup, before the process reports ready:
+
+```rust
+let publisher = broker.publisher().await?;
+publisher.warm_up().await?;
+```
+
+On Kafka it builds the producer and waits for its producer id, which stalls a cold first publish about 500 ms; see [Warming the producer](/backends/kafka#warming-the-producer).
+On Redis it dials the publisher's connection.
+On every other backend the publisher is ready once built, and `warm_up` returns at once.
+Calling it twice is harmless, and skipping it only moves the setup back to the first publish.
+It is bounded by `DEFAULT_WARM_UP_TIMEOUT`, 10 s; `warm_up_with_timeout` takes another deadline, and either returns `ShoveError::Connection` past it.
+
 ## consumer_supervisor
 
 `consumer_supervisor()` is the harness for running multiple topic consumers inside a single application process. You register each topic's handler independently, and the supervisor gives you one place to start them all, one shutdown signal, and one `SupervisorOutcome` at the end.

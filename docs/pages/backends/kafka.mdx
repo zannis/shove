@@ -277,6 +277,28 @@ An error no retry gets past ends the member with that error: an authorization re
 The next publish builds a new producer, at once or after the wait described under [Producer tuning](#producer-tuning).
 A `ShoveError::Validation` marks a record that can never be published: a `Retry` or `Defer` copy is dead-lettered instead with the death reason `republish_failed`, and a dead letter is discarded, committed past and counted in `messages_discarded_total`.
 
+### Warming the producer
+
+The client builds its producer at the first publish, and that publish waits for the producer id.
+librdkafka asks for the id 500 ms after it builds the producer, so against a local broker the first publish took about 500 ms, and every record published behind it waited as long.
+Later publishes took a few milliseconds.
+
+Call `warm_up` at startup, before the process reports ready, to pay that cost before traffic arrives:
+
+```rust
+let publisher = broker.publisher().await?;
+publisher.warm_up().await?;
+```
+
+`warm_up` builds the producer and returns once the broker has assigned it a producer id.
+It took about 1 s against a local broker, and the first publish after it about 7 ms.
+It is bounded by `DEFAULT_WARM_UP_TIMEOUT`, 10 s, or by the deadline given to `warm_up_with_timeout`, and returns `ShoveError::Connection` past it or when the producer is marked fatal.
+When a publish already built the producer, `warm_up` returns at once.
+
+librdkafka reports the producer id only in its statistics, so a producer that `warm_up` builds emits them every 100 ms (`statistics.interval.ms=100`) for as long as it lives.
+librdkafka renders each emission as JSON that grows with the partitions the producer writes to, and shove scans it for the producer-id state until the id is assigned and ignores it after.
+A producer built by a publish emits no statistics.
+
 ### Producer tuning
 
 shove pins the correctness-critical producer settings (`acks=all`, `enable.idempotence=true`) and keeps them non-configurable. Idempotence caps `max.in.flight.requests.per.connection` at 5, so sustained throughput is bounded by messages per request — i.e. by batching. librdkafka's defaults (`linger.ms=5`, no compression) favor low latency; high-rate pipelines can raise the throughput ceiling with three opt-in knobs on `KafkaConfig`:

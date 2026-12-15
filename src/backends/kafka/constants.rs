@@ -219,6 +219,10 @@ pub(super) const PRODUCER_REBUILD_WAIT_MAX: Duration = Duration::from_secs(60);
 /// not ask for all of them. The topic need not exist: any answer from a
 /// broker, an unknown-topic or authorization error included, shows that the
 /// cluster is reachable.
+/// `statistics.interval.ms` of a producer a warm-up builds: how soon after
+/// its producer id is assigned the warm-up sees it.
+pub(super) const WARM_UP_STATS_INTERVAL_MS: u32 = 100;
+
 pub(super) const PING_PROBE_TOPIC: &str = "shove-ping-probe";
 
 /// How long the concurrent receive loop waits for its final synchronous

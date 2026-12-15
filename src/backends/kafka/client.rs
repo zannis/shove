@@ -25,11 +25,13 @@ use super::constants::{
     MESSAGE_TIMEOUT_MS, PARTITION_METADATA_ATTEMPTS, PARTITION_METADATA_RETRY_INITIAL,
     PARTITION_METADATA_RETRY_MAX, PING_PROBE_TOPIC, PRODUCER_BUILD_SHUTDOWN_WAIT,
     PRODUCER_FLUSH_TIMEOUT, PRODUCER_REBUILD_WAIT, PRODUCER_REBUILD_WAIT_MAX, SHUTDOWN_GRACE,
+    WARM_UP_STATS_INTERVAL_MS,
 };
 use super::publisher::{
     BatchRecord, publish_in_order as publisher_publish_in_order,
     publish_with_retry as publisher_publish_with_retry,
 };
+use super::warm_up::{PidWatch, WarmUpContext};
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
@@ -465,23 +467,25 @@ pub struct KafkaClient {
 }
 
 enum ProducerKind {
-    Default(FutureProducer<DefaultClientContext>),
+    Default(FutureProducer<WarmUpContext<DefaultClientContext>>),
     #[cfg(feature = "kafka-msk-iam")]
-    MskIam(FutureProducer<MskIamContext>),
+    MskIam(FutureProducer<WarmUpContext<MskIamContext>>),
 }
 
-/// A built producer, and whether the broker has acknowledged a record it
-/// sent.
+/// A built producer, whether the broker has acknowledged a record it sent,
+/// and, when a warm-up built it, what tells that warm-up its producer id.
 struct KafkaProducerInner {
     kind: ProducerKind,
     delivered: AtomicBool,
+    pid: Option<Arc<PidWatch>>,
 }
 
 impl KafkaProducerInner {
-    fn new(kind: ProducerKind) -> Self {
+    fn new(kind: ProducerKind, pid: Option<Arc<PidWatch>>) -> Self {
         Self {
             kind,
             delivered: AtomicBool::new(false),
+            pid,
         }
     }
 
@@ -734,22 +738,37 @@ fn release_producer(producer: Arc<KafkaProducerInner>) {
 }
 
 /// librdkafka's constructor is synchronous and may block on TLS material, so
-/// the caller runs this on a blocking thread.
+/// the caller runs this on a blocking thread. A producer a warm-up builds,
+/// with `pid`, emits statistics for its whole life; any other is built from
+/// `config` unchanged.
 fn build_producer(
     config: &ClientConfig,
+    pid: Option<Arc<PidWatch>>,
     #[cfg(feature = "kafka-msk-iam")] msk_context: Option<MskIamContext>,
 ) -> Result<KafkaProducerInner> {
+    let watched;
+    let config = if pid.is_some() {
+        let mut with_stats = config.clone();
+        with_stats.set(
+            "statistics.interval.ms",
+            WARM_UP_STATS_INTERVAL_MS.to_string(),
+        );
+        watched = with_stats;
+        &watched
+    } else {
+        config
+    };
     #[cfg(feature = "kafka-msk-iam")]
     if let Some(ctx) = msk_context {
-        let p: FutureProducer<MskIamContext> = config
-            .create_with_context(ctx)
+        let p = config
+            .create_with_context(WarmUpContext::new(ctx, pid.clone()))
             .map_err(|e| ShoveError::Topology(format!("failed to create MSK IAM producer: {e}")))?;
-        return Ok(KafkaProducerInner::new(ProducerKind::MskIam(p)));
+        return Ok(KafkaProducerInner::new(ProducerKind::MskIam(p), pid));
     }
-    let p: FutureProducer<DefaultClientContext> = config
-        .create()
+    let p = config
+        .create_with_context(WarmUpContext::new(DefaultClientContext, pid.clone()))
         .map_err(|e| ShoveError::Topology(format!("failed to create Kafka producer: {e}")))?;
-    Ok(KafkaProducerInner::new(ProducerKind::Default(p)))
+    Ok(KafkaProducerInner::new(ProducerKind::Default(p), pid))
 }
 
 /// The producer's client config: the connection settings of `base`, the
@@ -931,6 +950,11 @@ impl KafkaClient {
     /// while when the dead one never delivered a record; see
     /// [`ProducerCell::discard`].
     async fn producer(&self) -> Result<ProducerLease> {
+        self.producer_built_with(None).await
+    }
+
+    /// [`Self::producer`], building it with `pid` when none is built.
+    async fn producer_built_with(&self, pid: Option<Arc<PidWatch>>) -> Result<ProducerLease> {
         let slot = self.producer.current();
         let producer = slot
             .get_or_try_init(|| async {
@@ -948,6 +972,7 @@ impl KafkaClient {
                 tokio::task::spawn_blocking(move || {
                     build_producer(
                         &config,
+                        pid,
                         #[cfg(feature = "kafka-msk-iam")]
                         msk_context,
                     )
@@ -958,6 +983,27 @@ impl KafkaClient {
             })
             .await?;
         Ok(ProducerLease::new(Arc::clone(producer)))
+    }
+
+    /// Builds the producer the first publish would build, and waits until
+    /// the broker has assigned it a producer id. A producer a publish built
+    /// has paid that cost already, so it returns at once. Unbounded: the
+    /// caller bounds it.
+    pub(super) async fn warm_up(&self) -> Result<()> {
+        let producer = self
+            .producer_built_with(Some(Arc::new(PidWatch::new())))
+            .await?;
+        let Some(pid) = &producer.pid else {
+            return Ok(());
+        };
+        pid.settled().await?;
+        let Some((code, reason)) = producer.fatal_error() else {
+            return Ok(());
+        };
+        self.discard_if_fatal(&producer.producer);
+        Err(ShoveError::Connection(format!(
+            "Kafka warm-up failed: the producer was marked fatal, {code}: {reason}"
+        )))
     }
 
     /// Drops `producer` from the client when librdkafka marked it fatal, so

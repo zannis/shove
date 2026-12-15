@@ -1,14 +1,18 @@
 //! Public `Publisher<B>` wrapper.
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::backend::{Backend, PublisherImpl};
 #[cfg(doc)]
 use crate::batch::BatchFailure;
-use crate::error::Result;
+use crate::error::{Result, ShoveError};
 use crate::metrics;
 use crate::topic::Topic;
+
+/// Default deadline for [`Publisher::warm_up`]. Override via
+/// [`Publisher::warm_up_with_timeout`].
+pub const DEFAULT_WARM_UP_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct Publisher<B: Backend> {
     pub(crate) inner: B::PublisherImpl,
@@ -17,6 +21,36 @@ pub struct Publisher<B: Backend> {
 impl<B: Backend> Publisher<B> {
     pub(crate) fn new(inner: B::PublisherImpl) -> Self {
         Self { inner }
+    }
+
+    /// Do now the setup the first publish would otherwise pay for, so it
+    /// does not stall live traffic. Call it at startup, before the process
+    /// reports ready. Calling it again, or never, is fine: the first publish
+    /// does whatever setup is left.
+    ///
+    /// On Kafka this builds the client's producer, which the first publish
+    /// builds otherwise, and waits until the broker assigns it a producer
+    /// id. Against a local broker a cold first publish took about 500 ms
+    /// waiting for that id, and the first publish after a warm-up about
+    /// 7 ms. librdkafka reports the id only in its statistics, so a producer
+    /// this builds emits them every 100 ms for its whole life; a producer a
+    /// publish built emits none, and then this returns at once. On Redis it
+    /// dials the publisher's connection. Every other backend's publisher is
+    /// ready once built, and this returns at once.
+    ///
+    /// Bounded by [`DEFAULT_WARM_UP_TIMEOUT`]; past it, or when the broker
+    /// cannot be reached, it returns [`ShoveError::Connection`].
+    pub async fn warm_up(&self) -> Result<()> {
+        self.warm_up_with_timeout(DEFAULT_WARM_UP_TIMEOUT).await
+    }
+
+    /// Same as [`warm_up`](Self::warm_up), with a caller-supplied deadline.
+    pub async fn warm_up_with_timeout(&self, timeout: Duration) -> Result<()> {
+        tokio::time::timeout(timeout, self.inner.warm_up())
+            .await
+            .map_err(|_| {
+                ShoveError::Connection(format!("publisher warm-up timed out after {timeout:?}"))
+            })?
     }
 
     pub async fn publish<T: Topic>(&self, msg: &T::Message) -> Result<()> {

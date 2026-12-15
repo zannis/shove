@@ -41,3 +41,18 @@ async fn ping_returns_connection_error_after_close() {
         "expected ShoveError::Connection, got {err:?}"
     );
 }
+
+#[tokio::test]
+async fn publisher_warm_up_is_an_immediate_no_op() {
+    let broker = Broker::<InMemory>::new(InMemoryConfig::default())
+        .await
+        .unwrap();
+    let publisher = broker.publisher().await.unwrap();
+    let start = std::time::Instant::now();
+    publisher.warm_up().await.expect("warm-up succeeds");
+    publisher
+        .warm_up()
+        .await
+        .expect("a second warm-up succeeds");
+    assert!(start.elapsed() < Duration::from_millis(50));
+}
