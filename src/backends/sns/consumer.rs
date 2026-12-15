@@ -641,12 +641,14 @@ where
             let retry_count = router::get_retry_count(&msg);
 
             if budget_spent(retry_count, options.max_retries) {
-                debug!(
-                    queue_url,
-                    retry_count,
-                    max_retries = options.max_retries,
-                    "message exceeded max retries, rejecting"
-                );
+                if dlq_url.is_none() {
+                    warn!(
+                        queue_url,
+                        retry_count,
+                        max_retries = options.max_retries,
+                        "message exceeded max retries, rejecting"
+                    );
+                }
                 router::route_dead_letter(
                     sqs,
                     queue_url,
@@ -656,6 +658,10 @@ where
                     topology,
                     group.as_deref(),
                     metrics::FailReason::MaxRetriesExceeded,
+                    &format!(
+                        "retry_count {retry_count} past max_retries {}",
+                        options.max_retries
+                    ),
                 )
                 .await;
                 continue;
@@ -667,7 +673,9 @@ where
 
             // Reject oversized messages before deserialization
             if let Err(e) = options.validate_payload_message_size(body.len()) {
-                debug!(error = %e, queue_url, "rejecting oversized message");
+                if dlq_url.is_none() {
+                    warn!(error = %e, queue_url, "rejecting oversized message");
+                }
                 router::route_dead_letter(
                     sqs,
                     queue_url,
@@ -677,6 +685,7 @@ where
                     topology,
                     group.as_deref(),
                     metrics::FailReason::Oversize,
+                    &e.to_string(),
                 )
                 .await;
                 continue;
@@ -687,7 +696,9 @@ where
             ) {
                 Ok(m) => m,
                 Err(err) => {
-                    debug!(error = %err, queue_url, "failed to deserialize SQS message, rejecting");
+                    if dlq_url.is_none() {
+                        error!(error = %err, queue_url, "failed to deserialize SQS message, rejecting");
+                    }
                     router::route_dead_letter(
                         sqs,
                         queue_url,
@@ -697,6 +708,7 @@ where
                         topology,
                         group.as_deref(),
                         metrics::FailReason::Deserialize,
+                        &err.to_string(),
                     )
                     .await;
                     continue;
@@ -1013,6 +1025,7 @@ async fn route_outcome(
                             topology,
                             group,
                             metrics::FailReason::MaxRetriesExceeded,
+                            "the last permitted run returned Retry",
                         )
                         .await
                     }
@@ -1046,6 +1059,7 @@ async fn route_outcome(
                     topology,
                     group,
                     reason,
+                    "the handler rejected the message",
                 )
                 .await
             }
@@ -2985,7 +2999,9 @@ where
             // "Pre-handler drops" section for why this does not park until
             // the flush the way the parking backends do.
             if let Err(e) = validate_message_size(body.len(), max_message_size) {
-                debug!(error = %e, queue_url, "rejecting oversized message (pre-handler drop)");
+                if dlq_url.is_none() {
+                    warn!(error = %e, queue_url, "rejecting oversized message (pre-handler drop)");
+                }
                 router::route_dead_letter(
                     sqs,
                     queue_url,
@@ -2995,6 +3011,7 @@ where
                     topology,
                     group.as_deref(),
                     metrics::FailReason::Oversize,
+                    &e.to_string(),
                 )
                 .await;
                 continue;
@@ -3005,7 +3022,9 @@ where
             ) {
                 Ok(m) => m,
                 Err(err) => {
-                    debug!(error = %err, queue_url, "failed to deserialize SQS message, rejecting (pre-handler drop)");
+                    if dlq_url.is_none() {
+                        error!(error = %err, queue_url, "failed to deserialize SQS message, rejecting (pre-handler drop)");
+                    }
                     router::route_dead_letter(
                         sqs,
                         queue_url,
@@ -3015,6 +3034,7 @@ where
                         topology,
                         group.as_deref(),
                         metrics::FailReason::Deserialize,
+                        &err.to_string(),
                     )
                     .await;
                     continue;

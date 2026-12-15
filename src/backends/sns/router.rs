@@ -633,6 +633,7 @@ pub(crate) async fn route_dead_letter(
     topology: &QueueTopology,
     group: Option<&str>,
     reason: metrics::FailReason,
+    cause: &str,
 ) {
     let Some(dlq_url) = dlq_url else {
         return route_reject(sqs, queue_url, receipt_handle, topology, group, reason).await;
@@ -646,6 +647,7 @@ pub(crate) async fn route_dead_letter(
         topology,
         group,
         reason,
+        cause,
     )
     .await;
     if !sent {
@@ -655,7 +657,8 @@ pub(crate) async fn route_dead_letter(
 
 /// Sends the message to the DLQ with its body and message attributes, then
 /// deletes it from `queue_url`. Only a send the DLQ accepted counts
-/// `messages_failed_total`, once, under `reason`, and logs one `WARN`.
+/// `messages_failed_total`, once, under `reason`, and logs one `WARN` carrying
+/// `cause`, the detail a caller would otherwise log itself.
 /// Returns whether the DLQ accepted it; on a refusal nothing is deleted, the
 /// failure is logged and counted as a `publish` backend error, and releasing
 /// the message is the caller's choice.
@@ -674,6 +677,7 @@ pub(crate) async fn dead_letter(
     topology: &QueueTopology,
     group: Option<&str>,
     reason: metrics::FailReason,
+    cause: &str,
 ) -> bool {
     if let Err(e) = sqs
         .send_message()
@@ -688,6 +692,7 @@ pub(crate) async fn dead_letter(
             dlq_url,
             error = %e,
             reason = reason.as_label(),
+            cause,
             "failed to send message to the DLQ"
         );
         record_backend_error(BackendLabel::SnsSqs, BackendErrorKind::Publish);
@@ -699,6 +704,7 @@ pub(crate) async fn dead_letter(
         dlq_url,
         message_id = message.message_id().unwrap_or_default(),
         reason = reason.as_label(),
+        cause,
         "message dead-lettered"
     );
     if !route_ack(sqs, queue_url, receipt_handle).await {

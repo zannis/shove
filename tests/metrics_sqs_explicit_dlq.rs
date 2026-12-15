@@ -24,6 +24,8 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use tracing::Level;
+use tracing::subscriber::set_global_default;
 
 use shove::broker::Broker;
 use shove::consumer::ConsumerOptions;
@@ -222,6 +224,39 @@ fn counter(snapshot: &Snapshot, name: &str, labels: &[(&str, &str)]) -> u64 {
             other => panic!("{name} is not a counter: {other:?}"),
         })
         .sum()
+}
+
+/// Captures every WARN-or-worse log line; once per test process.
+fn capture_logs() -> Arc<Mutex<Vec<u8>>> {
+    #[derive(Clone)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let sink = Sink(buf.clone());
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(Level::WARN)
+        .with_writer(move || sink.clone())
+        .finish();
+    set_global_default(subscriber).expect("install log capture");
+    buf
+}
+
+/// The captured lines that mention `needle`.
+fn lines_with(logs: &Mutex<Vec<u8>>, needle: &str) -> Vec<String> {
+    String::from_utf8_lossy(&logs.lock().expect("lock"))
+        .lines()
+        .filter(|l| l.contains(needle))
+        .map(str::to_string)
+        .collect()
 }
 
 async fn wait_until(mut done: impl FnMut() -> bool) -> bool {
@@ -459,6 +494,7 @@ define_topic!(
 
 #[tokio::test]
 async fn an_undecodable_message_is_dead_lettered_intact() {
+    let logs = capture_logs();
     let f = Fixture::start().await;
     f.declare::<PoisonTopic>().await;
     let url = f.url("sqs-xdlq-poison").await;
@@ -494,6 +530,16 @@ async fn an_undecodable_message_is_dead_lettered_intact() {
             .and_then(|v| v.string_value()),
         Some("v")
     );
+    let lines = lines_with(&logs, "/sqs-xdlq-poison\"");
+    assert_eq!(lines.len(), 1, "one WARN for the dead letter: {lines:?}");
+    assert!(
+        lines[0].contains("WARN") && lines[0].contains("dead-lettered"),
+        "{lines:?}"
+    );
+    assert!(
+        lines[0].contains("expected"),
+        "the WARN carries the decode error: {lines:?}"
+    );
     assert_eq!(handler.runs(), 0);
     assert_eq!(
         counter(
@@ -504,6 +550,45 @@ async fn an_undecodable_message_is_dead_lettered_intact() {
         1
     );
     assert_eq!(f.depth(&url).await, 0);
+}
+
+define_topic!(
+    PoisonNoDlqTopic,
+    Msg,
+    TopologyBuilder::new("sqs-xdlq-poison-none").build()
+);
+
+#[tokio::test]
+async fn without_a_dlq_an_undecodable_message_keeps_its_error_line() {
+    let logs = capture_logs();
+    let f = Fixture::start().await;
+    f.declare::<PoisonNoDlqTopic>().await;
+    let url = f.url("sqs-xdlq-poison-none").await;
+    f.sqs
+        .send_message()
+        .queue_url(&url)
+        .message_body("not json")
+        .send()
+        .await
+        .expect("send");
+
+    let handler = Fixed::new(Outcome::Ack);
+    let (shutdown, handle) = run_consumer::<PoisonNoDlqTopic, _>(&f, handler.clone(), 3);
+    assert!(wait_until(|| !lines_with(&logs, "no DLQ configured").is_empty()).await);
+    shutdown.cancel();
+    handle.await.expect("consumer task").ok();
+
+    let lines = lines_with(&logs, "/sqs-xdlq-poison-none\"");
+    assert!(
+        lines.iter().any(|l| l.contains("ERROR")
+            && l.contains("failed to deserialize")
+            && l.contains("expected")),
+        "the decode error keeps its ERROR line: {lines:?}"
+    );
+    assert!(
+        lines.iter().all(|l| !l.contains("dead-lettered")),
+        "{lines:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
