@@ -5,6 +5,7 @@ use std::pin::pin;
 use std::task::Poll;
 use std::time::Duration;
 
+use tokio::time::Instant;
 use tokio::time::error::Elapsed;
 
 /// [`tokio::time::timeout`], with the timer armed only if `fut` is still
@@ -13,13 +14,17 @@ use tokio::time::error::Elapsed;
 /// Arming a timer clones the runtime handle, one reference count shared by
 /// every task in the process. A handler that finishes without waiting would
 /// pay that contended write, and its release, for a timer that never fires.
-/// The limit counts from the first poll that returns pending, so a call is
-/// given at most one extra poll before its timer starts.
+/// The deadline is still taken when the call starts, so work done before the
+/// first wait counts against the limit.
 pub(crate) async fn timeout_lazy<F: Future>(limit: Duration, fut: F) -> Result<F::Output, Elapsed> {
+    let deadline = Instant::now().checked_add(limit);
     let mut fut = pin!(fut);
     match poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await {
         Poll::Ready(out) => Ok(out),
-        Poll::Pending => tokio::time::timeout(limit, fut).await,
+        Poll::Pending => match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, fut).await,
+            None => Ok(fut.await),
+        },
     }
 }
 
@@ -51,6 +56,18 @@ mod tests {
         let res = timeout_lazy(Duration::from_secs(5), std::future::pending::<()>()).await;
         assert!(res.is_err(), "a pending call must time out");
         assert_eq!(started.elapsed(), Duration::from_secs(5));
+    }
+
+    /// Work done before the call first waits counts against the limit: the
+    /// deadline is set when the call starts, not when it first waits.
+    #[tokio::test]
+    async fn work_before_the_first_wait_counts_against_the_limit() {
+        let res = timeout_lazy(Duration::from_millis(100), async {
+            std::thread::sleep(Duration::from_millis(80));
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        })
+        .await;
+        assert!(res.is_err(), "160 ms of work must not fit a 100 ms limit");
     }
 
     #[tokio::test(start_paused = true)]
