@@ -51,14 +51,18 @@
 //! [`BroadcastImpl`]: crate::backend::BroadcastImpl
 //! [`RedisConfig::with_broadcast_max_len`]: super::client::RedisConfig::with_broadcast_max_len
 
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+
+use futures_util::FutureExt;
 
 use tokio::sync::Mutex as TokioMutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::backend::ConsumerOptionsInner;
 use crate::backend::broadcast::{BROADCAST_DEFER_DELAY, BroadcastAction, settle_broadcast_outcome};
+use crate::backend::handler_guard::{panic_message, timeout_lazy};
 use crate::error::{Result, ShoveError};
 use crate::handler::MessageHandler;
 use crate::metadata::MessageMetadata;
@@ -312,15 +316,8 @@ async fn handle_entry<T, H>(
         };
 
         options.processing.store(true, Ordering::Release);
-        let outcome = invoke_broadcast_handler::<T, H>(
-            handler.clone(),
-            ctx.clone(),
-            msg,
-            meta,
-            options,
-            topic,
-        )
-        .await;
+        let outcome =
+            invoke_broadcast_handler::<T, H>(handler, ctx, msg, meta, options, topic).await;
         options.processing.store(false, Ordering::Release);
 
         match settle_broadcast_outcome(&outcome, topic, options.consumer_group.as_deref()) {
@@ -343,8 +340,8 @@ async fn handle_entry<T, H>(
 /// the inflight/consumed/duration metrics stay identical to the
 /// competing-consumer path.
 async fn invoke_broadcast_handler<T, H>(
-    handler: Arc<H>,
-    ctx: Arc<H::Context>,
+    handler: &H,
+    ctx: &H::Context,
     msg: T::Message,
     meta: MessageMetadata,
     options: &ConsumerOptionsInner,
@@ -354,48 +351,122 @@ where
     T: Topic,
     H: MessageHandler<T>,
 {
-    let _inflight = metrics::InflightGuard::new(topic.clone(), options.consumer_group.clone());
+    let group = options.consumer_group.as_deref();
+    let _inflight = metrics::InflightGuard::from_refs(topic, group);
     let start = std::time::Instant::now();
-    let mut join = tokio::spawn(async move { handler.handle(msg, meta, ctx.as_ref()).await });
+    // Each delivery is awaited before the next, so the handler runs on this
+    // task: a task of its own would only add a spawn and a cross-thread wake.
+    let call = AssertUnwindSafe(handler.handle(msg, meta, ctx)).catch_unwind();
 
-    let outcome = match options.handler_timeout {
-        Some(duration) => match tokio::time::timeout(duration, &mut join).await {
-            Ok(Ok(o)) => o,
-            Ok(Err(e)) => {
-                tracing::warn!(error = %e, "broadcast handler panicked");
-                Outcome::Retry
-            }
+    let caught = match options.handler_timeout {
+        Some(duration) => match timeout_lazy(duration, call).await {
+            Ok(caught) => caught,
             Err(_) => {
-                join.abort();
                 let resolved = handler_timeout_outcome(options.handler_timeout_outcome.clone());
                 tracing::warn!(
                     outcome = ?resolved,
                     "broadcast handler timed out after {duration:?}"
                 );
-                metrics::record_failed(
-                    topic,
-                    options.consumer_group.as_deref(),
-                    metrics::FailReason::Timeout,
-                );
-                resolved
+                metrics::record_failed(topic, group, metrics::FailReason::Timeout);
+                Ok(resolved)
             }
         },
-        None => match join.await {
-            Ok(o) => o,
-            Err(e) => {
-                tracing::warn!(error = %e, "broadcast handler panicked");
-                Outcome::Retry
-            }
-        },
+        None => call.await,
     };
+    let outcome = caught.unwrap_or_else(|payload| {
+        let panic = panic_message(payload.as_ref());
+        tracing::warn!(%panic, "broadcast handler panicked");
+        Outcome::Retry
+    });
 
     let elapsed = start.elapsed().as_secs_f64();
-    metrics::record_consumed(topic, options.consumer_group.as_deref(), &outcome);
-    metrics::record_processing_duration(
-        topic,
-        options.consumer_group.as_deref(),
-        &outcome,
-        elapsed,
-    );
+    metrics::record_consumed(topic, group, &outcome);
+    metrics::record_processing_duration(topic, group, &outcome, elapsed);
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tokio_util::sync::CancellationToken;
+
+    use super::invoke_broadcast_handler;
+    use crate::backend::ConsumerOptionsInner;
+    use crate::codec::RawBytesCodec;
+    use crate::define_topic;
+    use crate::handler::MessageHandler;
+    use crate::metadata::MessageMetadata;
+    use crate::outcome::Outcome;
+    use crate::topology::TopologyBuilder;
+
+    define_topic!(
+        BroadcastProbe,
+        Vec<u8>,
+        TopologyBuilder::new("broadcast-probe").broadcast().build(),
+        codec = RawBytesCodec
+    );
+
+    /// Records the task each delivery ran on.
+    struct TaskRecordingHandler {
+        seen: Arc<std::sync::Mutex<Vec<Option<tokio::task::Id>>>>,
+    }
+
+    impl MessageHandler<BroadcastProbe> for TaskRecordingHandler {
+        type Context = ();
+        async fn handle(&self, _: Vec<u8>, _: MessageMetadata, _: &()) -> Outcome {
+            if let Ok(mut seen) = self.seen.lock() {
+                seen.push(tokio::task::try_id());
+            }
+            Outcome::Ack
+        }
+    }
+
+    fn meta() -> MessageMetadata {
+        MessageMetadata {
+            retry_count: 0,
+            delivery_id: "1-0".into(),
+            redelivered: false,
+            delivery_count: None,
+            partition: None,
+            offset: None,
+            timestamp_ms: None,
+            headers: Arc::default(),
+        }
+    }
+
+    /// A broadcast delivery is awaited before the next one, so its handler
+    /// runs on the subscription's own task rather than a task of its own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_broadcast_handler_runs_on_the_calling_task() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut options = ConsumerOptionsInner::defaults_with_shutdown(CancellationToken::new());
+        options.handler_timeout = Some(Duration::from_secs(1));
+        let topic: Arc<str> = Arc::from("broadcast-probe");
+        let call = tokio::spawn({
+            let seen = Arc::clone(&seen);
+            async move {
+                invoke_broadcast_handler::<BroadcastProbe, _>(
+                    &TaskRecordingHandler { seen },
+                    &(),
+                    b"m".to_vec(),
+                    meta(),
+                    &options,
+                    &topic,
+                )
+                .await
+            }
+        });
+        let caller = call.id();
+        let outcome = call.await.expect("join");
+
+        assert!(matches!(outcome, Outcome::Ack), "outcome: {outcome:?}");
+        let seen = seen.lock().expect("seen").clone();
+        assert_eq!(
+            seen,
+            vec![Some(caller)],
+            "the handler must run on the caller's task"
+        );
+    }
 }
