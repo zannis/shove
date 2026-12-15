@@ -391,15 +391,16 @@ which replaces the tier's per-consumer count in the same unit; every other
 backend runs the tier's count. The row records the corpus it ran in
 `messages`.
 
-The 0.18.0 document has gaps a reader comparing versions should know about,
-each explained on the performance page's "What the 0.18.0 document does not
-show":
+**Kafka is not in the 0.18.0 document.** shove's Kafka client builds its
+producer at the first publish, so a measured cell pays that one-off setup
+inside its own window, which skews the short publish cells and the ladder's
+p99. The harness is getting a producer warm-up, and Kafka will be re-measured
+with it in 0.18.1.
 
-- Kafka `publish_batch` reads about 8 600 msg/s at 64 B and 1 KiB against
-  62 618 and 52 629 on 0.14.0. Each cell is 5 000 messages in about 0.6 s, and
-  the producer shove builds at the first publish pays its one-off setup inside
-  that window (p50 13 ms, p99 523-536 ms). It is a per-cell cold-start cost,
-  not steady-state publish throughput.
+The 0.18.0 document has other gaps a reader comparing versions should know
+about, each explained on the performance page's "What the 0.18.0 document does
+not show":
+
 - NATS JetStream failed `consume_batch` at 64 KiB with four and eight
   consumers on the 25 000 msg/s rung, and `broadcast` at 64 KiB with eight
   consumers, all on the producer's publish-ack timeout.
@@ -487,7 +488,7 @@ previously drained in 0.95 s clears the floor with the rest: the leg has no
 As with the SQS deviation it is recorded on the rows, not only here: every
 drain row carries `drain.corpus`, and where a slice's backends disagree the
 charts name them — today "corpus differs by backend: inmemory 524k / 6.0M;
-kafka, nats, rabbitmq, redis 49k / 3.1M / 6.0M; sqs 49k / 60k" — rather than
+nats, rabbitmq, redis 49k / 3.1M / 6.0M; sqs 49k / 60k" — rather than
 listing sizes unattributed.
 
 One thing it does **not** fix, so the rerun is not read as fixing it: two cells
@@ -565,7 +566,7 @@ a document whose version is not the one this harness writes, and the harness
 raises the same refusal before the sweep rather than after hours of broker
 time. Bump the committed document past 7 to retract two cells and every later
 single-backend refresh of it is refused: the only way to refresh one backend
-would be to re-measure all seven. Withholding by placement needs no version at
+would be to re-measure every backend. Withholding by placement needs no version at
 all.
 
 #### `document_contract`: the contract these bytes conform to, versioned in the file
@@ -833,8 +834,7 @@ check before trusting a document:
   on every other 1c `consume_batch` drain cell in the document, which hold
   flat or fall from one to two consumers the way contention makes them. The
   1.11x is in-process at 64 B, whose 2c row is `setup_bound` rather than
-  `framework`; Kafka at 64 KiB is `setup_bound` at both counts and reads
-  0.80x; every other cell is at most 0.91x.
+  `framework`; every other cell is at most 0.91x.
 
 ## Related benchmarks
 

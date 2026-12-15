@@ -3116,8 +3116,8 @@ fn a_v7_field_contract_reader_clears_the_version_gate_and_then_keeps_no_row_at_a
     // Both directions are asserted, because only the pair is discriminating.
     // The refusal alone could come from unrelated shape drift; the control
     // fills in exactly those six nulls, touches nothing else, and shows the
-    // same reader then takes the entire document — every row of all seven
-    // backends. Nullability is therefore the whole of what such a reader
+    // same reader then takes the entire document — every row of every
+    // backend. Nullability is therefore the whole of what such a reader
     // cannot take from this file.
     //
     // Expires with the deviation, like the two tests above it: a re-measure

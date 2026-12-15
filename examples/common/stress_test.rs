@@ -11186,7 +11186,14 @@ mod tests {
             None,
             "the sweep's fast-fail refuses the committed document"
         );
-        assert_eq!(doc.runs.len(), 7, "the document publishes seven backends");
+        assert_eq!(
+            doc.runs
+                .iter()
+                .map(|r| r.backend.as_str())
+                .collect::<Vec<_>>(),
+            ["inmemory", "nats", "nats-core", "rabbitmq", "redis", "sqs"],
+            "the document publishes these six backends; Kafka returns with its re-measure"
+        );
         for run in &doc.runs {
             validate_run(run).unwrap_or_else(|e| {
                 panic!(
