@@ -793,6 +793,66 @@ async fn without_a_dlq_an_undecodable_message_keeps_its_error_line() {
     );
 }
 
+define_topic!(
+    PoisonLateDlqTopic,
+    Msg,
+    TopologyBuilder::new("sqs-xdlq-poison-late").dlq().build()
+);
+
+#[tokio::test]
+async fn a_poison_message_keeps_its_cause_when_its_dead_letter_is_retried() {
+    let logs = capture_logs();
+    let f = Fixture::start().await;
+    f.declare::<PoisonLateDlqTopic>().await;
+    let dlq = f.url("sqs-xdlq-poison-late-dlq").await;
+    f.sqs
+        .delete_queue()
+        .queue_url(&dlq)
+        .send()
+        .await
+        .expect("delete DLQ");
+    let url = f.url("sqs-xdlq-poison-late").await;
+    f.sqs
+        .send_message()
+        .queue_url(&url)
+        .message_body("not json")
+        .send()
+        .await
+        .expect("send");
+
+    let handler = Fixed::new(Outcome::Ack);
+    let (shutdown, handle) = run_consumer::<PoisonLateDlqTopic, _>(&f, handler.clone(), 0);
+    assert!(
+        wait_until(|| !lines_with(&logs, "failed to send message to the DLQ").is_empty()).await
+    );
+    f.sqs
+        .create_queue()
+        .queue_name("sqs-xdlq-poison-late-dlq")
+        .send()
+        .await
+        .expect("recreate DLQ");
+    let dead = f.drain(&dlq, 1).await;
+    shutdown.cancel();
+    handle.await.expect("consumer task").ok();
+    let snap = f.snapshot();
+
+    assert_eq!(dead.len(), 1, "the retried dead letter should land");
+    let failed = |reason| {
+        counter(
+            &snap,
+            FAILED,
+            &[("topic", "sqs-xdlq-poison-late"), ("reason", reason)],
+        )
+    };
+    assert_eq!(failed("deserialize"), 1);
+    assert_eq!(failed("max_retries_exceeded"), 0);
+    let lines = lines_with(&logs, "message dead-lettered");
+    assert!(
+        lines.len() == 1 && lines[0].contains("expected"),
+        "{lines:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The DLQ send fails
 // ---------------------------------------------------------------------------

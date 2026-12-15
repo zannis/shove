@@ -639,29 +639,22 @@ where
 
             let receipt_handle = msg.receipt_handle().unwrap_or_default().to_string();
             let retry_count = router::get_retry_count(&msg);
+            let spent = budget_spent(retry_count, options.max_retries);
 
-            if budget_spent(retry_count, options.max_retries) {
-                if dlq_url.is_none() {
-                    warn!(
-                        queue_url,
-                        retry_count,
-                        max_retries = options.max_retries,
-                        "message exceeded max retries, rejecting"
-                    );
-                }
-                router::route_dead_letter(
+            if spent && dlq_url.is_none() {
+                warn!(
+                    queue_url,
+                    retry_count,
+                    max_retries = options.max_retries,
+                    "message exceeded max retries, rejecting"
+                );
+                router::route_reject(
                     sqs,
                     queue_url,
-                    dlq_url,
                     &receipt_handle,
-                    &msg,
                     topology,
                     group.as_deref(),
                     metrics::FailReason::MaxRetriesExceeded,
-                    &format!(
-                        "retry_count {retry_count} past max_retries {}",
-                        options.max_retries
-                    ),
                 )
                 .await;
                 continue;
@@ -669,7 +662,10 @@ where
 
             let body = extract_payload(msg.body().unwrap_or_default());
 
-            metrics::record_message_size(&topic, group.as_deref(), body.len());
+            // A spent message back for its dead letter was sized on its first receive.
+            if !spent {
+                metrics::record_message_size(&topic, group.as_deref(), body.len());
+            }
 
             // Reject oversized messages before deserialization
             if let Err(e) = options.validate_payload_message_size(body.len()) {
@@ -714,6 +710,25 @@ where
                     continue;
                 }
             };
+
+            if spent {
+                router::route_dead_letter(
+                    sqs,
+                    queue_url,
+                    dlq_url,
+                    &receipt_handle,
+                    &msg,
+                    topology,
+                    group.as_deref(),
+                    metrics::FailReason::MaxRetriesExceeded,
+                    &format!(
+                        "retry_count {retry_count} past max_retries {}",
+                        options.max_retries
+                    ),
+                )
+                .await;
+                continue;
+            }
 
             let metadata = extract_metadata(&msg, retry_count);
             debug!(
