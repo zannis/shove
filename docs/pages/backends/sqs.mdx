@@ -106,7 +106,19 @@ On a standard queue each handler's outcome is settled as soon as that handler co
 
 `max_retries = N` allows one initial attempt plus N retries on every SQS consumer, standard, sequenced or in a consumer group: a message that always returns `Retry` reaches the handler N + 1 times, and its last `Retry` dead-letters it. Every other backend applies the same rule. On a standard queue the count is the `x-retry-count` attribute a retry re-sends the message with, or `ApproximateReceiveCount - 1` for a message never retried, and a `Defer` re-sends it with the count unchanged. On a sequenced queue the count is `ApproximateReceiveCount - 1`, and a `Defer` waits like a `Retry` and spends budget.
 
-shove never publishes to a DLQ on this backend. A dead-lettered message stays on the queue, is turned away before the handler on every later receive, and is moved to the DLQ by the queue's redrive policy (`maxReceiveCount`, 10 on the queues `declare` creates). A sequenced message is received once per run, so that policy also caps its runs: with `maxReceiveCount = 10` it runs at most 10 times, and a `max_retries` above 9 adds no runs.
+### Dead-lettering
+
+On a standard queue whose topology declares a DLQ, shove dead-letters a message itself the moment it is rejected: a handler `Reject`, a spent retry budget, or an oversized or undecodable message. It sends the message to the DLQ with its body and message attributes, then deletes it from the queue. `shove_messages_failed_total` counts it once, under the reason that dead-lettered it, and one `WARN` line is logged. A batch consumer's `Reject` does the same with `SendMessageBatch` and `DeleteMessageBatch`.
+
+- **The DLQ refuses the message:** nothing is deleted. The message is made visible again and received again, the failure is logged and counted in `shove_backend_errors_total{backend="sns_sqs",kind="publish"}`, and `shove_messages_failed_total` does not move. A message whose retry count is already past `max_retries` when it arrives is dead-lettered before the handler.
+- **The delete fails after the DLQ accepted the message:** the message returns once its visibility timeout lapses and can reach the DLQ a second time. This is the at-least-once property a `Retry` already has, since a retry is a delete plus re-send too. The failure is counted in `shove_backend_errors_total{backend="sns_sqs",kind="ack"}`.
+
+Two queues keep the queue's redrive policy (`maxReceiveCount`, 10 on the queues `declare` creates) as their only way to the DLQ:
+
+- **Sequenced (FIFO) queues.** Their retry count and ordering depend on the receive count, so a dead-lettered message stays on the queue, is turned away before the handler on every later receive, and is moved to the DLQ by redrive. A sequenced message is received once per run, so the policy also caps its runs: with `maxReceiveCount = 10` it runs at most 10 times, and a `max_retries` above 9 adds no runs.
+- **Standard queues with no DLQ.** A rejected message is made visible again and cycles until the queue's retention period expires, with a `WARN` naming the missing DLQ on every receive.
+
+Versions before 0.18.1 dead-lettered standard-queue messages through redrive as well. A rejected message was received 10 times before it reached the DLQ, and `shove_messages_failed_total` counted it about 10 times.
 
 Versions before 0.18.0 dead-lettered a message that arrived with a retry count at `max_retries` before calling the handler, so it ran N times, and with `max_retries = 0` it never ran. Lower `max_retries` by one to keep the old number of attempts. A batch consumer has no per-message budget.
 
@@ -126,7 +138,7 @@ let options = BatchConsumerOptions::<Sqs>::new().with_max_batch_size(10);
 
 Batching on SQS therefore amortises a sink's per-flush cost (one DB transaction, one HTTP request) over **at most 10** messages — a fraction of what other backends' defaults allow.
 
-Whole-batch `Retry`/`Defer` redelivers by resetting every buffered message's visibility timeout to the shared escalating backoff's next delay, rather than deleting and re-sending — topology `hold_queues` do not apply to batch redelivery. `Reject` resets visibility to 0 immediately and relies entirely on the queue's AWS-side redrive policy (`maxReceiveCount`) to move the batch to a DLQ; shove never publishes to a DLQ itself on this backend, so until redrive fires, the handler will keep re-seeing the same rejected batch on the next flush.
+Whole-batch `Retry`/`Defer` redelivers by resetting every buffered message's visibility timeout to the shared escalating backoff's next delay, rather than deleting and re-sending — topology `hold_queues` do not apply to batch redelivery. `Reject` dead-letters the whole batch, as described under [Dead-lettering](#dead-lettering), and the next batch is received right away. A message the DLQ refuses goes back on the queue, and so does the whole batch on a topic with no DLQ: the handler sees it again on a later flush, and the consumer paces those re-receives with the shared escalating backoff, from 1s up to 30s.
 
 While a batch accumulates and while its handler runs, shove keeps the batch's messages hidden (see [Held messages](#held-messages)), so `max_batch_age` and the batch handler's run time are not limited by the queue's `VisibilityTimeout`, up to SQS's 12-hour visibility cap.
 
@@ -157,7 +169,7 @@ A sequenced or batch consumer fails to start when it cannot read the queue's att
 - **FIFO 300 msg/s default cap.** High-throughput sequenced topics may require quota increases via the AWS console. Standard (non-FIFO) SQS queues have no ordering guarantee and much higher throughput limits.
 - **LocalStack endpoint is for local dev only.** The `SnsConfig::endpoint_url` field should be omitted in production; it exists solely to redirect traffic to a local emulator.
 - **Region matters.** SQS queues are regional. Cross-region fan-out requires explicit SNS topic ARN configuration — shove does not automatically route across regions.
-- **IAM permissions required:** `sns:CreateTopic`, `sns:Subscribe`, `sns:Publish`, `sqs:CreateQueue`, `sqs:ReceiveMessage`, `sqs:DeleteMessage`, `sqs:ChangeMessageVisibility`, `sqs:GetQueueAttributes`, and `sqs:SetQueueAttributes` at minimum.
+- **IAM permissions required:** `sns:CreateTopic`, `sns:Subscribe`, `sns:Publish`, `sqs:CreateQueue`, `sqs:ReceiveMessage`, `sqs:SendMessage`, `sqs:DeleteMessage`, `sqs:ChangeMessageVisibility`, `sqs:GetQueueAttributes`, and `sqs:SetQueueAttributes` at minimum. A consumer needs `sqs:SendMessage` on its queue, where `Retry` and `Defer` re-send a message, and on the topic's DLQ, where it dead-letters one. `SendMessage` and `DeleteMessage` also cover their batch forms.
 
 ## Examples
 

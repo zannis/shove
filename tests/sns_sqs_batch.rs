@@ -7,8 +7,10 @@
 //! `BatchConsumerOptions<Sqs>` — the same public entry point every other
 //! backend's batch tests use (see `tests/inmemory_batch.rs`), over SQS's own
 //! mechanics: a poll-shaped `ReceiveMessage` loop, `DeleteMessageBatch` for
-//! `Ack`, and `ChangeMessageVisibilityBatch` for `Retry`/`Defer`/`Reject`,
-//! instead of a `VecDeque` or partition offsets. See
+//! `Ack`, `ChangeMessageVisibilityBatch` for `Retry`/`Defer`, and for a
+//! `Reject` either `SendMessageBatch` to the DLQ plus `DeleteMessageBatch` or,
+//! with no DLQ, `ChangeMessageVisibilityBatch`, instead of a `VecDeque` or
+//! partition offsets. See
 //! `src/backends/sns/consumer.rs`'s "Batch consumption" module doc for the
 //! full contract this pins (the 10-message cap, the visibility-timing bound,
 //! the `Redeliver`/`DeadLetter` pacing asymmetry).
@@ -232,14 +234,12 @@ define_topic!(
 define_topic!(
     RejectMechanicsTopic,
     BatchMessage,
-    TopologyBuilder::new("sqs-batch-reject-mech").dlq().build()
+    TopologyBuilder::new("sqs-batch-reject-mech").build()
 );
 define_topic!(
     RejectRedriveTopic,
     BatchMessage,
-    TopologyBuilder::new("sqs-batch-reject-redrive")
-        .dlq()
-        .build()
+    TopologyBuilder::new("sqs-batch-reject-redrive").build()
 );
 define_topic!(
     PanicTopic,
@@ -693,11 +693,11 @@ async fn defer_redelivers_like_retry() {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Reject — mechanics only (fast)
+// 6. Reject with no DLQ — mechanics only (fast)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn reject_mechanics_leave_messages_on_the_queue() {
+async fn reject_without_a_dlq_leaves_messages_on_the_queue() {
     let broker = TestBroker::start().await;
     let setup = TestSetup::new(&broker).await;
     setup.declare::<RejectMechanicsTopic>().await;
@@ -770,14 +770,13 @@ async fn reject_mechanics_leave_messages_on_the_queue() {
 }
 
 // ---------------------------------------------------------------------------
-// 7. Reject — end-to-end redrive (SLOW: ~90-270s, generous timeout)
+// 7. Reject with no DLQ — the re-receive is paced (SLOW: ~20-50s)
 // ---------------------------------------------------------------------------
 
 /// A handler that always rejects, recording the wall-clock instant of every
 /// invocation so the test can assert the redelivery backoff actually
 /// escalates (rather than spinning at full API rate) via the growing gaps
-/// between invocations — the count itself is a vacuous assertion once redrive
-/// caps delivery at `maxReceiveCount`.
+/// between invocations.
 #[derive(Clone)]
 struct AlwaysRejectTimestamped {
     invocations: Arc<Mutex<Vec<Instant>>>,
@@ -819,7 +818,7 @@ impl BatchMessageHandler<RejectRedriveTopic> for AlwaysRejectTimestamped {
 }
 
 #[tokio::test]
-async fn reject_redrive_reaches_the_dlq_eventually() {
+async fn reject_without_a_dlq_paces_the_re_receive() {
     use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 
     let recorder = DebuggingRecorder::new();
@@ -852,49 +851,19 @@ async fn reject_redrive_reaches_the_dlq_eventually() {
         }
     });
 
-    let sqs = broker.sqs_client().await;
-    let dlq_url = sqs_queue_url(&sqs, "sqs-batch-reject-redrive-dlq").await;
-
-    // The library's default DLQ redrive policy is `maxReceiveCount = 10`
-    // (`DEFAULT_MAX_RECEIVE_COUNT`), and the un-reset backoff means ten
-    // consecutive DeadLetter flushes sleep roughly 1+2+4+8+16+30*5 ≈ 181s
-    // (90-270s with the shared backoff's ±50% jitter) before AWS redrive
-    // moves both messages to the DLQ.
-    let deadline = Instant::now() + Duration::from_secs(400);
-    let dlq_messages = loop {
-        let received = sqs
-            .receive_message()
-            .queue_url(&dlq_url)
-            .max_number_of_messages(10)
-            .wait_time_seconds(2)
-            .send()
-            .await
-            .expect("DLQ receive should succeed");
-        let messages = received.messages().to_vec();
-        if messages.len() >= 2 {
-            break messages;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "messages did not reach the DLQ within the generous redrive budget; \
-             handler invocations so far: {}",
-            handler.count()
-        );
-    };
-    assert_eq!(dlq_messages.len(), 2, "both messages should reach the DLQ");
-
+    // Six flushes sleep roughly 1+2+4+8+16 ≈ 31s in between (15-47s with the
+    // shared backoff's ±50% jitter).
+    let reached = wait_for(&handler.signal, Duration::from_secs(120), || {
+        handler.count() >= 6
+    })
+    .await;
     shutdown.cancel();
     handle.await.expect("consumer task should not panic").ok();
+    assert!(reached, "only {} reject flushes", handler.count());
 
     // Pacing proof: the gaps between invocations must grow — a flat,
     // full-API-rate spin would show ~0s gaps throughout instead.
     let gaps = handler.gaps();
-    assert!(
-        gaps.len() >= 3,
-        "expected several reject flushes before redrive, got {} gaps ({} invocations)",
-        gaps.len(),
-        handler.count()
-    );
     let first = gaps[0];
     let last = *gaps.last().unwrap();
     assert!(
@@ -922,8 +891,8 @@ async fn reject_redrive_reaches_the_dlq_eventually() {
         })
         .sum();
     assert!(
-        failed >= 2,
-        "messages_failed_total{{reason=rejected}} should be at least 2, got {failed}"
+        failed >= 12,
+        "messages_failed_total{{reason=rejected}} should count every rejected receive, got {failed}"
     );
 }
 
@@ -1096,9 +1065,8 @@ async fn handler_timeout_defaults_to_retry_redelivery() {
     handle.await.expect("consumer task should not panic").ok();
 }
 
-// Reject-mechanics-only for a timeout outcome of Reject: proves the wiring
-// reaches `BatchSettlement::DeadLetter`, without paying the full redrive
-// budget a second time (see `reject_redrive_reaches_the_dlq_eventually`).
+// A timeout outcome of Reject reaches `BatchSettlement::DeadLetter`, which
+// dead-letters the message on a topic with a DLQ.
 #[tokio::test]
 async fn handler_timeout_outcome_reject_settles_as_dead_letter() {
     let broker = TestBroker::start().await;
@@ -1135,20 +1103,31 @@ async fn handler_timeout_outcome_reject_settles_as_dead_letter() {
         .expect("consumer should exit cleanly");
 
     let sqs = broker.sqs_client().await;
-    let url = sqs_queue_url(&sqs, "sqs-batch-timeout-reject").await;
-    let peek = sqs
-        .receive_message()
-        .queue_url(&url)
-        .max_number_of_messages(10)
-        .wait_time_seconds(1)
-        .visibility_timeout(0)
-        .send()
-        .await
-        .expect("receive should succeed");
+    let peek = |name: &'static str| {
+        let sqs = sqs.clone();
+        async move {
+            let url = sqs_queue_url(&sqs, name).await;
+            sqs.receive_message()
+                .queue_url(&url)
+                .max_number_of_messages(10)
+                .wait_time_seconds(1)
+                .visibility_timeout(0)
+                .send()
+                .await
+                .expect("receive should succeed")
+                .messages()
+                .len()
+        }
+    };
     assert_eq!(
-        peek.messages().len(),
+        peek("sqs-batch-timeout-reject").await,
+        0,
+        "the message left the queue"
+    );
+    assert_eq!(
+        peek("sqs-batch-timeout-reject-dlq").await,
         1,
-        "the message should still be on the queue (rejected, not deleted)"
+        "and is in the DLQ"
     );
 }
 

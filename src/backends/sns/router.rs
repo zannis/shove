@@ -1,6 +1,7 @@
 use aws_sdk_sqs::types::{
     BatchResultErrorEntry, ChangeMessageVisibilityBatchRequestEntry,
     DeleteMessageBatchRequestEntry, Message, MessageAttributeValue, MessageSystemAttributeName,
+    SendMessageBatchRequestEntry,
 };
 use std::time::Duration;
 use tracing::{debug, error, warn};
@@ -45,12 +46,14 @@ pub(crate) async fn route_ack(
 /// Delete up to 10 messages from SQS in a single `DeleteMessageBatch` call.
 ///
 /// Using this instead of individual `DeleteMessage` calls settles a full
-/// batch in one API round-trip instead of up to ten.
+/// batch in one API round-trip instead of up to ten. Returns how many deletes
+/// failed, a failed request counting once per handle it carried.
 pub(crate) async fn route_ack_batch(
     sqs: &aws_sdk_sqs::Client,
     queue_url: &str,
     receipt_handles: Vec<String>,
-) {
+) -> usize {
+    let mut failed = 0usize;
     debug!(
         queue_url,
         batch_size = receipt_handles.len(),
@@ -80,9 +83,13 @@ pub(crate) async fn route_ack_batch(
             .send()
             .await
         {
-            Err(e) => error!(queue_url, error = %e, "failed to batch delete (ack) SQS messages"),
+            Err(e) => {
+                failed = failed.saturating_add(chunk.len());
+                error!(queue_url, error = %e, "failed to batch delete (ack) SQS messages");
+            }
             Ok(out) => {
                 for failure in out.failed() {
+                    failed = failed.saturating_add(1);
                     error!(
                         queue_url,
                         id = failure.id(),
@@ -93,6 +100,7 @@ pub(crate) async fn route_ack_batch(
             }
         }
     }
+    failed
 }
 
 /// The API's per-`ChangeMessageVisibility[Batch]` cap on `VisibilityTimeout`,
@@ -114,8 +122,8 @@ pub(crate) const SQS_MAX_VISIBILITY_TIMEOUT_SECS: i32 = 43200;
 /// `Duration::ZERO` passes through as `0` unchanged — the deliberate
 /// make-visible-now case both `route_requeue_batch` (a `ReceiveMessage`
 /// error stranding already-buffered handles — those messages did nothing
-/// wrong) and `route_reject_batch` (the terminal reject arm, which always
-/// wants visibility 0) rely on.
+/// wrong) and `route_reject_batch` (which releases a rejected batch with
+/// visibility 0) rely on.
 pub(crate) fn visibility_seconds_for_delay(delay: Duration) -> i32 {
     if delay.is_zero() {
         return 0;
@@ -296,44 +304,194 @@ pub(crate) async fn route_requeue_batch(
     change_visibility_batch(sqs, queue_url, receipt_handles, visibility_timeout).await;
 }
 
-/// Batch-wide `DeadLetter` mechanic: `record_failed` once per message (so
-/// `messages_failed_total` stays comparable to the single-message
-/// `route_reject`, which records one increment per rejected delivery) plus a
-/// single `ChangeMessageVisibilityBatch` call resetting every handle's
-/// visibility to 0 immediately, redelivering the whole batch until the
-/// queue's `maxReceiveCount` redrive moves it to a DLQ (or, with no redrive
-/// policy, until SQS's retention period expires — same as the single-message
-/// `route_reject`, which this mirrors exactly). Every reject path must name
-/// its reason; nothing here decides one on its own.
+/// Batch-wide `DeadLetter` mechanic. Returns whether every message left the
+/// queue, so the batch will not be received again.
+///
+/// With `dlq_url`, the batch is dead-lettered explicitly, as
+/// [`route_dead_letter`] does for one message: `SendMessageBatch` to the DLQ,
+/// then `DeleteMessageBatch` for the messages it accepted. A message the DLQ
+/// refused is made visible again for another try.
+///
+/// Without one, `record_failed` once per message (so `messages_failed_total`
+/// stays comparable to the single-message [`route_reject`]) plus a single
+/// `ChangeMessageVisibilityBatch` call resetting every handle's visibility to
+/// 0, which redelivers the whole batch until SQS's retention period expires.
+/// Every reject path must name its reason; nothing here decides one on its
+/// own.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn route_reject_batch(
     sqs: &aws_sdk_sqs::Client,
     queue_url: &str,
-    receipt_handles: &[String],
+    dlq_url: Option<&str>,
+    messages: &[Message],
     topology: &QueueTopology,
     group: Option<&str>,
     reason: metrics::FailReason,
-) {
-    if receipt_handles.is_empty() {
-        return;
+) -> bool {
+    if messages.is_empty() {
+        return true;
     }
-    metrics::record_failed_n(
-        topology.queue(),
-        group,
-        reason,
-        receipt_handles.len() as u64,
+    if let Some(dlq_url) = dlq_url {
+        let mut retired = true;
+        for range in dead_letter_chunks(messages) {
+            let chunk = messages.get(range).unwrap_or_default();
+            retired &=
+                dead_letter_chunk(sqs, queue_url, dlq_url, chunk, topology, group, reason).await;
+        }
+        return retired;
+    }
+    metrics::record_failed_n(topology.queue(), group, reason, messages.len() as u64);
+    warn!(
+        queue_url,
+        "rejecting batch on queue with no DLQ configured — messages will cycle until SQS retention expires"
     );
-    if topology.dlq().is_none() {
-        warn!(
-            queue_url,
-            "rejecting batch on queue with no DLQ configured — messages will cycle until SQS retention expires"
-        );
-    }
     debug!(
         queue_url,
-        batch_size = receipt_handles.len(),
+        batch_size = messages.len(),
         "rejecting batch (ChangeMessageVisibilityBatch, visibility=0)"
     );
-    change_visibility_batch(sqs, queue_url, receipt_handles, 0).await;
+    change_visibility_batch(sqs, queue_url, &receipt_handles(messages), 0).await;
+    false
+}
+
+fn receipt_handles(messages: &[Message]) -> Vec<String> {
+    messages
+        .iter()
+        .map(|m| m.receipt_handle().unwrap_or_default().to_string())
+        .collect()
+}
+
+/// The `SendMessageBatch` cap on the summed size of a call's messages, in
+/// bytes: 256 KiB, the lowest the API has had.
+const MAX_BATCH_PAYLOAD_BYTES: usize = 262_144;
+
+/// A message's size as SQS counts it against [`MAX_BATCH_PAYLOAD_BYTES`]: the
+/// body plus every attribute's name, type and value.
+fn payload_bytes(message: &Message) -> usize {
+    let attrs = message.message_attributes().into_iter().flatten();
+    attrs.fold(
+        message.body().map_or(0, str::len),
+        |total, (name, value)| {
+            let value_len = value
+                .string_value()
+                .map_or(0, str::len)
+                .saturating_add(value.binary_value().map_or(0, |b| b.as_ref().len()));
+            total
+                .saturating_add(name.len())
+                .saturating_add(value.data_type().len())
+                .saturating_add(value_len)
+        },
+    )
+}
+
+/// Splits `messages` into consecutive `SendMessageBatch` calls of at most
+/// [`MAX_BATCH_ENTRIES`] messages and [`MAX_BATCH_PAYLOAD_BYTES`] in total. A
+/// message over the byte cap on its own gets a call to itself: SQS accepted it
+/// once, so its size is within what this queue allows.
+fn dead_letter_chunks(messages: &[Message]) -> Vec<std::ops::Range<usize>> {
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    let mut bytes = 0usize;
+    for (i, message) in messages.iter().enumerate() {
+        let size = payload_bytes(message);
+        let full = i.saturating_sub(start) >= MAX_BATCH_ENTRIES
+            || bytes.saturating_add(size) > MAX_BATCH_PAYLOAD_BYTES;
+        if i > start && full {
+            chunks.push(start..i);
+            start = i;
+            bytes = 0;
+        }
+        bytes = bytes.saturating_add(size);
+    }
+    if start < messages.len() {
+        chunks.push(start..messages.len());
+    }
+    chunks
+}
+
+/// One `SendMessageBatch` to the DLQ, then one `DeleteMessageBatch` for what it
+/// accepted. Returns whether every message of `chunk` was dead-lettered.
+async fn dead_letter_chunk(
+    sqs: &aws_sdk_sqs::Client,
+    queue_url: &str,
+    dlq_url: &str,
+    chunk: &[Message],
+    topology: &QueueTopology,
+    group: Option<&str>,
+    reason: metrics::FailReason,
+) -> bool {
+    let entries: Vec<_> = chunk
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| {
+            SendMessageBatchRequestEntry::builder()
+                .id(i.to_string())
+                .message_body(m.body().unwrap_or_default())
+                .set_message_attributes(m.message_attributes().cloned())
+                .build()
+                .ok()
+        })
+        .collect();
+    let mut sent = vec![false; chunk.len()];
+    match sqs
+        .send_message_batch()
+        .queue_url(dlq_url)
+        .set_entries(Some(entries))
+        .send()
+        .await
+    {
+        Err(e) => {
+            error!(queue_url, dlq_url, error = %e, "failed to send batch to the DLQ, releasing it for another try");
+            record_backend_error(BackendLabel::SnsSqs, BackendErrorKind::Publish);
+        }
+        Ok(out) => {
+            for failure in out.failed() {
+                error!(
+                    queue_url,
+                    dlq_url,
+                    id = failure.id(),
+                    code = failure.code(),
+                    "failed to send a batch message to the DLQ, releasing it for another try"
+                );
+                record_backend_error(BackendLabel::SnsSqs, BackendErrorKind::Publish);
+            }
+            for ok in out.successful() {
+                if let Some(slot) = ok.id().parse::<usize>().ok().and_then(|i| sent.get_mut(i)) {
+                    *slot = true;
+                }
+            }
+        }
+    }
+
+    let (dead, kept): (Vec<_>, Vec<_>) = chunk.iter().zip(&sent).partition(|(_, sent)| **sent);
+    if !kept.is_empty() {
+        let handles: Vec<String> = kept
+            .iter()
+            .map(|(m, _)| m.receipt_handle().unwrap_or_default().to_string())
+            .collect();
+        change_visibility_batch(sqs, queue_url, &handles, 0).await;
+    }
+    if dead.is_empty() {
+        return false;
+    }
+    metrics::record_failed_n(topology.queue(), group, reason, dead.len() as u64);
+    for (m, _) in &dead {
+        warn!(
+            queue_url,
+            dlq_url,
+            message_id = m.message_id().unwrap_or_default(),
+            reason = reason.as_label(),
+            "message dead-lettered"
+        );
+    }
+    let handles: Vec<String> = dead
+        .iter()
+        .map(|(m, _)| m.receipt_handle().unwrap_or_default().to_string())
+        .collect();
+    for _ in 0..route_ack_batch(sqs, queue_url, handles).await {
+        record_backend_error(BackendLabel::SnsSqs, BackendErrorKind::Ack);
+    }
+    kept.is_empty()
 }
 
 fn next_retry_count(retry_count: u32) -> u32 {
@@ -387,9 +545,10 @@ pub(crate) async fn route_retry(
 
 /// Delete + re-send a message whose last permitted run returned `Retry`, with
 /// its `x-retry-count` past the budget and no delay, so the arrival gate
-/// rejects the copy and redrive moves it to the DLQ. A plain [`route_reject`]
-/// would leave the count at the last permitted run, and the handler would run
-/// again on every redelivery.
+/// rejects the copy before the handler. Only on a queue with no DLQ: with one,
+/// the message is dead-lettered by [`route_dead_letter`] instead. A plain
+/// [`route_reject`] would leave the count at the last permitted run, and the
+/// handler would run again on every redelivery.
 pub(crate) async fn route_exhausted(
     sqs: &aws_sdk_sqs::Client,
     queue_url: &str,
@@ -458,18 +617,88 @@ pub(crate) async fn route_retry_fifo(
     Duration::from_secs(u64::from(timeout_secs.unsigned_abs()))
 }
 
-/// Reject a message. Sets visibility to 0 so SQS redelivers it immediately,
-/// incrementing ApproximateReceiveCount. Once maxReceiveCount is exceeded,
-/// SQS native redrive moves it to the DLQ.
+/// Terminal reject on a standard queue.
+///
+/// With `dlq_url`, the message is dead-lettered explicitly: sent to the DLQ
+/// with its body and message attributes, then deleted from `queue_url`. Only a
+/// send the DLQ accepted counts `messages_failed_total`, once, under `reason`,
+/// and logs one `WARN`.
+///
+/// - **The send fails:** nothing is deleted. The message is made visible again
+///   for another try, and the failure is logged and counted as a `publish`
+///   backend error. Its `ApproximateReceiveCount` moves on, so a handler that
+///   keeps rejecting reaches the retry gate, which dead-letters it without
+///   running the handler.
+/// - **The delete fails after the send:** the message returns once its
+///   visibility timeout lapses and can be dead-lettered a second time. That is
+///   the same at-least-once property as [`route_retry`]'s delete + re-send; the
+///   failure is logged and counted as an `ack` backend error.
+///
+/// Without `dlq_url`, this is [`route_reject`]. A FIFO (sequenced) queue never
+/// comes here: its retry budget and ordering depend on the redrive policy, so
+/// it keeps [`route_reject`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn route_dead_letter(
+    sqs: &aws_sdk_sqs::Client,
+    queue_url: &str,
+    dlq_url: Option<&str>,
+    receipt_handle: &str,
+    message: &Message,
+    topology: &QueueTopology,
+    group: Option<&str>,
+    reason: metrics::FailReason,
+) {
+    let Some(dlq_url) = dlq_url else {
+        return route_reject(sqs, queue_url, receipt_handle, topology, group, reason).await;
+    };
+    if let Err(e) = sqs
+        .send_message()
+        .queue_url(dlq_url)
+        .message_body(message.body().unwrap_or_default())
+        .set_message_attributes(message.message_attributes().cloned())
+        .send()
+        .await
+    {
+        error!(
+            queue_url,
+            dlq_url,
+            error = %e,
+            reason = reason.as_label(),
+            "failed to send message to the DLQ, releasing it for another try"
+        );
+        record_backend_error(BackendLabel::SnsSqs, BackendErrorKind::Publish);
+        route_requeue(sqs, queue_url, receipt_handle).await;
+        return;
+    }
+    metrics::record_failed(topology.queue(), group, reason);
+    warn!(
+        queue_url,
+        dlq_url,
+        message_id = message.message_id().unwrap_or_default(),
+        reason = reason.as_label(),
+        "message dead-lettered"
+    );
+    if !route_ack(sqs, queue_url, receipt_handle).await {
+        record_backend_error(BackendLabel::SnsSqs, BackendErrorKind::Ack);
+    }
+}
+
+/// Reject a message by setting its visibility to 0, so SQS redelivers it
+/// immediately and increments `ApproximateReceiveCount`. Once that passes the
+/// redrive policy's `maxReceiveCount`, SQS moves it to the DLQ.
+///
+/// The terminal path of FIFO (sequenced) queues, and of standard queues with
+/// no DLQ; a standard queue with a DLQ dead-letters through
+/// [`route_dead_letter`].
 ///
 /// ## Why SQS never records a discard
 ///
-/// This is the terminal path on SQS, and it deletes nothing: the message stays
-/// on the queue and becomes visible again. Whether it eventually reaches a DLQ
-/// is decided by the queue's *AWS-side* redrive policy, which `shove` does not
-/// own and cannot read from `topology`. So neither branch here is a discard —
-/// with a redrive policy the message is dead-lettered by SQS, and without one
-/// it cycles until the retention period expires.
+/// This path deletes nothing: the message stays on the queue and becomes
+/// visible again. On a FIFO queue it reaches the DLQ through redrive; on a
+/// standard queue with no DLQ it cycles until the retention period expires.
+/// Neither is a discard. [`route_dead_letter`] does delete, but only once the
+/// DLQ accepted the copy, and a message in a DLQ is not a discard either. So no
+/// SQS path calls `record_terminal`.
 ///
 /// So this records `record_failed`, never `record_terminal`.
 /// `shove_messages_discarded_total` promises that every increment is a message
@@ -487,8 +716,8 @@ pub(crate) async fn route_retry_fifo(
 /// checks in a dozen-odd places across the standard, concurrent, sequenced and
 /// buffered-pending loops, and instrumenting them individually is exactly how
 /// the sequenced and buffered paths came to record nothing at all. Every path
-/// that rejects a delivery ends here, so a new one cannot be added without
-/// naming its reason.
+/// that rejects a delivery ends here or in [`route_dead_letter`], so a new one
+/// cannot be added without naming its reason.
 ///
 /// Releasing a message that was never dispatched — the graceful-shutdown drain
 /// — is not a failure and must use [`route_requeue`] instead.
@@ -554,8 +783,8 @@ async fn reject_visibility(
 /// Requeue an unprocessed message by making it immediately visible again.
 ///
 /// Used during graceful shutdown to release buffered-but-never-dispatched
-/// messages back to the queue without the DLQ semantics of `route_reject`.
-/// Does not imply the message was processed or rejected.
+/// messages back to the queue without the DLQ semantics of `route_reject`,
+/// and by [`route_dead_letter`] to release a message whose DLQ send failed.
 pub(crate) async fn route_requeue(
     sqs: &aws_sdk_sqs::Client,
     queue_url: &str,
@@ -1022,6 +1251,48 @@ mod tests {
             .map(<[String]>::len)
             .collect();
         assert_eq!(sizes, [10, 10, 5]);
+    }
+
+    fn sized(body_len: usize) -> Message {
+        Message::builder().body("x".repeat(body_len)).build()
+    }
+
+    #[test]
+    fn dead_letters_are_sent_ten_to_a_call() {
+        let messages: Vec<_> = (0..25).map(|_| sized(1)).collect();
+        assert_eq!(dead_letter_chunks(&messages), [0..10, 10..20, 20..25]);
+    }
+
+    #[test]
+    fn a_call_stays_within_the_batch_payload_cap() {
+        let half = MAX_BATCH_PAYLOAD_BYTES / 2;
+        let messages = [sized(half), sized(half), sized(1), sized(half)];
+        assert_eq!(dead_letter_chunks(&messages), [0..2, 2..4]);
+    }
+
+    #[test]
+    fn a_message_over_the_payload_cap_is_sent_alone() {
+        let messages = [sized(1), sized(MAX_BATCH_PAYLOAD_BYTES + 1), sized(1)];
+        assert_eq!(dead_letter_chunks(&messages), [0..1, 1..2, 2..3]);
+    }
+
+    #[test]
+    fn attributes_count_toward_the_payload() {
+        let attr = MessageAttributeValue::builder()
+            .data_type("String")
+            .string_value("abcd")
+            .build()
+            .unwrap();
+        let msg = Message::builder()
+            .body("12345")
+            .message_attributes("key", attr)
+            .build();
+        assert_eq!(payload_bytes(&msg), 5 + 3 + 6 + 4);
+    }
+
+    #[test]
+    fn no_messages_need_no_call() {
+        assert!(dead_letter_chunks(&[]).is_empty());
     }
 
     #[test]

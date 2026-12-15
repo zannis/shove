@@ -107,6 +107,15 @@ impl SqsConsumer {
             ))
         })
     }
+
+    /// The URL of the DLQ a standard queue dead-letters into, `None` when the
+    /// topology declares none.
+    async fn resolve_dlq_url(&self, topology: &QueueTopology) -> Result<Option<String>> {
+        match topology.dlq() {
+            Some(dlq) => self.resolve_queue_url(dlq).await.map(Some),
+            None => Ok(None),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -527,6 +536,7 @@ fn receive_request_size(
 async fn consume_loop_concurrent<T, H>(
     sqs: &aws_sdk_sqs::Client,
     queue_url: &str,
+    dlq_url: Option<&str>,
     topology: &'static QueueTopology,
     handler: &Arc<H>,
     ctx: &Arc<H::Context>,
@@ -585,6 +595,7 @@ where
             settle_completed(
                 sqs,
                 queue_url,
+                dlq_url,
                 topology,
                 group.as_deref(),
                 options.max_retries,
@@ -604,6 +615,7 @@ where
             drain_and_settle(
                 sqs,
                 queue_url,
+                dlq_url,
                 topology,
                 group.as_deref(),
                 options,
@@ -635,10 +647,12 @@ where
                     max_retries = options.max_retries,
                     "message exceeded max retries, rejecting"
                 );
-                router::route_reject(
+                router::route_dead_letter(
                     sqs,
                     queue_url,
+                    dlq_url,
                     &receipt_handle,
+                    &msg,
                     topology,
                     group.as_deref(),
                     metrics::FailReason::MaxRetriesExceeded,
@@ -654,10 +668,12 @@ where
             // Reject oversized messages before deserialization
             if let Err(e) = options.validate_payload_message_size(body.len()) {
                 warn!(error = %e, queue_url, "rejecting oversized message");
-                router::route_reject(
+                router::route_dead_letter(
                     sqs,
                     queue_url,
+                    dlq_url,
                     &receipt_handle,
+                    &msg,
                     topology,
                     group.as_deref(),
                     metrics::FailReason::Oversize,
@@ -672,10 +688,12 @@ where
                 Ok(m) => m,
                 Err(err) => {
                     error!(error = %err, queue_url, "failed to deserialize SQS message, rejecting");
-                    router::route_reject(
+                    router::route_dead_letter(
                         sqs,
                         queue_url,
+                        dlq_url,
                         &receipt_handle,
+                        &msg,
                         topology,
                         group.as_deref(),
                         metrics::FailReason::Deserialize,
@@ -759,6 +777,7 @@ where
                     drain_and_settle(
                         sqs,
                         queue_url,
+                        dlq_url,
                         topology,
                         group.as_deref(),
                         options,
@@ -802,6 +821,7 @@ where
                 settle_completed(
                     sqs,
                     queue_url,
+                    dlq_url,
                     topology,
                     group.as_deref(),
                     options.max_retries,
@@ -824,6 +844,7 @@ where
 async fn drain_and_settle(
     sqs: &aws_sdk_sqs::Client,
     queue_url: &str,
+    dlq_url: Option<&str>,
     topology: &'static QueueTopology,
     group: Option<&str>,
     options: &ConsumerOptions,
@@ -858,6 +879,7 @@ async fn drain_and_settle(
         settle_completed(
             sqs,
             queue_url,
+            dlq_url,
             topology,
             group,
             options.max_retries,
@@ -881,6 +903,7 @@ async fn drain_and_settle(
         settle_completed(
             sqs,
             queue_url,
+            dlq_url,
             topology,
             group,
             options.max_retries,
@@ -918,6 +941,7 @@ async fn flush_acks(
 async fn settle_completed(
     sqs: &aws_sdk_sqs::Client,
     queue_url: &str,
+    dlq_url: Option<&str>,
     topology: &'static QueueTopology,
     group: Option<&str>,
     max_retries: u32,
@@ -938,6 +962,7 @@ async fn settle_completed(
     route_outcome(
         sqs,
         queue_url,
+        dlq_url,
         &done.receipt_handle,
         &done.msg,
         outcome,
@@ -957,6 +982,7 @@ async fn settle_completed(
 async fn route_outcome(
     sqs: &aws_sdk_sqs::Client,
     queue_url: &str,
+    dlq_url: Option<&str>,
     receipt_handle: &str,
     msg: &Message,
     outcome: Outcome,
@@ -975,12 +1001,12 @@ async fn route_outcome(
             router::route_ack(sqs, queue_url, receipt_handle).await;
         }
         RetryDecision::Dlq { reason } => match metrics::FailReason::for_dlq_reason(reason) {
-            metrics::FailReason::MaxRetriesExceeded => {
+            metrics::FailReason::MaxRetriesExceeded if dlq_url.is_none() => {
                 warn!(
                     queue_url,
                     retry_count,
                     max_retries,
-                    "message exceeded max retries, re-sending it past its budget for redrive"
+                    "message exceeded max retries, re-sending it past its budget"
                 );
                 router::route_exhausted(
                     sqs,
@@ -993,7 +1019,17 @@ async fn route_outcome(
                 .await;
             }
             reason => {
-                router::route_reject(sqs, queue_url, receipt_handle, topology, group, reason).await
+                router::route_dead_letter(
+                    sqs,
+                    queue_url,
+                    dlq_url,
+                    receipt_handle,
+                    msg,
+                    topology,
+                    group,
+                    reason,
+                )
+                .await
             }
         },
         RetryDecision::Hold { increment: true } => {
@@ -2357,43 +2393,38 @@ where
 // surfaced as `delivery_count`, keeps incrementing on every SQS-side
 // redelivery regardless of which path is redelivering it).
 //
-// # `DeadLetter` is not process-terminal on SQS
+// # `DeadLetter`
 //
 // A batch-wide `Outcome::Reject` resolves to `BatchSettlement::DeadLetter`,
-// settled by [`router::route_reject_batch`]: `messages_failed_total` records
-// once per message, then every handle's visibility resets to 0 immediately
-// — same mechanics as the single-message [`router::route_reject`]. Unlike
-// Kafka's or InMemory's `DeadLetter` arm, this is **not terminal**: shove
-// never publishes to a DLQ on this backend, so whether the batch ever
-// reaches one is entirely up to the queue's *AWS-side* redrive policy
-// (`maxReceiveCount`) — and until redrive fires, a handler that rejects a
-// batch will **re-see the same terminally-rejected batch** on the very next
-// flush, because nothing removed it from the queue. This is why the
-// redelivery backoff resets only on `Commit`, never on `DeadLetter` (see
-// [`flush_sqs_batch`]): an always-Reject handler would otherwise spin
-// receives at full API rate forever. The escalating sleep this loop takes
-// after a `DeadLetter` flush is head-of-line blocking for this consumer —
-// healthy messages sitting behind a rejecting batch wait out each 1→30s
-// delay too, a stall Kafka's genuinely-terminal reject arm cannot produce.
-// With no redrive policy configured, the cycle never ends short of the
-// queue's retention period; [`router::route_reject_batch`] carries the same
-// loud "no DLQ configured" warning [`router::route_reject`] does.
+// settled by [`router::route_reject_batch`]. On a topic with a DLQ it is
+// terminal, like Kafka's or InMemory's arm: the batch is sent to the DLQ
+// with `SendMessageBatch`, the accepted messages are deleted, and
+// `messages_failed_total` records once per message the DLQ accepted. The
+// redelivery backoff then resets, so the next batch is received at once.
 //
-// # Poison hot-loop
+// What does not leave the queue comes back: a message the DLQ refused is
+// made visible again, and on a topic with no DLQ the whole batch is, every
+// time, until the queue's retention period expires (with the same loud "no
+// DLQ configured" warning [`router::route_reject`] logs). A handler that
+// rejects it again would then spin receives at full API rate, so in those
+// cases the backoff is not reset and the loop sleeps its next 1→30s delay.
+// That sleep is head-of-line blocking for this consumer, which is why it is
+// kept only where the batch really is back on the queue.
 //
-// An oversized or undecodable message is rejected (visibility → 0)
-// immediately, outside the batch — see "Pre-handler drops" below — and
-// therefore returns on the very next `ReceiveMessage`, still oversized or
-// undecodable, and is rejected again: a tight per-message reject loop, one
-// `record_failed` per round, that only stops once AWS redrive moves it (or,
-// with no redrive policy, never). This is the same property the
-// single-message SQS consumer already has; this doc names it rather than
-// leaving it implied by "settled once".
+// # Poison messages
+//
+// An oversized or undecodable message is dead-lettered at once, outside the
+// batch — see "Pre-handler drops" below. On a topic with no DLQ it is
+// rejected (visibility → 0) instead, and therefore returns on the very next
+// `ReceiveMessage`, still oversized or undecodable, and is rejected again: a
+// tight per-message reject loop, one `record_failed` per round, until the
+// retention period expires. This is the same property the single-message
+// SQS consumer has.
 //
 // # Pre-handler drops settle immediately, uncounted toward the batch
 //
 // An oversized or undecodable message never enters the batch: it is
-// rejected via the existing single-message [`router::route_reject`] the
+// dead-lettered via the single-message [`router::route_dead_letter`] the
 // moment it is decoded, with its true [`metrics::FailReason`] (`Oversize` or
 // `Deserialize`), and does not count toward `flush_len`/`max_batch_size` or
 // arm the age deadline. Backends whose drops cannot be settled apart from
@@ -2403,12 +2434,11 @@ where
 // parked drop still occupies the channel's prefetch window and has to be
 // counted by `flush_len` (see its doc) to keep the size trigger honest. None
 // of those reasons exists here: every SQS message settles independently by
-// receipt handle, and shove never publishes to a DLQ on this backend, so a
-// drop settled at receive time is exactly as final as one settled at flush
-// time — parking it would only delay a settlement that is already as final
-// as it will ever be. The discard counter (`messages_discarded_total`)
-// stays opted out here, same as every other SQS reject path (see
-// [`router::route_reject`]'s doc) — `messages_failed_total` is the signal.
+// receipt handle, so a drop settled at receive time is exactly as final as
+// one settled at flush time — parking it would only delay it. The discard
+// counter (`messages_discarded_total`) stays opted out here, same as every
+// other SQS reject path (see [`router::route_reject`]'s doc) —
+// `messages_failed_total` is the signal.
 //
 // # No separate sequencing-guard call
 //
@@ -2466,6 +2496,8 @@ fn validate_sqs_batch_size(max_batch_size: usize) -> Result<()> {
 struct SqsBatch<T: Topic> {
     messages: Vec<(T::Message, MessageMetadata)>,
     handles: Vec<String>,
+    /// The received messages, kept for a dead letter's body and attributes.
+    originals: Vec<Message>,
 }
 
 impl<T: Topic> SqsBatch<T> {
@@ -2473,6 +2505,7 @@ impl<T: Topic> SqsBatch<T> {
         Self {
             messages: Vec::with_capacity(max_batch_size),
             handles: Vec::with_capacity(max_batch_size),
+            originals: Vec::with_capacity(max_batch_size),
         }
     }
 
@@ -2484,34 +2517,35 @@ impl<T: Topic> SqsBatch<T> {
         self.messages.is_empty()
     }
 
-    fn push(&mut self, message: T::Message, metadata: MessageMetadata, receipt_handle: String) {
+    fn push(&mut self, message: T::Message, metadata: MessageMetadata, original: Message) {
         self.messages.push((message, metadata));
-        self.handles.push(receipt_handle);
+        self.handles
+            .push(original.receipt_handle().unwrap_or_default().to_string());
+        self.originals.push(original);
     }
 
     /// Drops the messages whose handle is in `stale`; they were redelivered
     /// and will be received again. Returns how many were dropped.
     fn drop_handles(&mut self, stale: &[String]) -> usize {
         let before = self.handles.len();
-        let (messages, handles) = std::mem::take(&mut self.messages)
+        let kept = std::mem::take(&mut self.messages)
             .into_iter()
             .zip(std::mem::take(&mut self.handles))
-            .filter(|(_, handle)| !stale.contains(handle))
-            .unzip();
-        self.messages = messages;
-        self.handles = handles;
+            .zip(std::mem::take(&mut self.originals))
+            .filter(|((_, handle), _)| !stale.contains(handle));
+        for ((message, handle), original) in kept {
+            self.messages.push(message);
+            self.handles.push(handle);
+            self.originals.push(original);
+        }
         before.saturating_sub(self.handles.len())
     }
 
-    /// Take both lists for a flush, leaving both empty (capacity retained by
-    /// `Vec::drain`/`mem::take`'s allocation is not preserved here — a fresh
-    /// batch is small and short-lived enough that re-growing to at most 10
-    /// entries costs nothing worth avoiding a second allocation for).
-    fn take(&mut self) -> (Vec<(T::Message, MessageMetadata)>, Vec<String>) {
-        (
-            std::mem::take(&mut self.messages),
-            std::mem::take(&mut self.handles),
-        )
+    /// Take the batch for a flush, leaving an empty one without capacity — a
+    /// fresh batch is small and short-lived enough that re-growing to at most
+    /// 10 entries costs nothing worth avoiding a second allocation for.
+    fn take(&mut self) -> Self {
+        std::mem::replace(self, Self::new(0))
     }
 }
 
@@ -2522,6 +2556,7 @@ impl<T: Topic> SqsBatch<T> {
 struct SqsBatchFlushCtx<'a> {
     sqs: &'a aws_sdk_sqs::Client,
     queue_url: &'a str,
+    dlq_url: Option<&'a str>,
     topology: &'static QueueTopology,
     topic: &'a str,
     group: Option<&'a str>,
@@ -2555,8 +2590,8 @@ async fn beat_forever(
 
 /// Hands the buffered batch to the handler and settles the single returned
 /// [`Outcome`] via the shared [`settle_batch_outcome`] classifier. See the
-/// module doc's "`Redeliver`" and "`DeadLetter` is not process-terminal"
-/// sections for the mechanics each arm below performs.
+/// module doc's "`Redeliver`" and "`DeadLetter`" sections for the mechanics
+/// each arm below performs.
 async fn flush_sqs_batch<T, H>(
     flush: &SqsBatchFlushCtx<'_>,
     handler: &H,
@@ -2591,7 +2626,11 @@ async fn flush_sqs_batch<T, H>(
         }
     }
     let batch_size = batch.len();
-    let (messages, handles) = batch.take();
+    let SqsBatch {
+        messages,
+        handles,
+        originals,
+    } = batch.take();
 
     let run = invoke_batch_handler(
         || handler.handle_batch(messages, ctx),
@@ -2620,27 +2659,30 @@ async fn flush_sqs_batch<T, H>(
             *redelivery_backoff = batch_redelivery_backoff();
         }
         BatchSettlement::DeadLetter => {
-            router::route_reject_batch(
+            let retired = router::route_reject_batch(
                 flush.sqs,
                 flush.queue_url,
-                &handles,
+                flush.dlq_url,
+                &originals,
                 flush.topology,
                 flush.group,
                 metrics::FailReason::Rejected,
             )
             .await;
-            // Deliberately NOT reset — see the module doc's "`DeadLetter` is
-            // not process-terminal" section. SQS's DeadLetter arm re-sees
-            // the same batch until AWS redrive moves it, so an always-Reject
-            // handler must still escalate 1s -> 30s instead of spinning
-            // receives at full API rate.
+            if retired {
+                *redelivery_backoff = batch_redelivery_backoff();
+                return;
+            }
+            // Not reset: the batch, or part of it, is back on the queue, and an
+            // always-Reject handler must escalate 1s -> 30s instead of spinning
+            // receives at full API rate. See the module doc's "`DeadLetter`".
             let delay = next_redelivery_delay(redelivery_backoff);
             tracing::warn!(
                 queue = flush.topology.queue(),
                 batch_size,
                 ?outcome,
                 delay_ms = delay.as_millis() as u64,
-                "batch handler rejected; redelivery is paced by AWS redrive, pacing this consumer's re-receive"
+                "rejected batch is back on the queue, pacing this consumer's re-receive"
             );
             tokio::select! {
                 () = tokio::time::sleep(delay) => {}
@@ -2714,9 +2756,11 @@ async fn extend_accumulating<T: Topic>(
 /// resuming a partial one — any handles already buffered when the error
 /// happened are made visible immediately (see the `ReceiveMessage`-error arm
 /// below) rather than carried across the reconnect.
+#[allow(clippy::too_many_arguments)]
 async fn run_batch_loop<T, H>(
     sqs: &aws_sdk_sqs::Client,
     queue_url: &str,
+    dlq_url: Option<&str>,
     topology: &'static QueueTopology,
     handler: &Arc<H>,
     ctx: &Arc<H::Context>,
@@ -2742,6 +2786,7 @@ where
     let flush_ctx = SqsBatchFlushCtx {
         sqs,
         queue_url,
+        dlq_url,
         topology,
         topic: &topic,
         group: group.as_deref(),
@@ -2918,15 +2963,17 @@ where
             metrics::record_message_size(&topic, group.as_deref(), body.len());
 
             // Pre-handler drop: settles immediately via the single-message
-            // `route_reject`, outside the batch — see the module doc's
+            // `route_dead_letter`, outside the batch — see the module doc's
             // "Pre-handler drops" section for why this does not park until
             // the flush the way the parking backends do.
             if let Err(e) = validate_message_size(body.len(), max_message_size) {
                 warn!(error = %e, queue_url, "rejecting oversized message (pre-handler drop)");
-                router::route_reject(
+                router::route_dead_letter(
                     sqs,
                     queue_url,
+                    dlq_url,
                     &receipt_handle,
+                    &msg,
                     topology,
                     group.as_deref(),
                     metrics::FailReason::Oversize,
@@ -2941,10 +2988,12 @@ where
                 Ok(m) => m,
                 Err(err) => {
                     error!(error = %err, queue_url, "failed to deserialize SQS message, rejecting (pre-handler drop)");
-                    router::route_reject(
+                    router::route_dead_letter(
                         sqs,
                         queue_url,
+                        dlq_url,
                         &receipt_handle,
+                        &msg,
                         topology,
                         group.as_deref(),
                         metrics::FailReason::Deserialize,
@@ -2960,7 +3009,7 @@ where
                 next_extension =
                     heartbeat.and_then(|h| tokio::time::Instant::now().checked_add(h.period));
             }
-            batch.push(message, metadata, receipt_handle);
+            batch.push(message, metadata, msg);
         }
     }
 }
@@ -3000,6 +3049,7 @@ impl SqsConsumer {
             refuse_external(topology)?;
             let consumer = SqsConsumer::new(client, queue_registry);
             let queue_url = consumer.resolve_queue_url(topology.queue()).await?;
+            let dlq_url = consumer.resolve_dlq_url(topology).await?;
             let handler = Arc::new(handler);
             let ctx = Arc::new(ctx);
             let sqs = consumer.client.sqs().clone();
@@ -3010,7 +3060,13 @@ impl SqsConsumer {
                 options.max_reconnect_attempts,
                 || {
                     consume_loop_concurrent::<T, H>(
-                        &sqs, &queue_url, topology, &handler, &ctx, &options,
+                        &sqs,
+                        &queue_url,
+                        dlq_url.as_deref(),
+                        topology,
+                        &handler,
+                        &ctx,
+                        &options,
                     )
                 },
             )
@@ -3227,6 +3283,7 @@ impl SqsConsumer {
             refuse_external(topology)?;
             let consumer = SqsConsumer::new(client, queue_registry);
             let queue_url = consumer.resolve_queue_url(topology.queue()).await?;
+            let dlq_url = consumer.resolve_dlq_url(topology).await?;
             let handler = Arc::new(handler);
             let ctx = Arc::new(ctx);
             let sqs = consumer.client.sqs().clone();
@@ -3238,7 +3295,14 @@ impl SqsConsumer {
                 options.max_reconnect_attempts,
                 || {
                     run_batch_loop::<T, H>(
-                        &sqs, &queue_url, topology, &handler, &ctx, &options, heartbeat,
+                        &sqs,
+                        &queue_url,
+                        dlq_url.as_deref(),
+                        topology,
+                        &handler,
+                        &ctx,
+                        &options,
+                        heartbeat,
                     )
                 },
             )
@@ -3613,6 +3677,7 @@ mod in_flight_tests {
         drain_and_settle(
             &sqs,
             "http://127.0.0.1:1/q",
+            None,
             topology,
             None,
             &options,
@@ -3901,23 +3966,33 @@ mod held_batch_tests {
         extract_metadata(&Message::builder().build(), 0)
     }
 
+    fn received(handle: &str) -> Message {
+        Message::builder().receipt_handle(handle).build()
+    }
+
     #[test]
     fn dropping_stale_handles_keeps_messages_and_handles_aligned() {
         let mut batch: SqsBatch<Held> = SqsBatch::new(10);
         for (body, handle) in [("a", "h1"), ("b", "h2"), ("c", "h3")] {
-            batch.push(body.to_string(), meta(), handle.to_string());
+            batch.push(body.to_string(), meta(), received(handle));
         }
         let dropped = batch.drop_handles(&["h2".to_string(), "unknown".to_string()]);
         assert_eq!(dropped, 1);
         let bodies: Vec<_> = batch.messages.iter().map(|(m, _)| m.as_str()).collect();
         assert_eq!(bodies, ["a", "c"]);
         assert_eq!(batch.handles, ["h1", "h3"]);
+        let originals: Vec<_> = batch
+            .originals
+            .iter()
+            .map(|m| m.receipt_handle().unwrap_or_default())
+            .collect();
+        assert_eq!(originals, ["h1", "h3"]);
     }
 
     #[test]
     fn dropping_every_handle_empties_the_batch() {
         let mut batch: SqsBatch<Held> = SqsBatch::new(10);
-        batch.push("a".to_string(), meta(), "h1".to_string());
+        batch.push("a".to_string(), meta(), received("h1"));
         assert_eq!(batch.drop_handles(&["h1".to_string()]), 1);
         assert!(batch.is_empty());
         assert_eq!(batch.drop_handles(&["h1".to_string()]), 0);
@@ -4183,6 +4258,7 @@ mod localstack_tests {
             run_batch_loop::<Accumulated, NeverFlushed>(
                 &sqs,
                 &url,
+                None,
                 Accumulated::topology(),
                 &Arc::new(NeverFlushed),
                 &Arc::new(()),

@@ -44,11 +44,14 @@ VisibilityTimeout: 60   # seconds — set to 2× your worst-case handler time
 
 ```text
 sqs:ReceiveMessage
+sqs:SendMessage
 sqs:DeleteMessage
 sqs:ChangeMessageVisibility
 sqs:GetQueueUrl
 sqs:GetQueueAttributes
 ```
+
+It also needs `sqs:SendMessage` on the topic's DLQ: on a standard queue, shove sends a rejected message to the DLQ itself and then deletes it.
 
 If the same role publishes, add `sns:Publish` on each SNS topic it publishes to.
 

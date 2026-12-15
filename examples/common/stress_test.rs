@@ -2270,14 +2270,13 @@ pub type DlqDrainFn<B> = Box<
 
 /// Report the DLQ's current depth for [`StressTestTopic`].
 ///
-/// Needed only where dead-lettering is asynchronous. On every shove-routed
-/// backend a `Reject` publishes to the DLQ before acking, so the fill's
-/// handler-invocation count equals the DLQ population. SQS is different: its
-/// reject path only resets visibility, and the broker-side redrive policy
-/// moves a message after `maxReceiveCount` receives — so the invocation
-/// counter counts *attempts* (with duplicates) while the DLQ still fills.
-/// When this closure is supplied, the fill phase additionally polls it until
-/// the DLQ actually holds the scenario's messages before the drain is timed.
+/// On most backends a `Reject` publishes to the DLQ before acking, so the
+/// fill's handler-invocation count equals the DLQ population. The SQS runner
+/// supplies this anyway: a dead letter its DLQ refused puts the message back
+/// on the queue, so the invocation counter counts *attempts* (with
+/// duplicates). When this closure is supplied, the fill phase additionally
+/// polls it until the DLQ actually holds the scenario's messages before the
+/// drain is timed.
 pub type DlqDepthFn =
     Box<dyn Fn() -> Pin<Box<dyn Future<Output = Result<u64, String>> + Send>> + Send + Sync>;
 
@@ -3682,10 +3681,10 @@ async fn await_completion(
 
 /// Wait until the DLQ actually holds the scenario's messages.
 ///
-/// The fill consumers must still be polling while this runs: on SQS a
-/// message moves to the DLQ *during a receive attempt* once its receive
-/// count exceeds the redrive policy's threshold, so stopping the pollers
-/// first freezes the DLQ short of its target forever.
+/// The fill consumers must still be polling while this runs: a message
+/// whose dead letter has not landed yet is still on the queue, and only a
+/// poller dead-letters it, so stopping the pollers first can freeze the DLQ
+/// short of its target forever.
 async fn await_dlq_depth(
     depth_of: &DlqDepthFn,
     scenario: &Scenario,
@@ -4754,12 +4753,11 @@ where
         Ok::<(), String>(())
     };
     let fill_outcome = match fill.await {
-        // Where dead-lettering is asynchronous (SQS redrive), the DLQ itself
-        // is the completion signal, and it only advances while the fill
-        // consumers keep polling — a message moves on a receive attempt, so
-        // this must run *before* the consumers are stopped. The invocation
-        // counter would fire far too early there: it counts attempts,
-        // duplicates included, not dead-letters.
+        // Where a DLQ depth is supplied (SQS), the DLQ itself is the
+        // completion signal, and it only advances while the fill consumers
+        // keep polling, so this must run *before* the consumers are stopped.
+        // The invocation counter counts attempts, duplicates included, not
+        // dead-letters.
         Ok(()) => match &hcfg.dlq_depth {
             Some(depth_of) => await_dlq_depth(depth_of, scenario, cancel).await,
             None => await_completion(&rejected, scenario.messages, cancel).await,

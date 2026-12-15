@@ -121,9 +121,10 @@ pub(crate) fn retries_exhausted(retry_count: u32, max_retries: u32) -> bool {
 
 /// Whether a delivery arrives with its whole budget already spent: its
 /// `retry_count` is past `max_retries`, so it has had its 1 + `max_retries`
-/// handler runs. Only SNS/SQS needs it: it cannot dead-letter a message itself,
-/// so a message [`decide_retry`] retired comes back until the queue's redrive
-/// moves it, and must not reach the handler again.
+/// handler runs. Only SNS/SQS needs it: a message [`decide_retry`] retired
+/// can come back, on a FIFO queue or one with no DLQ until redrive or retention
+/// retires it, and on a standard queue with a DLQ when deleting it after its
+/// dead letter failed. It must not reach the handler again.
 #[allow(dead_code)] // only SNS/SQS calls it
 pub(crate) fn budget_spent(retry_count: u32, max_retries: u32) -> bool {
     retry_count > max_retries
