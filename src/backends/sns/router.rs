@@ -354,9 +354,9 @@ pub(crate) async fn route_reject_batch(
     false
 }
 
-fn receipt_handles(messages: &[Message]) -> Vec<String> {
+fn receipt_handles<'a>(messages: impl IntoIterator<Item = &'a Message>) -> Vec<String> {
     messages
-        .iter()
+        .into_iter()
         .map(|m| m.receipt_handle().unwrap_or_default().to_string())
         .collect()
 }
@@ -465,10 +465,7 @@ async fn dead_letter_chunk(
 
     let (dead, kept): (Vec<_>, Vec<_>) = chunk.iter().zip(&sent).partition(|(_, sent)| **sent);
     if !kept.is_empty() {
-        let handles: Vec<String> = kept
-            .iter()
-            .map(|(m, _)| m.receipt_handle().unwrap_or_default().to_string())
-            .collect();
+        let handles = receipt_handles(kept.iter().map(|(m, _)| *m));
         change_visibility_batch(sqs, queue_url, &handles, 0).await;
     }
     if dead.is_empty() {
@@ -484,10 +481,7 @@ async fn dead_letter_chunk(
             "message dead-lettered"
         );
     }
-    let handles: Vec<String> = dead
-        .iter()
-        .map(|(m, _)| m.receipt_handle().unwrap_or_default().to_string())
-        .collect();
+    let handles = receipt_handles(dead.iter().map(|(m, _)| *m));
     for _ in 0..route_ack_batch(sqs, queue_url, handles).await {
         record_backend_error(BackendLabel::SnsSqs, BackendErrorKind::Ack);
     }
