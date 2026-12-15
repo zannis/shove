@@ -2140,6 +2140,7 @@ fn consumer_keys(doc: &Document, flows: &[&str], payload: u64) -> Vec<u32> {
         keys.extend(
             run.results
                 .iter()
+                .chain(run.withheld.iter())
                 .filter(|r| in_flows(&r.flow) && r.payload_bytes == payload)
                 .map(|r| r.consumers),
         );
@@ -3367,6 +3368,8 @@ fn render_parallel_vs_batch(
         })
         .collect();
     for run in charted_runs(doc) {
+        let mut notes = Vec::new();
+        let plotted_before = series.len();
         for (flow, suffix, dashed) in BATCH_COMPARISON {
             let points = drain_points(run, &keys, flow, payload);
             if !points.is_empty() {
@@ -3389,12 +3392,16 @@ fn render_parallel_vs_batch(
                     && r.payload_bytes == payload
                     && r.is_charted_method()
             }) {
-                legend_extra.push(LegendEntry {
+                notes.push(LegendEntry {
                     label: format!("{} {suffix}: withheld", run.backend),
                     colour: muted,
                     mark: Mark::Text,
                 });
             }
+        }
+        // A backend the chart does not draw gets no note either.
+        if series.len() > plotted_before {
+            legend_extra.extend(notes);
         }
     }
 

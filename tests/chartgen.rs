@@ -701,7 +701,7 @@ fn a_sleeping_handler_row_never_reaches_a_throughput_chart() {
     }
 }
 
-// ── Rule 2: representative:false never plots an absolute value ──────────────
+// ── Rule 2: a representative:false run is on no chart ───────────────────────
 
 #[test]
 fn no_chart_draws_a_non_representative_run() {
@@ -1904,15 +1904,37 @@ fn a_host_bounded_row_is_withheld_from_the_ordering_chart_and_said_to_be() {
         !has_line(&svg_withheld),
         "a host-bounded row must not reach the chart's batch line"
     );
-    // The absence is marked where the reader looks for the bar's identity.
+    // kafka has nothing else in this chart, so it is left out entirely: no
+    // line, and no note for a backend the chart does not draw.
+    assert!(
+        !joined_text(&svg_withheld).contains("kafka"),
+        "a backend with nothing plotted got a legend note"
+    );
+    // Beside a plotted line, the absence is marked in the legend.
+    let beside_a_line = parse(&document(&format!(
+        "{},{}",
+        inmemory_run(true),
+        format_args!(
+            r#"{{
+              "backend": "kafka", "representative": true,
+              "results": [{}], "failures": [], "unsupported": [],
+              "withheld": [{}]
+            }}"#,
+            scenario("consume_parallel", "parallel", 64, 1, 30_000.0),
+            host_bounded(&row, "host_clock_floor")
+        )
+    )));
+    let svg_beside =
+        chartgen::render_to_string(&beside_a_line, Family::ParallelVsBatch, Mode::Light)
+            .expect("chart should render");
     let says_withheld = |svg: &str| {
         texts(svg)
             .iter()
             .any(|(_, _, _, c)| c == "kafka batch: withheld")
     };
     assert!(
-        says_withheld(&svg_withheld),
-        "the withheld cell is unmarked"
+        says_withheld(&svg_beside),
+        "the withheld cell beside a plotted line is unmarked"
     );
     assert!(
         !says_withheld(&svg_published),
@@ -5082,6 +5104,61 @@ fn a_footer_too_wide_for_the_canvas_is_refused() {
         match chartgen::render_to_string(&doc, family, Mode::Light) {
             Err(ChartError::Render(msg)) => assert!(msg.contains("footer"), "{family:?}: {msg}"),
             other => panic!("{family:?}: expected a Render refusal, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_consumer_count_held_only_by_withheld_rows_stays_on_the_axis() {
+    // kafka published one and four consumers and withheld two. The two must
+    // stay a tick, and the line must break there rather than bridge it.
+    let withheld_row = scenario("consume_parallel", "parallel", 64, 2, 45_000.0);
+    let run = format!(
+        r#"{{
+          "backend": "kafka", "representative": true,
+          "results": [{},{}], "failures": [], "unsupported": [],
+          "withheld": [{}]
+        }}"#,
+        scenario("consume_parallel", "parallel", 64, 1, 30_000.0),
+        scenario("consume_parallel", "parallel", 64, 4, 60_000.0),
+        host_bounded(&withheld_row, "host_clock_floor")
+    );
+    // A run with no row at two consumers, so only kafka's withheld row opens it.
+    let inmemory = r#"{
+      "backend": "inmemory", "representative": true,
+      "results": [], "failures": [],
+      "unsupported": [
+        { "flow": "publish_single", "reason": "n/a" }, { "flow": "publish_batch", "reason": "n/a" },
+        { "flow": "consume_parallel", "reason": "n/a" }, { "flow": "consume_fifo", "reason": "n/a" },
+        { "flow": "consume_batch", "reason": "n/a" }, { "flow": "consumer_group", "reason": "n/a" },
+        { "flow": "supervisor", "reason": "n/a" }, { "flow": "broadcast", "reason": "n/a" },
+        { "flow": "dlq_drain", "reason": "n/a" }
+      ]
+    }"#;
+    let doc = parse(&document(&format!("{inmemory},{run}")));
+    for family in [Family::ThroughputVsConsumers, Family::ParallelVsBatch] {
+        let svg =
+            chartgen::render_to_string(&doc, family, Mode::Light).expect("chart should render");
+        assert!(
+            texts(&svg).iter().any(|(_, _, _, c)| c == "2"),
+            "{family:?}: the withheld count left the axis"
+        );
+        // Three categories: a segment bridging the middle spans two steps.
+        for chunk in svg.split("<polyline").skip(1) {
+            let Some(points) = svg_attr(chunk, "points") else {
+                continue;
+            };
+            let xs: Vec<f64> = points
+                .split_whitespace()
+                .filter_map(|p| p.split(',').next())
+                .filter_map(|x| x.parse().ok())
+                .collect();
+            for pair in xs.windows(2) {
+                assert!(
+                    (pair[1] - pair[0]).abs() < 400.0,
+                    "{family:?}: a line bridges the withheld count: {points}"
+                );
+            }
         }
     }
 }
