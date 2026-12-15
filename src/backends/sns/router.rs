@@ -669,16 +669,7 @@ pub(crate) async fn route_retry_fifo(
         retry_count, timeout_secs, "changing visibility for retry (FIFO)"
     );
 
-    if let Err(e) = sqs
-        .change_message_visibility()
-        .queue_url(queue_url)
-        .receipt_handle(receipt_handle)
-        .visibility_timeout(timeout_secs)
-        .send()
-        .await
-    {
-        warn!(queue_url, error = %e, "failed to change visibility for retry");
-    }
+    set_visibility(sqs, queue_url, receipt_handle, timeout_secs, "retry").await;
     Duration::from_secs(u64::from(timeout_secs.unsigned_abs()))
 }
 
@@ -763,16 +754,7 @@ pub(crate) async fn release_after_refusal(
     message: &Message,
 ) {
     let timeout = visibility_seconds_for_delay(refusal_backoff(message));
-    if let Err(e) = sqs
-        .change_message_visibility()
-        .queue_url(queue_url)
-        .receipt_handle(receipt_handle)
-        .visibility_timeout(timeout)
-        .send()
-        .await
-    {
-        warn!(queue_url, error = %e, "failed to change visibility after a refused send");
-    }
+    set_visibility(sqs, queue_url, receipt_handle, timeout, "refused send").await;
 }
 
 /// Sends the message to the DLQ with its body and message attributes, then
@@ -935,15 +917,27 @@ async fn reject_visibility(
             "rejecting message on queue with no DLQ configured — message will cycle until SQS retention expires"
         );
     }
+    set_visibility(sqs, queue_url, receipt_handle, 0, "reject").await;
+}
+
+/// One `ChangeMessageVisibility` call. A failure is logged, naming `what` the
+/// change was for, and the message returns once its current visibility lapses.
+async fn set_visibility(
+    sqs: &aws_sdk_sqs::Client,
+    queue_url: &str,
+    receipt_handle: &str,
+    visibility_timeout: i32,
+    what: &'static str,
+) {
     if let Err(e) = sqs
         .change_message_visibility()
         .queue_url(queue_url)
         .receipt_handle(receipt_handle)
-        .visibility_timeout(0)
+        .visibility_timeout(visibility_timeout)
         .send()
         .await
     {
-        warn!(queue_url, error = %e, "failed to change visibility for reject");
+        warn!(queue_url, error = %e, what, "failed to change visibility");
     }
 }
 
@@ -957,16 +951,7 @@ pub(crate) async fn route_requeue(
     queue_url: &str,
     receipt_handle: &str,
 ) {
-    if let Err(e) = sqs
-        .change_message_visibility()
-        .queue_url(queue_url)
-        .receipt_handle(receipt_handle)
-        .visibility_timeout(0)
-        .send()
-        .await
-    {
-        warn!(queue_url, error = %e, "failed to change visibility for requeue");
-    }
+    set_visibility(sqs, queue_url, receipt_handle, 0, "requeue").await;
 }
 
 /// Delete the original message and re-send it to the same queue with
