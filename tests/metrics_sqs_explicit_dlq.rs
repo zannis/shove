@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use aws_sdk_sqs::types::{Message, MessageAttributeValue, QueueAttributeName};
 use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -635,11 +636,13 @@ define_topic!(
 /// When a flush started, and the seqs it held.
 type Flush = (Instant, Vec<u32>);
 
-/// Rejects the batch holding `seq == 0`, acks every other, and records when
-/// each flush started.
+/// Rejects the batch holding `seq == 0` once the test releases it, acks every
+/// other, and records when each flush started.
 #[derive(Clone, Default)]
 struct RejectZero {
     flushes: Arc<Mutex<Vec<Flush>>>,
+    holding: Arc<Notify>,
+    release: Arc<Notify>,
 }
 
 impl BatchMessageHandler<BatchTopic> for RejectZero {
@@ -652,6 +655,8 @@ impl BatchMessageHandler<BatchTopic> for RejectZero {
             .expect("lock")
             .push((Instant::now(), seqs));
         if reject {
+            self.holding.notify_one();
+            self.release.notified().await;
             Outcome::Reject
         } else {
             Outcome::Ack
@@ -663,12 +668,10 @@ impl BatchMessageHandler<BatchTopic> for RejectZero {
 async fn a_rejected_batch_is_dead_lettered_once_without_stalling_the_next() {
     let f = Fixture::start().await;
     f.declare::<BatchTopic>().await;
-    for seq in 0..3 {
-        f.publisher
-            .publish::<BatchTopic>(&Msg { seq })
-            .await
-            .expect("publish");
-    }
+    f.publisher
+        .publish::<BatchTopic>(&Msg { seq: 0 })
+        .await
+        .expect("publish");
 
     let handler = RejectZero::default();
     let shutdown = CancellationToken::new();
@@ -682,9 +685,20 @@ async fn a_rejected_batch_is_dead_lettered_once_without_stalling_the_next() {
         async move { consumer.run::<BatchTopic, _>(handler, (), options).await }
     });
 
+    // The healthy message is queued behind the batch being rejected.
+    tokio::time::timeout(TIMEOUT, handler.holding.notified())
+        .await
+        .expect("the rejected batch reached the handler");
+    f.publisher
+        .publish::<BatchTopic>(&Msg { seq: 1 })
+        .await
+        .expect("publish");
+    let released = Instant::now();
+    handler.release.notify_one();
+
     let dead = f.drain(&f.url("sqs-xdlq-batch-dlq").await, 1).await;
     let flushes = handler.flushes.clone();
-    assert!(wait_until(|| flushes.lock().expect("lock").len() >= 3).await);
+    assert!(wait_until(|| flushes.lock().expect("lock").len() >= 2).await);
     tokio::time::sleep(Duration::from_secs(2)).await;
     shutdown.cancel();
     handle.await.expect("consumer task").ok();
@@ -695,22 +709,17 @@ async fn a_rejected_batch_is_dead_lettered_once_without_stalling_the_next() {
     assert_eq!(body, Msg { seq: 0 });
 
     let flushes = handler.flushes.lock().expect("lock").clone();
-    let zero_runs = flushes.iter().filter(|(_, s)| s.contains(&0)).count();
+    let seqs: Vec<_> = flushes.iter().map(|(_, s)| s.clone()).collect();
     assert_eq!(
-        zero_runs, 1,
-        "the rejected message is seen once: {flushes:?}"
+        seqs,
+        [vec![0], vec![1]],
+        "the rejected message is seen once"
     );
-    let at = flushes
-        .iter()
-        .position(|(_, s)| s.contains(&0))
-        .expect("seq 0 flushed");
-    if let Some((next, _)) = flushes.get(at + 1) {
-        let gap = next.saturating_duration_since(flushes[at].0);
-        assert!(
-            gap < Duration::from_millis(450),
-            "the next flush waited {gap:?} behind the rejected one"
-        );
-    }
+    let gap = flushes[1].0.saturating_duration_since(released);
+    assert!(
+        gap < Duration::from_millis(450),
+        "the healthy message waited {gap:?} behind the rejected batch"
+    );
     assert_eq!(
         counter(
             &snap,
