@@ -1,10 +1,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use tokio::task::JoinSet;
+use futures_util::FutureExt;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -270,12 +272,13 @@ where
     let shutdown = options.shutdown.clone();
     let broker_shutdown = broker.shutdown_token().clone();
 
-    // The JoinSet task itself is the panic boundary — `join_next_with_id`
-    // surfaces panics as `JoinError` without killing the consumer loop. The
-    // envelope lives in a sidecar map keyed by `tokio::task::Id` so we can
-    // recover it (for retry routing) when a handler panics.
-    let mut inflight: JoinSet<(u64, Handled)> = JoinSet::new();
-    let mut envelopes: HashMap<tokio::task::Id, (u64, Envelope)> = HashMap::new();
+    // Handlers run on this task rather than one spawned task each: spawned
+    // per delivery, they spread over every worker and their completions
+    // contend across all of them. `catch_unwind` is the panic boundary; the
+    // envelope stays in `envelopes`, keyed by ticket, so a panicked handler's
+    // message can still be routed as a retry.
+    let mut inflight = FuturesUnordered::new();
+    let mut envelopes: HashMap<u64, Envelope> = HashMap::new();
     let mut pending: BTreeMap<u64, (Envelope, Handled)> = BTreeMap::new();
     let mut next_ticket: u64 = 0;
     let mut next_route: u64 = 0;
@@ -301,7 +304,7 @@ where
         let pulled = if free == 0 {
             Vec::new()
         } else {
-            queue.drain_up_to(free).await
+            queue.drain_up_to(free)
         };
         if !pulled.is_empty() {
             options.processing.store(true, Ordering::Release);
@@ -318,8 +321,8 @@ where
             let env_for_task = env.clone();
             let group = options.consumer_group.clone();
 
-            let abort = inflight.spawn(async move {
-                let handled = invoke_handler::<T, H>(
+            inflight.push(async move {
+                let handled = AssertUnwindSafe(invoke_handler::<T, H>(
                     handler_clone,
                     ctx_clone,
                     &env_for_task,
@@ -328,11 +331,12 @@ where
                     timeout_outcome,
                     T::topology().queue(),
                     group.as_deref(),
-                )
+                ))
+                .catch_unwind()
                 .await;
                 (ticket, handled)
             });
-            envelopes.insert(abort.id(), (ticket, env));
+            envelopes.insert(ticket, env);
         }
 
         let ready_notified = queue.ready.notified();
@@ -342,10 +346,10 @@ where
             biased;
             _ = shutdown.cancelled() => break,
             _ = broker_shutdown.cancelled() => break,
-            join = inflight.join_next_with_id(), if !inflight.is_empty() => {
-                let Some(first) = join else { continue };
+            done = inflight.next(), if !inflight.is_empty() => {
+                let Some(first) = done else { continue };
                 collect_finished(first, &mut envelopes, &mut pending);
-                while let Some(next) = inflight.try_join_next_with_id() {
+                while let Some(Some(next)) = inflight.next().now_or_never() {
                     collect_finished(next, &mut envelopes, &mut pending);
                 }
                 drain_pending(
@@ -363,13 +367,17 @@ where
                 if inflight.is_empty() {
                     options.processing.store(false, Ordering::Release);
                 }
+                // Handlers finish inside this task's turn, so without a yield
+                // it would re-join the `ready` waiters ahead of idle peers and
+                // win every later wake.
+                tokio::task::yield_now().await;
             }
             _ = &mut ready_notified, if inflight.len() < prefetch => continue,
         }
     }
 
     // Graceful drain.
-    while let Some(res) = inflight.join_next_with_id().await {
+    while let Some(res) = inflight.next().await {
         collect_finished(res, &mut envelopes, &mut pending);
     }
     drain_pending(
@@ -403,27 +411,24 @@ where
     Ok(())
 }
 
-/// File one finished handler task under its ticket in `pending`, recovering
-/// the envelope from `envelopes`. A panicked handler is filed as a `Retry`.
+/// File one finished handler under its ticket in `pending`, recovering the
+/// envelope from `envelopes`. A panicked handler is filed as a `Retry`.
 fn collect_finished(
-    join: std::result::Result<(tokio::task::Id, (u64, Handled)), tokio::task::JoinError>,
-    envelopes: &mut HashMap<tokio::task::Id, (u64, Envelope)>,
+    (ticket, handled): (u64, std::thread::Result<Handled>),
+    envelopes: &mut HashMap<u64, Envelope>,
     pending: &mut BTreeMap<u64, (Envelope, Handled)>,
 ) {
-    match join {
-        Ok((task_id, (ticket, handled))) => {
-            if let Some((_, env)) = envelopes.remove(&task_id) {
-                pending.insert(ticket, (env, handled));
-            }
+    let Some(env) = envelopes.remove(&ticket) else {
+        tracing::error!(ticket, "finished handler without a tracked envelope");
+        return;
+    };
+    match handled {
+        Ok(handled) => {
+            pending.insert(ticket, (env, handled));
         }
-        Err(join_err) => {
-            let task_id = join_err.id();
-            if let Some((ticket, env)) = envelopes.remove(&task_id) {
-                tracing::warn!(error = ?join_err, ticket, "handler task panicked — retrying message");
-                pending.insert(ticket, (env, (Outcome::Retry, None)));
-            } else {
-                tracing::error!(error = ?join_err, "consumer task join error without tracked envelope");
-            }
+        Err(_) => {
+            tracing::warn!(ticket, "handler panicked — retrying message");
+            pending.insert(ticket, (env, (Outcome::Retry, None)));
         }
     }
 }
@@ -930,7 +935,7 @@ async fn pop_or_wait(
         let notified = queue.ready.notified();
         tokio::pin!(notified);
         {
-            let mut buf = queue.buffer.lock().await;
+            let mut buf = queue.buffer();
             if let Some(env) = buf.pop_front() {
                 queue.space.notify_one();
                 return Some(env);
@@ -1464,7 +1469,7 @@ async fn pop_one(queue: &QueueState) -> Envelope {
         let notified = queue.ready.notified();
         tokio::pin!(notified);
         {
-            let mut buf = queue.buffer.lock().await;
+            let mut buf = queue.buffer();
             if let Some(env) = buf.pop_front() {
                 queue.space.notify_one();
                 queue.in_flight.fetch_add(1, Ordering::Release);
@@ -2296,7 +2301,7 @@ where
                 // no other reason to pay for.
                 let headroom = max_batch_size.saturating_sub(batch.flush_len());
                 if headroom > 0 {
-                    for env in queue.drain_up_to(headroom).await {
+                    for env in queue.drain_up_to(headroom) {
                         ingest_envelope::<T>(&mut batch, env, max_message_size, queue_name, group.as_deref(), has_dlq);
                     }
                 }
@@ -2387,7 +2392,7 @@ where
 }
 
 /// Direct handler invocation. The caller is responsible for catching panics
-/// (the concurrent path relies on `JoinSet::join_next_with_id` for this).
+/// (the concurrent path wraps it in `catch_unwind`).
 #[allow(clippy::too_many_arguments)]
 async fn invoke_handler<T, H>(
     handler: Arc<H>,
@@ -2428,7 +2433,7 @@ where
 }
 
 /// Runs the handler with panic-catching and shutdown-awareness for paths
-/// without an outer `JoinSet` (the FIFO shard loop). Returns `None` when
+/// that do not catch panics themselves (the FIFO shard loop). Returns `None` when
 /// shutdown aborts the in-flight handler — the caller must drop the message.
 #[allow(clippy::too_many_arguments)]
 async fn invoke_handler_caught<T, H>(
@@ -2652,7 +2657,7 @@ mod tests {
             redeliveries.wait().await;
 
             assert_eq!(
-                queue.buffer.lock().await.len(),
+                queue.buffer().len(),
                 1,
                 "a redelivery cut simultaneously with broker shutdown must be \
                  dropped, not requeued onto the shut-down broker"
@@ -2871,7 +2876,7 @@ mod tests {
                 // retry republish runs. Direct pushes (`requeue_front`-style,
                 // capacity deliberately bypassed) — `enqueue` would await the
                 // capacity this test needs exhausted.
-                let mut buf = shard.buffer.lock().await;
+                let mut buf = shard.buffer();
                 buf.push_back(envelope(br#"{"id":1}"#));
                 buf.push_back(envelope(br#"{"id":2}"#));
             }
@@ -2901,7 +2906,7 @@ mod tests {
             handle.await.expect("shard task must not panic");
 
             assert_eq!(
-                shard.buffer.lock().await.len(),
+                shard.buffer().len(),
                 1,
                 "a sequenced retry republish cut simultaneously with broker \
                  shutdown must be dropped, not requeued onto the shut-down \
@@ -3009,7 +3014,7 @@ mod tests {
         flush_inmemory_batch(&flush, &BatchRejectHandler, &(), &mut batch, &mut backoff).await;
 
         assert!(
-            queue.buffer.lock().await.is_empty(),
+            queue.buffer().is_empty(),
             "a rejected batch envelope cut by broker shutdown must be \
              settled as lost, not requeued onto the shut-down broker"
         );
@@ -3042,7 +3047,7 @@ mod tests {
         requeue_survivors(&broker, &queue, topology, None, survivors, false).await;
 
         assert!(
-            queue.buffer.lock().await.is_empty(),
+            queue.buffer().is_empty(),
             "a survivor whose requeue lost the race against broker shutdown \
              must be settled as lost, not requeued onto the shut-down broker"
         );
@@ -3084,7 +3089,7 @@ mod tests {
         requeue_unpublished(&flush, unpublished).await;
 
         assert!(
-            queue.buffer.lock().await.is_empty(),
+            queue.buffer().is_empty(),
             "a batch survivor whose requeue lost the race against broker \
              shutdown must be settled as lost, not requeued onto the \
              shut-down broker"
@@ -3128,7 +3133,7 @@ mod tests {
     /// back to the shared buffer, so the buffer lock is taken once per
     /// refill rather than once per message. The test holds that lock while
     /// the handlers finish: every finished handler must still settle.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn finished_handlers_settle_before_the_next_buffer_pull() {
         let broker = InMemoryBroker::with_config(InMemoryConfig {
             default_capacity: 64,
@@ -3158,10 +3163,23 @@ mod tests {
 
         assert_eq!(wait_for_in_flight(&queue, 4).await, 4, "prefetch filled");
 
-        let held = queue.buffer.lock().await;
+        // A plain thread holds the buffer lock, so the consumer's next pull
+        // blocks on it while the test keeps observing `in_flight`.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let queue = Arc::clone(&queue);
+            std::thread::spawn(move || {
+                let _held = queue.buffer();
+                let _ = locked_tx.send(());
+                let _ = release_rx.recv();
+            })
+        };
+        locked_rx.recv().expect("buffer locked");
         gate.add_permits(4);
         let settled_behind_lock = wait_for_in_flight(&queue, 0).await;
-        drop(held);
+        release_tx.send(()).expect("release buffer");
+        holder.join().expect("lock holder");
 
         shutdown.cancel();
         gate.add_permits(64);
@@ -3171,6 +3189,137 @@ mod tests {
             settled_behind_lock, 0,
             "all four finished handlers must settle without waiting on the \
              buffer lock"
+        );
+    }
+
+    /// Records which task each delivery ran on.
+    struct TaskRecordingHandler {
+        seen: Arc<std::sync::Mutex<Vec<Option<tokio::task::Id>>>>,
+    }
+
+    impl MessageHandler<BulkRefillTopic> for TaskRecordingHandler {
+        type Context = ();
+        async fn handle(&self, _: Vec<u8>, _: MessageMetadata, _: &()) -> Outcome {
+            if let Ok(mut seen) = self.seen.lock() {
+                seen.push(tokio::task::try_id());
+            }
+            Outcome::Ack
+        }
+    }
+
+    /// A consumer runs its handlers on its own task. A task per delivery
+    /// spreads one consumer's work over every worker thread, and settling it
+    /// then contends across all of them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn handlers_run_on_the_consumer_task() {
+        let broker = InMemoryBroker::with_config(InMemoryConfig {
+            default_capacity: 64,
+        });
+        let queue = broker.declare("bulk-refill");
+        for _ in 0..16 {
+            broker
+                .enqueue(&queue, envelope(b"m"))
+                .await
+                .expect("enqueue");
+        }
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let shutdown = CancellationToken::new();
+        let mut options = ConsumerOptionsInner::defaults_with_shutdown(shutdown.clone());
+        options.prefetch_count = 4;
+        let run = tokio::spawn(run_concurrent_on::<BulkRefillTopic, _>(
+            broker.clone(),
+            Arc::clone(&queue),
+            TaskRecordingHandler {
+                seen: Arc::clone(&seen),
+            },
+            (),
+            options,
+            None,
+        ));
+        let consumer_task = run.id();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while seen.lock().expect("seen").len() < 16 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        shutdown.cancel();
+        run.await.expect("join").expect("consumer run");
+
+        let seen = seen.lock().expect("seen").clone();
+        assert_eq!(seen.len(), 16, "every delivery handled");
+        assert!(
+            seen.iter().all(|id| *id == Some(consumer_task)),
+            "every handler must run on the consumer's own task"
+        );
+    }
+
+    /// Counts deliveries per consumer.
+    struct CountingHandler {
+        count: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl MessageHandler<BulkRefillTopic> for CountingHandler {
+        type Context = ();
+        async fn handle(&self, _: Vec<u8>, _: MessageMetadata, _: &()) -> Outcome {
+            self.count.fetch_add(1, Ordering::Relaxed);
+            Outcome::Ack
+        }
+    }
+
+    /// Two consumers on one queue both get work when messages arrive a few at
+    /// a time. A consumer that handles everything it pulled within its own
+    /// turn must not keep taking every new arrival from an idle peer.
+    #[tokio::test]
+    async fn idle_consumers_share_messages_that_arrive_in_small_rounds() {
+        let broker = InMemoryBroker::with_config(InMemoryConfig {
+            default_capacity: 64,
+        });
+        let queue = broker.declare("bulk-refill");
+        let shutdown = CancellationToken::new();
+        let counts: Vec<Arc<std::sync::atomic::AtomicU64>> = (0..2)
+            .map(|_| Arc::new(std::sync::atomic::AtomicU64::new(0)))
+            .collect();
+        let runs: Vec<_> = counts
+            .iter()
+            .map(|count| {
+                let mut options = ConsumerOptionsInner::defaults_with_shutdown(shutdown.clone());
+                options.prefetch_count = 100;
+                tokio::spawn(run_concurrent_on::<BulkRefillTopic, _>(
+                    broker.clone(),
+                    Arc::clone(&queue),
+                    CountingHandler {
+                        count: Arc::clone(count),
+                    },
+                    (),
+                    options,
+                    None,
+                ))
+            })
+            .collect();
+        // Let both consumers reach their idle wait.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        for _ in 0..20 {
+            for _ in 0..4 {
+                broker
+                    .enqueue(&queue, envelope(b"m"))
+                    .await
+                    .expect("enqueue");
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        shutdown.cancel();
+        for run in runs {
+            run.await.expect("join").expect("consumer run");
+        }
+
+        let got: Vec<u64> = counts.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+        assert_eq!(got.iter().sum::<u64>(), 80, "every message delivered");
+        assert!(
+            got.iter().all(|n| *n > 0),
+            "both consumers must receive messages, got {got:?}"
         );
     }
 }

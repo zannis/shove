@@ -42,7 +42,7 @@ impl BrokerStatsProvider {
 impl InMemoryQueueStatsProvider for BrokerStatsProvider {
     async fn get_queue_stats(&self, queue: &str) -> Result<InMemoryQueueStats> {
         let q = self.broker.lookup(queue)?;
-        let (messages_ready, messages_in_flight) = q.snapshot().await;
+        let (messages_ready, messages_in_flight) = q.snapshot();
         Ok(InMemoryQueueStats {
             messages_ready,
             messages_in_flight,
@@ -342,8 +342,8 @@ mod tests {
             let stop = Arc::clone(&stop);
             tokio::spawn(async move {
                 while !stop.load(Ordering::Acquire) {
-                    let pulled = queue.drain_up_to(100).await;
-                    let mut buf = queue.buffer.lock().await;
+                    let pulled = queue.drain_up_to(100);
+                    let mut buf = queue.buffer();
                     let n = pulled.len() as u64;
                     for env in pulled {
                         buf.push_back(env);
