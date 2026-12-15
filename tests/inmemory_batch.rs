@@ -53,11 +53,16 @@ async fn wait_for(
 ) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
+        // Registered before the check: handlers signal with `notify_waiters`,
+        // which a waiter that registers after the check would miss.
+        let notified = signal.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if long_enough() {
             return true;
         }
         tokio::select! {
-            _ = signal.notified() => {}
+            _ = &mut notified => {}
             _ = tokio::time::sleep_until(deadline) => {
                 return long_enough();
             }
@@ -319,6 +324,7 @@ impl_recording_for!(
     RedeliveryOrderTopic,
     DeliveryCountTopic,
     ShutdownDlqStallTopic,
+    ShareTopic,
 );
 
 // ---------------------------------------------------------------------------
@@ -1775,5 +1781,110 @@ async fn shutdown_unblocks_a_dead_letter_flush_wedged_on_a_full_dlq() {
         remaining[0]
     );
 
+    broker.close().await;
+}
+
+define_topic!(
+    ShareTopic,
+    BatchMessage,
+    TopologyBuilder::new("inmem-batch-share").build()
+);
+
+/// Two batch consumers on one queue both get work when messages arrive a few
+/// at a time. A consumer that flushes within its own turn must not keep taking
+/// every new arrival from an idle peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_batch_consumers_share_messages_that_arrive_in_small_rounds() {
+    const ROUNDS: u32 = 50;
+    const PER_ROUND: u32 = 4;
+    let broker = Broker::<InMemory>::new(InMemoryConfig::default())
+        .await
+        .expect("connect inmemory");
+    broker.topology().declare::<ShareTopic>().await.unwrap();
+    let publisher = broker.publisher().await.unwrap();
+
+    let shutdown = CancellationToken::new();
+    let signal = Arc::new(Notify::new());
+    let handlers: Vec<RecordingBatchHandler> = (0..2)
+        .map(|_| RecordingBatchHandler {
+            signal: Arc::clone(&signal),
+            ..RecordingBatchHandler::new()
+        })
+        .collect();
+    let parked = Arc::new(AtomicUsize::new(0));
+    let runs: Vec<_> = handlers
+        .iter()
+        .map(|handler| {
+            let consumer = broker.batch_consumer();
+            let handler = handler.clone();
+            let shutdown = shutdown.clone();
+            let parked = Arc::clone(&parked);
+            let signal = Arc::clone(&signal);
+            tokio::spawn(async move {
+                let run = consumer.run::<ShareTopic, _>(
+                    handler,
+                    (),
+                    BatchConsumerOptions::new()
+                        .with_max_batch_size(4)
+                        .with_max_batch_age(Duration::from_millis(10))
+                        .with_shutdown(shutdown),
+                );
+                tokio::pin!(run);
+                // The first `Pending` means the consumer is waiting on the
+                // empty queue.
+                let mut announced = false;
+                std::future::poll_fn(|cx| {
+                    let poll = run.as_mut().poll(cx);
+                    if poll.is_pending() && !announced {
+                        announced = true;
+                        parked.fetch_add(1, Ordering::SeqCst);
+                        signal.notify_waiters();
+                    }
+                    poll
+                })
+                .await
+            })
+        })
+        .collect();
+    assert!(
+        wait_for(&signal, TIMEOUT, || parked.load(Ordering::SeqCst) == 2).await,
+        "both consumers reach the empty queue"
+    );
+
+    // Each round is fully delivered before the next is published, so every
+    // round arrives at consumers that are both idle.
+    let delivered = || handlers.iter().map(|h| h.seen().len()).sum::<usize>();
+    for round in 0..ROUNDS {
+        let start = round * PER_ROUND;
+        publish_seq::<ShareTopic>(&publisher, start..start + PER_ROUND).await;
+        let want = usize::try_from(start + PER_ROUND).unwrap();
+        assert!(
+            wait_for(&signal, TIMEOUT, || delivered() >= want).await,
+            "round {round} not delivered"
+        );
+    }
+    shutdown.cancel();
+    for run in runs {
+        tokio::time::timeout(TIMEOUT, run)
+            .await
+            .expect("consumer stops after shutdown")
+            .unwrap()
+            .unwrap();
+    }
+
+    let all: Vec<u32> = handlers
+        .iter()
+        .flat_map(RecordingBatchHandler::seen)
+        .collect();
+    assert_eq!(
+        sorted(&all),
+        (0..ROUNDS * PER_ROUND).collect::<Vec<_>>(),
+        "every message delivered exactly once"
+    );
+    let got: Vec<usize> = handlers.iter().map(|h| h.seen().len()).collect();
+    assert!(
+        got.iter().all(|n| *n > 0),
+        "both consumers must receive messages, got {got:?}"
+    );
     broker.close().await;
 }
