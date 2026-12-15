@@ -757,12 +757,12 @@ async fn run_fifo_shard<T, H>(
                 (Outcome::Reject, None)
             } else {
                 let raw = invoke_handler_caught::<T, H>(
-                    Arc::clone(&handler),
-                    Arc::clone(&ctx),
+                    &handler,
+                    &ctx,
                     &env,
                     options.max_message_size,
                     options.handler_timeout,
-                    options.handler_timeout_outcome.clone(),
+                    options.handler_timeout_outcome.as_ref(),
                     &shutdown,
                     &broker_shutdown,
                     T::topology().queue(),
@@ -2447,16 +2447,22 @@ where
 }
 
 /// Runs the handler with panic-catching and shutdown-awareness for paths
-/// that do not catch panics themselves (the FIFO shard loop). Returns `None` when
-/// shutdown aborts the in-flight handler — the caller must drop the message.
+/// that do not catch panics themselves (the FIFO shard loop). Returns `None`
+/// when shutdown cancels the in-flight handler — the caller must drop the
+/// message.
+///
+/// The handler runs on the caller's task: a shard waits for each result
+/// before the next message, so a spawned task would only add a spawn and a
+/// cross-thread wake. Losing the `select!` to shutdown drops the call, which
+/// cancels it at its next yield as aborting a task did.
 #[allow(clippy::too_many_arguments)]
 async fn invoke_handler_caught<T, H>(
-    handler: Arc<H>,
-    ctx: Arc<H::Context>,
+    handler: &H,
+    ctx: &H::Context,
     env: &Envelope,
     max_size: Option<usize>,
     timeout_opt: Option<Duration>,
-    timeout_outcome: Option<Outcome>,
+    timeout_outcome: Option<&Outcome>,
     shutdown: &CancellationToken,
     broker_shutdown: &CancellationToken,
     topic: &str,
@@ -2466,53 +2472,40 @@ where
     T: Topic,
     H: MessageHandler<T>,
 {
-    // Deserialize on the caller task so the spawned task only owns the
-    // already-decoded message + metadata — avoids cloning the full Envelope
-    // on every FIFO message.
     let (message, metadata) = match prepare_message::<T>(env, max_size, topic, group) {
         Ok(pair) => pair,
         Err(reason) => return Some((Outcome::Reject, Some(reason))),
     };
 
-    let topic_owned: std::sync::Arc<str> = std::sync::Arc::from(topic);
-    let group_owned: Option<std::sync::Arc<str>> = group.map(std::sync::Arc::from);
-    let _inflight = metrics::InflightGuard::new(topic_owned.clone(), group_owned.clone());
+    let _inflight = metrics::InflightGuard::from_refs(topic, group);
     let start = std::time::Instant::now();
+    let call = AssertUnwindSafe(run_handler::<T, H>(
+        handler,
+        ctx,
+        message,
+        metadata,
+        timeout_opt,
+        timeout_outcome,
+        topic,
+        group,
+    ))
+    .catch_unwind();
 
-    let mut join = tokio::spawn({
-        let topic_owned = topic_owned.clone();
-        let group_owned = group_owned.clone();
-        async move {
-            run_handler::<T, H>(
-                &handler,
-                &ctx,
-                message,
-                metadata,
-                timeout_opt,
-                timeout_outcome.as_ref(),
-                &topic_owned,
-                group_owned.as_deref(),
-            )
-            .await
-        }
-    });
-
-    let outcome_opt = tokio::select! {
+    let outcome = tokio::select! {
         biased;
-        _ = shutdown.cancelled() => { join.abort(); None }
-        _ = broker_shutdown.cancelled() => { join.abort(); None }
-        res = &mut join => Some(res.unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "handler task panicked — retrying message");
+        _ = shutdown.cancelled() => return None,
+        _ = broker_shutdown.cancelled() => return None,
+        res = call => res.unwrap_or_else(|payload| {
+            let panic = panic_message(payload.as_ref());
+            tracing::warn!(%panic, "handler panicked — retrying message");
             Outcome::Retry
-        })),
+        }),
     };
 
     let elapsed = start.elapsed().as_secs_f64();
-    if let Some(ref o) = outcome_opt {
-        metrics::record_consumed(&topic_owned, group_owned.as_deref(), o);
-        metrics::record_processing_duration(&topic_owned, group_owned.as_deref(), o, elapsed);
-    }
-    outcome_opt.map(|o| (o, None))
+    metrics::record_consumed(topic, group, &outcome);
+    metrics::record_processing_duration(topic, group, &outcome, elapsed);
+    Some((outcome, None))
 }
 
 // ---------------------------------------------------------------------------
@@ -3421,6 +3414,46 @@ mod tests {
         assert!(
             timed_out,
             "the hanging handler's timeout must fire while the reject waits on the full DLQ"
+        );
+    }
+
+    /// A sequenced shard runs each handler on its own task: it waits for the
+    /// result anyway, so a task per message only adds a spawn and a wake.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sequenced_handler_runs_on_the_calling_task() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let shutdown = CancellationToken::new();
+        let broker_shutdown = CancellationToken::new();
+        let call = tokio::spawn({
+            let seen = Arc::clone(&seen);
+            async move {
+                invoke_handler_caught::<BulkRefillTopic, _>(
+                    &TaskRecordingHandler { seen },
+                    &(),
+                    &envelope(b"m"),
+                    None,
+                    Some(Duration::from_secs(1)),
+                    None,
+                    &shutdown,
+                    &broker_shutdown,
+                    "bulk-refill",
+                    None,
+                )
+                .await
+            }
+        });
+        let caller = call.id();
+        let handled = call.await.expect("join");
+
+        assert!(
+            matches!(handled, Some((Outcome::Ack, None))),
+            "handled: {handled:?}"
+        );
+        let seen = seen.lock().expect("seen").clone();
+        assert_eq!(
+            seen,
+            vec![Some(caller)],
+            "the handler must run on the caller's task"
         );
     }
 }
