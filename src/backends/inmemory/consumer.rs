@@ -729,6 +729,9 @@ async fn run_fifo_shard<T, H>(
             }
 
             // Pop or await.
+            // Handlers run on this task and the buffer lock never waits, so a
+            // shard that is never short of work would otherwise never yield.
+            tokio::task::consume_budget().await;
             let env = match pop_or_wait(&shard, &shutdown, &broker_shutdown).await {
                 Some(e) => e,
                 None => continue 'outer,
@@ -3479,6 +3482,106 @@ mod tests {
         assert!(
             matches!(handled, Some((Outcome::Retry, None))),
             "handled: {handled:?}"
+        );
+    }
+
+    fn self_feeding_topology() -> &'static QueueTopology {
+        static TOPOLOGY: OnceLock<QueueTopology> = OnceLock::new();
+        TOPOLOGY.get_or_init(|| {
+            TopologyBuilder::new("fifo-self-feeding")
+                .sequenced(SequenceFailure::Skip)
+                .routing_shards(1)
+                .allow_message_loss()
+                .build()
+        })
+    }
+
+    struct SelfFeedingTopic;
+    impl Topic for SelfFeedingTopic {
+        type Message = FifoMsg;
+        type Codec = JsonCodec;
+        fn topology() -> &'static QueueTopology {
+            self_feeding_topology()
+        }
+        const SEQUENCE_KEY_FN: Option<fn(&Self::Message) -> String> = Some(Self::sequence_key);
+    }
+    impl SequencedTopic for SelfFeedingTopic {
+        fn sequence_key(msg: &FifoMsg) -> String {
+            msg.id.to_string()
+        }
+    }
+
+    fn keyed_envelope() -> Envelope {
+        let payload = serde_json::to_vec(&FifoMsg { id: 1 }).expect("encode");
+        let headers = HashMap::from([(X_SEQUENCE_KEY.to_string(), "1".to_string())]);
+        Envelope::new(Bytes::from(payload), headers)
+    }
+
+    /// Acks every message after putting a fresh one on its own shard, so the
+    /// shard never runs dry.
+    struct SelfFeedingHandler {
+        broker: InMemoryBroker,
+        shard: Arc<QueueState>,
+    }
+
+    impl MessageHandler<SelfFeedingTopic> for SelfFeedingHandler {
+        type Context = ();
+        async fn handle(&self, _: FifoMsg, _: MessageMetadata, _: &()) -> Outcome {
+            let _ = self.broker.enqueue(&self.shard, keyed_envelope()).await;
+            Outcome::Ack
+        }
+    }
+
+    /// A shard whose handlers finish without waiting, on a queue that never
+    /// empties, still lets other tasks on its runtime run: here, the one that
+    /// asks it to stop.
+    #[test]
+    fn a_busy_sequenced_shard_lets_other_tasks_run() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            rt.block_on(async {
+                let broker = InMemoryBroker::with_config(InMemoryConfig {
+                    default_capacity: 64,
+                });
+                let shard = broker.declare(&InMemoryTopologyDeclarer::shard_queue_name(
+                    self_feeding_topology().queue(),
+                    0,
+                ));
+                broker
+                    .enqueue(&shard, keyed_envelope())
+                    .await
+                    .expect("seed the shard");
+                let shutdown = CancellationToken::new();
+                let options = ConsumerOptionsInner::defaults_with_shutdown(shutdown.clone());
+                let canceller = tokio::spawn({
+                    let shutdown = shutdown.clone();
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        shutdown.cancel();
+                    }
+                });
+                let consumer = InMemoryConsumer::new(broker.clone());
+                let _ = consumer
+                    .run_fifo_with_inner::<SelfFeedingTopic, _>(
+                        SelfFeedingHandler {
+                            broker: broker.clone(),
+                            shard,
+                        },
+                        (),
+                        options,
+                    )
+                    .await;
+                let _ = canceller.await;
+            });
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the shard starved the task that stops it"
         );
     }
 }
