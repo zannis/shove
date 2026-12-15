@@ -1777,3 +1777,86 @@ async fn shutdown_unblocks_a_dead_letter_flush_wedged_on_a_full_dlq() {
 
     broker.close().await;
 }
+
+define_topic!(
+    ShareTopic,
+    BatchMessage,
+    TopologyBuilder::new("inmem-batch-share").build()
+);
+
+#[derive(Clone)]
+struct CountingBatchHandler {
+    count: Arc<AtomicUsize>,
+}
+
+impl BatchMessageHandler<ShareTopic> for CountingBatchHandler {
+    type Context = ();
+    async fn handle_batch(&self, batch: Vec<(BatchMessage, MessageMetadata)>, _: &()) -> Outcome {
+        self.count.fetch_add(batch.len(), Ordering::Relaxed);
+        Outcome::Ack
+    }
+}
+
+/// Two batch consumers on one queue both get work when messages arrive a few
+/// at a time. A consumer that flushes within its own turn must not keep taking
+/// every new arrival from an idle peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_batch_consumers_share_messages_that_arrive_in_small_rounds() {
+    let broker = Broker::<InMemory>::new(InMemoryConfig::default())
+        .await
+        .expect("connect inmemory");
+    broker.topology().declare::<ShareTopic>().await.unwrap();
+    let publisher = broker.publisher().await.unwrap();
+
+    let shutdown = CancellationToken::new();
+    let counts: Vec<Arc<AtomicUsize>> = (0..2).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+    let runs: Vec<_> = counts
+        .iter()
+        .map(|count| {
+            let consumer = broker.batch_consumer();
+            let handler = CountingBatchHandler {
+                count: Arc::clone(count),
+            };
+            let shutdown = shutdown.clone();
+            tokio::spawn(async move {
+                consumer
+                    .run::<ShareTopic, _>(
+                        handler,
+                        (),
+                        BatchConsumerOptions::new()
+                            .with_max_batch_size(4)
+                            .with_max_batch_age(Duration::from_millis(10))
+                            .with_shutdown(shutdown),
+                    )
+                    .await
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    for round in 0..50u32 {
+        publish_seq::<ShareTopic>(&publisher, round * 4..round * 4 + 4).await;
+        tokio::time::sleep(Duration::from_millis(3)).await;
+    }
+    let deadline = Instant::now() + TIMEOUT;
+    while counts
+        .iter()
+        .map(|c| c.load(Ordering::Relaxed))
+        .sum::<usize>()
+        < 200
+    {
+        assert!(Instant::now() < deadline, "every message delivered");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    shutdown.cancel();
+    for run in runs {
+        run.await.unwrap().ok();
+    }
+
+    let got: Vec<usize> = counts.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    assert!(
+        got.iter().all(|n| *n > 0),
+        "both consumers must receive messages, got {got:?}"
+    );
+    broker.close().await;
+}
