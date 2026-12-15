@@ -1,5 +1,6 @@
 //! Type-safe async pub/sub for Rust on top of RabbitMQ, AWS SNS/SQS, NATS
-//! JetStream, Apache Kafka, Redis/Valkey Streams, or an in-process broker.
+//! JetStream, Core NATS, Apache Kafka, Redis/Valkey Streams, or an in-process
+//! broker.
 //!
 //! # The `Broker<B>` pattern
 //!

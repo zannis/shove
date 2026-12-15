@@ -1,5 +1,5 @@
 import { defineConfig } from 'vocs'
-import { llmsIncludes } from './scripts/llms-includes'
+import { llms } from './scripts/llms'
 
 const siteUrl = 'https://shove.rs'
 const description =
@@ -28,7 +28,7 @@ export default defineConfig({
   rootDir: 'docs',
   llms: { generateMarkdown: true },
   vite: {
-    plugins: [llmsIncludes({ rootDir: 'docs' })],
+    plugins: [llms({ rootDir: 'docs', siteUrl, title: 'shove', summary: description })],
   },
   head({ path }) {
     const canonical = `${siteUrl}${path}`
