@@ -1,10 +1,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroUsize;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as SyncMutex, MutexGuard, PoisonError};
 
 use dashmap::DashMap;
-use std::sync::{Mutex as SyncMutex, MutexGuard, PoisonError};
 
 use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
@@ -66,7 +65,7 @@ pub(super) struct QueueState {
     /// waiting consumer on its own thread; an async lock hands off by waking
     /// the next waiter on the releasing thread, which piles consumers onto
     /// one worker.
-    pub buffer: SyncMutex<VecDeque<Envelope>>,
+    buffer: SyncMutex<VecDeque<Envelope>>,
     pub ready: Notify,
     pub space: Notify,
     pub capacity: usize,
@@ -438,9 +437,8 @@ impl QueueState {
     /// Returns an empty `Vec` (no allocation) when the buffer is empty or
     /// `max` is zero; never waits. Callers are the concurrent loop's refill
     /// and the batch consumer's opportunistic drain; the batch consumer's
-    /// awaiting single-pop loop (`pop_one` in `consumer.rs`) keeps the same triple inline for the one-envelope case
-    /// because its no-await-after-lock tail is load-bearing inside a
-    /// `select!` arm — the two sites cross-reference each other.
+    /// single-pop loop (`pop_one` in `consumer.rs`) applies the same
+    /// accounting inline.
     pub(super) fn drain_up_to(&self, max: usize) -> Vec<Envelope> {
         let out = {
             let mut buf = self.buffer();

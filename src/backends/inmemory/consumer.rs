@@ -23,7 +23,7 @@ use crate::backend::batch_consumer::{
     BatchConsumerOptionsInner, BatchSettlement, settle_batch_outcome,
 };
 use crate::backend::broadcast::BROADCAST_DEFER_DELAY;
-use crate::backend::handler_timeout::timeout_lazy;
+use crate::backend::handler_guard::{panic_message, timeout_lazy};
 use crate::consumer::validate_message_size;
 use crate::consumer_supervisor::{SupervisorOutcome, drive_fifo_until_timeout};
 use crate::error::{Result, ShoveError};
@@ -266,20 +266,18 @@ where
     H: MessageHandler<T>,
 {
     let topology = T::topology();
-    let handler = Arc::new(handler);
-    let ctx = Arc::new(ctx);
-
     let prefetch = options.prefetch_count.max(1) as usize;
     let shutdown = options.shutdown.clone();
     let broker_shutdown = broker.shutdown_token().clone();
+    let group = options.consumer_group.as_deref();
+    let timeout_outcome = options.handler_timeout_outcome.as_ref();
 
     // Handlers run on this task rather than one spawned task each: spawned
     // per delivery, they spread over every worker and their completions
-    // contend across all of them. `catch_unwind` is the panic boundary; the
-    // envelope stays in `envelopes`, keyed by ticket, so a panicked handler's
-    // message can still be routed as a retry.
+    // contend across all of them. `catch_unwind` is the panic boundary, and
+    // each future hands its envelope back so a panicked message can still be
+    // routed as a retry.
     let mut inflight = FuturesUnordered::new();
-    let mut envelopes: HashMap<u64, Envelope> = HashMap::new();
     let mut pending: BTreeMap<u64, (Envelope, Handled)> = BTreeMap::new();
     let mut next_ticket: u64 = 0;
     let mut next_route: u64 = 0;
@@ -313,31 +311,23 @@ where
         for env in pulled {
             let ticket = next_ticket;
             next_ticket = next_ticket.wrapping_add(1);
-
-            let handler_clone = Arc::clone(&handler);
-            let ctx_clone = Arc::clone(&ctx);
-            let max_size = options.max_message_size;
-            let timeout_opt = options.handler_timeout;
-            let timeout_outcome = options.handler_timeout_outcome.clone();
-            let env_for_task = env.clone();
-            let group = options.consumer_group.clone();
-
+            let (handler, ctx) = (&handler, &ctx);
+            let (max_size, timeout_opt) = (options.max_message_size, options.handler_timeout);
             inflight.push(async move {
                 let handled = AssertUnwindSafe(invoke_handler::<T, H>(
-                    handler_clone,
-                    ctx_clone,
-                    &env_for_task,
+                    handler,
+                    ctx,
+                    &env,
                     max_size,
                     timeout_opt,
                     timeout_outcome,
-                    T::topology().queue(),
-                    group.as_deref(),
+                    topology.queue(),
+                    group,
                 ))
                 .catch_unwind()
                 .await;
-                (ticket, handled)
+                (ticket, env, handled)
             });
-            envelopes.insert(ticket, env);
         }
 
         let ready_notified = queue.ready.notified();
@@ -349,44 +339,28 @@ where
             _ = broker_shutdown.cancelled() => break,
             done = inflight.next(), if !inflight.is_empty() => {
                 let Some(first) = done else { continue };
-                collect_finished(first, &mut envelopes, &mut pending);
+                collect_finished(first, &mut pending);
                 while let Some(Some(next)) = inflight.next().now_or_never() {
-                    collect_finished(next, &mut envelopes, &mut pending);
+                    collect_finished(next, &mut pending);
                 }
-                // Settling can wait (a full DLQ, a redelivery). The handlers
-                // still in flight run on this task, so keep polling them, and
-                // their timeouts, meanwhile; any that finish are settled by a
-                // further pass.
                 loop {
-                    let mut finished = Vec::new();
-                    {
-                        let settle = drain_pending(
-                            &broker,
-                            topology,
-                            &queue,
-                            &mut pending,
-                            &mut next_route,
-                            &options,
-                            subscription_closed.as_ref(),
-                            &mut survivors,
-                            &redeliveries,
-                        );
-                        tokio::pin!(settle);
-                        loop {
-                            tokio::select! {
-                                biased;
-                                () = &mut settle => break,
-                                Some(done) = inflight.next(), if !inflight.is_empty() => {
-                                    finished.push(done);
-                                }
-                            }
-                        }
-                    }
+                    let settle = drain_pending(
+                        &broker,
+                        topology,
+                        &queue,
+                        &mut pending,
+                        &mut next_route,
+                        &options,
+                        subscription_closed.as_ref(),
+                        &mut survivors,
+                        &redeliveries,
+                    );
+                    let finished = settle_polling(settle, &mut inflight).await;
                     if finished.is_empty() {
                         break;
                     }
                     for done in finished {
-                        collect_finished(done, &mut envelopes, &mut pending);
+                        collect_finished(done, &mut pending);
                     }
                 }
                 if inflight.is_empty() {
@@ -403,7 +377,7 @@ where
 
     // Graceful drain.
     while let Some(res) = inflight.next().await {
-        collect_finished(res, &mut envelopes, &mut pending);
+        collect_finished(res, &mut pending);
     }
     drain_pending(
         &broker,
@@ -436,24 +410,36 @@ where
     Ok(())
 }
 
-/// File one finished handler under its ticket in `pending`, recovering the
-/// envelope from `envelopes`. A panicked handler is filed as a `Retry`.
+/// File one finished handler's outcome under its ticket in `pending`. A
+/// panicked handler is filed as a `Retry`.
 fn collect_finished(
-    (ticket, handled): (u64, std::thread::Result<Handled>),
-    envelopes: &mut HashMap<u64, Envelope>,
+    (ticket, env, handled): (u64, Envelope, std::thread::Result<Handled>),
     pending: &mut BTreeMap<u64, (Envelope, Handled)>,
 ) {
-    let Some(env) = envelopes.remove(&ticket) else {
-        tracing::error!(ticket, "finished handler without a tracked envelope");
-        return;
-    };
-    match handled {
-        Ok(handled) => {
-            pending.insert(ticket, (env, handled));
-        }
-        Err(_) => {
-            tracing::warn!(ticket, "handler panicked — retrying message");
-            pending.insert(ticket, (env, (Outcome::Retry, None)));
+    let handled = handled.unwrap_or_else(|payload| {
+        let panic = panic_message(payload.as_ref());
+        tracing::warn!(ticket, %panic, "handler panicked — retrying message");
+        (Outcome::Retry, None)
+    });
+    pending.insert(ticket, (env, handled));
+}
+
+/// Run `settle` to completion while still polling `inflight`, returning the
+/// handlers that finished meanwhile. Settling can wait (a full DLQ, a
+/// redelivery), and the handlers run on the same task, so they and their
+/// timeouts would otherwise stall behind it.
+async fn settle_polling<S, F>(settle: S, inflight: &mut FuturesUnordered<F>) -> Vec<F::Output>
+where
+    S: Future<Output = ()>,
+    F: Future,
+{
+    let mut finished = Vec::new();
+    tokio::pin!(settle);
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut settle => return finished,
+            Some(done) = inflight.next(), if !inflight.is_empty() => finished.push(done),
         }
     }
 }
@@ -1490,9 +1476,8 @@ async fn route_reject(
 ///
 /// The bulk counterpart is `QueueState::drain_up_to` (client.rs), which the
 /// opportunistic drain uses; it applies the same accounting under one lock
-/// for many envelopes. This single-pop loop stays inline because the
-/// no-await-after-lock tail above is what a shared awaiting helper could not
-/// promise — the two sites cross-reference each other.
+/// for many envelopes. This single-pop path stays inline to avoid that
+/// function's `Vec` for one envelope.
 async fn pop_one(queue: &QueueState) -> Envelope {
     loop {
         let notified = queue.ready.notified();
@@ -2391,12 +2376,12 @@ type Handled = (Outcome, Option<metrics::FailReason>);
 /// [`handler_timeout_outcome`].
 #[allow(clippy::too_many_arguments)]
 async fn run_handler<T, H>(
-    handler: Arc<H>,
-    ctx: Arc<H::Context>,
+    handler: &H,
+    ctx: &H::Context,
     message: T::Message,
     metadata: MessageMetadata,
     timeout_opt: Option<Duration>,
-    timeout_outcome: Option<Outcome>,
+    timeout_outcome: Option<&Outcome>,
     topic: &str,
     group: Option<&str>,
 ) -> Outcome
@@ -2406,17 +2391,17 @@ where
 {
     match timeout_opt {
         Some(timeout_dur) => {
-            match timeout_lazy(timeout_dur, handler.handle(message, metadata, &ctx)).await {
+            match timeout_lazy(timeout_dur, handler.handle(message, metadata, ctx)).await {
                 Ok(o) => o,
                 Err(_) => {
-                    let resolved = handler_timeout_outcome(timeout_outcome);
+                    let resolved = handler_timeout_outcome(timeout_outcome.cloned());
                     tracing::warn!(timeout = ?timeout_dur, outcome = ?resolved, "handler timed out");
                     metrics::record_failed(topic, group, metrics::FailReason::Timeout);
                     resolved
                 }
             }
         }
-        None => handler.handle(message, metadata, &ctx).await,
+        None => handler.handle(message, metadata, ctx).await,
     }
 }
 
@@ -2424,12 +2409,12 @@ where
 /// (the concurrent path wraps it in `catch_unwind`).
 #[allow(clippy::too_many_arguments)]
 async fn invoke_handler<T, H>(
-    handler: Arc<H>,
-    ctx: Arc<H::Context>,
+    handler: &H,
+    ctx: &H::Context,
     env: &Envelope,
     max_size: Option<usize>,
     timeout_opt: Option<Duration>,
-    timeout_outcome: Option<Outcome>,
+    timeout_outcome: Option<&Outcome>,
     topic: &str,
     group: Option<&str>,
 ) -> Handled
@@ -2499,12 +2484,12 @@ where
         let group_owned = group_owned.clone();
         async move {
             run_handler::<T, H>(
-                handler,
-                ctx,
+                &handler,
+                &ctx,
                 message,
                 metadata,
                 timeout_opt,
-                timeout_outcome,
+                timeout_outcome.as_ref(),
                 &topic_owned,
                 group_owned.as_deref(),
             )
@@ -3147,15 +3132,17 @@ mod tests {
         }
     }
 
-    async fn wait_for_in_flight(queue: &QueueState, want: u64) -> u64 {
+    /// Poll `done` until it holds or two seconds pass.
+    async fn wait_until(mut done: impl FnMut() -> bool) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            let seen = queue.in_flight.load(Ordering::Acquire);
-            if seen == want || tokio::time::Instant::now() >= deadline {
-                return seen;
-            }
+        while !done() && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
+    }
+
+    async fn wait_for_in_flight(queue: &QueueState, want: u64) -> u64 {
+        wait_until(|| queue.in_flight.load(Ordering::Acquire) == want).await;
+        queue.in_flight.load(Ordering::Acquire)
     }
 
     /// Handlers that finish together all settle before the consumer goes
@@ -3268,10 +3255,7 @@ mod tests {
         ));
         let consumer_task = run.id();
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while seen.lock().expect("seen").len() < 16 && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+        wait_until(|| seen.lock().expect("seen").len() >= 16).await;
         shutdown.cancel();
         run.await.expect("join").expect("consumer run");
 
@@ -3427,10 +3411,7 @@ mod tests {
             None,
         ));
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while !hang_dropped.load(Ordering::Acquire) && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        wait_until(|| hang_dropped.load(Ordering::Acquire)).await;
         let timed_out = hang_dropped.load(Ordering::Acquire);
 
         broker.shutdown();

@@ -1,5 +1,7 @@
-//! A handler timeout that costs nothing when the handler does not wait.
+//! Pieces every backend's handler call shares: the timeout and the text of a
+//! caught panic.
 
+use std::any::Any;
 use std::future::{Future, poll_fn};
 use std::pin::pin;
 use std::task::Poll;
@@ -7,6 +9,16 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 use tokio::time::error::Elapsed;
+
+/// The text a panic was raised with, whether it was given a literal or a
+/// formatted string.
+pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a panic payload that is no text".to_string())
+}
 
 /// [`tokio::time::timeout`], with the timer armed only if `fut` is still
 /// pending after its first poll.

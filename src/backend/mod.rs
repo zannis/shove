@@ -14,9 +14,10 @@ pub(crate) mod consumer;
     feature = "inmemory",
     feature = "kafka",
     feature = "nats",
-    feature = "nats-core"
+    feature = "nats-core",
+    feature = "redis-streams"
 ))]
-pub(crate) mod handler_timeout;
+pub(crate) mod handler_guard;
 #[cfg(any(feature = "kafka", feature = "nats", feature = "nats-core"))]
 pub(crate) mod invoke;
 pub(crate) mod options_inner;
