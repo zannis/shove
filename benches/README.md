@@ -148,8 +148,9 @@ Reading the verdicts:
 
 The ladder's producer runs inside the harness process and contends with the
 consumers for the host, so a rung it cannot hold says nothing about the
-consumers: on this host every Kafka cell topped out producer-bound, which is
-why the ceiling comes from the drain. A rung never supplies a throughput
+consumers: on this host every Kafka cell of the pass that introduced the
+drain topped out producer-bound, which is why the ceiling comes from the
+drain. A rung never supplies a throughput
 point: the throughput charts publish the consume flows from drain rows only,
 and a cell with rungs but no drain row is withheld and captioned as such.
 The ladder feeds the dispatch-latency chart alone, and only through rungs
@@ -276,8 +277,8 @@ that Redis cell draw from a 130-270k band, which is why the deficit is not a
 stable rate to reason from. The effect needs a loop that is both
 single-threaded and mostly idle: it is absent at 64 KiB, where 32 MB of reply
 per cycle keeps the core busy and that 1c row runs 1.23x its `consume_parallel`
-instead; absent on Kafka, whose per-cycle client work is heavier; and absent
-in-process, with no broker and no VM in the cycle.
+instead; absent on Kafka in the 0.14.0 document, whose per-cycle client work
+is heavier; and absent in-process, with no broker and no VM in the cycle.
 
 Nothing in the harness compensates for it. A keep-awake companion would make
 every cell measure a host state the published rows do not have, so the choice
