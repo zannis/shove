@@ -1,0 +1,54 @@
+---
+title: "When to use shove, and when to use something else"
+description: "Should you use shove, or lapin, rdkafka, async-nats and the AWS SDK directly? When shove fits a Rust service, when it doesn't, and how it compares to apalis and omniqueue."
+---
+
+# When to use shove
+
+`shove` is a layer over the Rust broker clients: [`lapin`](https://crates.io/crates/lapin) for RabbitMQ, [`rdkafka`](https://crates.io/crates/rdkafka) for Kafka, [`async-nats`](https://crates.io/crates/async-nats) for NATS, the AWS SDK for SNS and SQS, and [`redis`](https://crates.io/crates/redis) for Redis and Valkey Streams. It adds the parts every service ends up writing on top of a client: typed topics, retries with backoff, dead-letter queues, ordering, scaling and shutdown. This page is for deciding whether that layer is worth it for you.
+
+## Use shove when
+
+- **Several services exchange events through a broker**, and each one would otherwise write its own retry, dead-letter and shutdown code.
+- **Failures need a policy.** A handler returns `Retry`, `Reject` or `Defer`, and shove routes the message through hold queues with escalating backoff or to a dead-letter queue. See [Retries, Hold Queues & DLQs](/guides/retries).
+- **Some messages must arrive in order per key**, such as ledger entries or state transitions for one account. See [Sequenced Topics](/guides/sequenced).
+- **Load varies**, and consumer count should follow queue depth or consumer lag. See [Consumer Groups & Autoscaling](/guides/groups).
+- **Tests should run without Docker.** The in-process backend runs the same topics and handlers in memory, so a test exercises the real retry and DLQ paths. See [In-process](/backends/inmemory).
+- **The broker may change.** The topic and handler code stays the same across RabbitMQ, AWS SNS+SQS, NATS JetStream, Core NATS, Kafka, Redis/Valkey Streams and in-process. Moving between them means changing one marker type and one config struct. See [The Broker\<B\> Pattern](/concepts/broker).
+
+## Use something else when
+
+| Your situation | Use instead |
+| --- | --- |
+| One queue, one consumer, little retry logic | The broker client directly: `lapin`, `rdkafka`, `async-nats`, `aws-sdk-sqs` or `redis` |
+| Background jobs: scheduled or cron work, job state kept in a database | A job queue such as [`apalis`](https://crates.io/crates/apalis) |
+| Stream processing: windows, joins, aggregations over a stream | A stream-processing engine; shove delivers messages to handlers and does no computation across them |
+| Request/reply between services | An RPC framework such as gRPC; shove is one-way pub/sub |
+| A broker shove has no backend for, such as Google Pub/Sub, Azure Service Bus, MQTT or Pulsar | That broker's client, or another abstraction that covers it |
+| Exactly-once side effects on a broker other than RabbitMQ | Idempotent handlers. shove delivers at least once on every backend, and only RabbitMQ has an opt-in [exactly-once mode](/guides/exactly-once) |
+| Broker features that shove's backend for that broker doesn't expose | The broker client directly |
+
+## Should I use shove or the broker client directly?
+
+Use the client directly when the messaging is simple and will stay simple. A client gives you publish and subscribe; everything after a failed handler is yours to build. In practice that means hold queues or delayed redelivery, a dead-letter queue and the rules for when to use it, a retry budget, handler timeouts, graceful shutdown that waits for in-flight work, and health checks.
+
+Use shove once you would otherwise write those parts, or write them a second time for another service or broker. shove calls the same clients underneath, so it adds no new network path. Each backend's tuning knobs are covered in [Backend Ops Notes](/ops/backends).
+
+## How does shove compare to other Rust crates?
+
+| Crate | What it describes itself as | How it relates to shove |
+| --- | --- | --- |
+| [`apalis`](https://crates.io/crates/apalis) | Background task processing | A job queue for background tasks. shove is service-to-service pub/sub. |
+| [`omniqueue`](https://crates.io/crates/omniqueue) | An abstraction layer over queue backends | Also one API over several queue backends. Compare backend coverage and the retry, DLQ and ordering features against your needs. |
+| [`lapin`](https://crates.io/crates/lapin), [`rdkafka`](https://crates.io/crates/rdkafka), [`async-nats`](https://crates.io/crates/async-nats) | Broker clients | shove's RabbitMQ, Kafka and NATS backends are built on them. |
+
+## Delivery guarantees at a glance
+
+- **At least once** on RabbitMQ, AWS SNS+SQS, NATS JetStream, Kafka, Redis/Valkey Streams and in-process. Handlers must be idempotent. See [Outcomes & Delivery](/concepts/outcomes).
+- **At most once** on Core NATS, where the server stores nothing. See [Core NATS](/backends/nats-core).
+- **Exactly once** on RabbitMQ with the opt-in transactional mode, at a throughput cost. See [Exactly-Once](/guides/exactly-once).
+
+## Next steps
+
+- [Getting Started](/getting-started): a publisher and consumer running in 60 seconds, with no broker.
+- [Choosing a backend](/backends/choosing): which broker fits your stack.
