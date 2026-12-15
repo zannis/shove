@@ -482,6 +482,93 @@ async fn an_exhausted_budget_stays_spent_when_the_dlq_refuses_it() {
     );
 }
 
+define_topic!(
+    ExhaustStuckTopic,
+    Msg,
+    TopologyBuilder::new("sqs-xdlq-exhaust-stuck")
+        .dlq()
+        .hold_queue(Duration::from_secs(1))
+        .build()
+);
+
+/// Retries, and stops the consumer on its first run.
+#[derive(Clone, Default)]
+struct RetryThenStop {
+    runs: Arc<AtomicU32>,
+    stop: Arc<std::sync::OnceLock<CancellationToken>>,
+}
+
+impl MessageHandler<ExhaustStuckTopic> for RetryThenStop {
+    type Context = ();
+    async fn handle(&self, _: Msg, _: MessageMetadata, _: &()) -> Outcome {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        if let Some(stop) = self.stop.get() {
+            stop.cancel();
+        }
+        Outcome::Retry
+    }
+}
+
+#[tokio::test]
+async fn a_spent_message_nobody_could_take_is_released_at_once() {
+    let f = Fixture::start().await;
+    f.declare::<ExhaustStuckTopic>().await;
+    f.sqs
+        .delete_queue()
+        .queue_url(f.url("sqs-xdlq-exhaust-stuck-dlq").await)
+        .send()
+        .await
+        .expect("delete DLQ");
+    // A body at the queue's size cap: the re-send past the budget adds an
+    // `x-retry-count` attribute, which SQS refuses, so the dead letter and the
+    // re-send both fail.
+    let url = f.url("sqs-xdlq-exhaust-stuck").await;
+    f.sqs
+        .set_queue_attributes()
+        .queue_url(&url)
+        .attributes(QueueAttributeName::MaximumMessageSize, "1024")
+        .send()
+        .await
+        .expect("cap message size");
+    let head = r#"{"seq":5,"pad":""#;
+    let tail = r#""}"#;
+    let pad = "x".repeat(1024 - head.len() - tail.len());
+    f.sqs
+        .send_message()
+        .queue_url(&url)
+        .message_body(format!("{head}{pad}{tail}"))
+        .send()
+        .await
+        .expect("send");
+
+    let handler = RetryThenStop::default();
+    let (shutdown, handle) = run_consumer::<ExhaustStuckTopic, _>(&f, handler.clone(), 0);
+    handler.stop.set(shutdown).expect("stop set once");
+    tokio::time::timeout(TIMEOUT, handle)
+        .await
+        .expect("consumer stopped")
+        .expect("consumer task")
+        .ok();
+    assert_eq!(handler.runs.load(Ordering::SeqCst), 1);
+
+    // The queue's visibility timeout is 30s; a released message is back now.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut back = false;
+    while !back && Instant::now() < deadline {
+        back = !f
+            .sqs
+            .receive_message()
+            .queue_url(&url)
+            .wait_time_seconds(1)
+            .send()
+            .await
+            .expect("receive")
+            .messages()
+            .is_empty();
+    }
+    assert!(back, "the message should be visible again at once");
+}
+
 // ---------------------------------------------------------------------------
 // Pre-handler drop: an undecodable body
 // ---------------------------------------------------------------------------

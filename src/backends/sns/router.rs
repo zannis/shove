@@ -551,7 +551,7 @@ pub(crate) async fn route_exhausted(
     body: &str,
     message_attributes: &std::collections::HashMap<String, MessageAttributeValue>,
     retry_count: u32,
-) {
+) -> bool {
     resend_to_queue(
         sqs,
         queue_url,
@@ -561,7 +561,7 @@ pub(crate) async fn route_exhausted(
         next_retry_count(retry_count),
         0,
     )
-    .await;
+    .await
 }
 
 /// Change message visibility timeout for retry with escalating delay.
@@ -833,10 +833,11 @@ pub(crate) async fn route_requeue(
 }
 
 /// Delete the original message and re-send it to the same queue with
-/// updated message attributes and an optional delay.
+/// updated message attributes and an optional delay. Returns whether the copy
+/// was sent.
 ///
 /// On send failure the original is NOT deleted — it will return via
-/// its visibility timeout.
+/// its visibility timeout, unless the caller releases it sooner.
 async fn resend_to_queue(
     sqs: &aws_sdk_sqs::Client,
     queue_url: &str,
@@ -845,13 +846,19 @@ async fn resend_to_queue(
     existing_attrs: &std::collections::HashMap<String, MessageAttributeValue>,
     retry_count: u32,
     delay_seconds: i32,
-) {
+) -> bool {
     // Clone existing attributes and set/overwrite x-retry-count.
-    let retry_attr = MessageAttributeValue::builder()
+    let retry_attr = match MessageAttributeValue::builder()
         .data_type("String")
         .string_value(retry_count.to_string())
         .build()
-        .expect("building MessageAttributeValue should not fail");
+    {
+        Ok(attr) => attr,
+        Err(e) => {
+            error!(queue_url, error = %e, "failed to build the retry-count attribute");
+            return false;
+        }
+    };
 
     let mut req = sqs
         .send_message()
@@ -883,6 +890,7 @@ async fn resend_to_queue(
                 );
                 record_backend_error(BackendLabel::SnsSqs, BackendErrorKind::Ack);
             }
+            true
         }
         Err(e) => {
             // Send failed — do NOT delete, original returns via visibility timeout.
@@ -893,6 +901,7 @@ async fn resend_to_queue(
                 delay_seconds,
                 "failed to re-send message to queue"
             );
+            false
         }
     }
 }

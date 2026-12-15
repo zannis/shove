@@ -1038,7 +1038,7 @@ async fn route_outcome(
                         max_retries,
                         "message exceeded max retries, re-sending it past its budget"
                     );
-                    router::route_exhausted(
+                    let resent = router::route_exhausted(
                         sqs,
                         queue_url,
                         receipt_handle,
@@ -1047,6 +1047,9 @@ async fn route_outcome(
                         retry_count,
                     )
                     .await;
+                    if !resent {
+                        router::route_requeue(sqs, queue_url, receipt_handle).await;
+                    }
                 }
             }
             reason => {
