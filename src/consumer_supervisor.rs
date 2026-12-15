@@ -91,43 +91,6 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// Wraps a consumer group member's task so that its end before `shutdown`
-/// cancels `exits`. Aborting the wrapper aborts the task, and a panic in the
-/// task resurfaces as the wrapper's own.
-#[allow(dead_code)] // every caller is feature-gated
-pub(crate) fn watch_member(
-    handle: tokio::task::JoinHandle<()>,
-    shutdown: &CancellationToken,
-    exits: &CancellationToken,
-) -> tokio::task::JoinHandle<()> {
-    let (shutdown, exits) = (shutdown.clone(), exits.clone());
-    let abort_guard = AbortOnDrop(handle.abort_handle());
-    tokio::spawn(async move {
-        let _abort_guard = abort_guard;
-        let ended = handle.await;
-        if !shutdown.is_cancelled() {
-            exits.cancel();
-        }
-        if let Err(e) = ended
-            && e.is_panic()
-        {
-            std::panic::resume_unwind(e.into_panic());
-        }
-    })
-}
-
-/// Completes once any of `tokens` is cancelled; never with none given.
-#[allow(dead_code)] // every caller is feature-gated
-pub(crate) async fn any_cancelled(tokens: Vec<CancellationToken>) {
-    let mut waits = JoinSet::new();
-    for token in tokens {
-        waits.spawn(token.cancelled_owned());
-    }
-    if waits.join_next().await.is_none() {
-        std::future::pending::<()>().await;
-    }
-}
-
 /// Awaits a FIFO shard's task from inside a wrapper task: an abort of the
 /// shard reads as `Ok(())`, a panic resurfaces as the wrapper's own, and
 /// aborting the wrapper aborts the shard instead of detaching it.
@@ -146,13 +109,13 @@ fn shard_task(
 }
 
 /// Awaits every shard of a FIFO group member and hands each result to
-/// `on_end` as it lands. A shard that ends while `shutdown` is still live
-/// cancels `exits` at once, so the group stops without waiting on the others.
+/// `on_end` as it lands. A shard that ends while `shutdown`, the member's
+/// own token, is still live cancels it, so the other shards drain and the
+/// member ends: the group then respawns the whole member, that shard with it.
 #[allow(dead_code)] // every caller is feature-gated
 pub(crate) async fn join_shards(
     handles: Vec<tokio::task::JoinHandle<Result<()>>>,
     shutdown: &CancellationToken,
-    exits: &CancellationToken,
     mut on_end: impl FnMut(std::result::Result<Result<()>, JoinError>),
 ) {
     let mut shards = JoinSet::new();
@@ -160,10 +123,10 @@ pub(crate) async fn join_shards(
         shards.spawn(shard_task(handle));
     }
     while let Some(res) = shards.join_next().await {
-        // Recorded before it is reported, so a drain that aborts at once keeps it.
         on_end(res);
         if !shutdown.is_cancelled() {
-            exits.cancel();
+            tracing::warn!("a sequenced shard ended before shutdown; restarting its shard set");
+            shutdown.cancel();
         }
     }
 }
@@ -625,41 +588,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn join_shards_records_a_shard_before_reporting_its_exit() {
+    async fn join_shards_ends_the_member_when_one_shard_ends_early() {
         let shutdown = CancellationToken::new();
-        let exits = CancellationToken::new();
-        let recorded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let drained = Arc::new(AtomicBool::new(false));
         let failing = tokio::spawn(async { Err(ShoveError::Topology("shard ended".into())) });
         let survivor = tokio::spawn({
-            let shutdown = shutdown.clone();
+            let (shutdown, drained) = (shutdown.clone(), Arc::clone(&drained));
             async move {
                 shutdown.cancelled().await;
+                drained.store(true, Ordering::SeqCst);
                 Ok(())
             }
         });
-        let member = tokio::spawn({
-            let (shutdown, exits, recorded) =
-                (shutdown.clone(), exits.clone(), Arc::clone(&recorded));
-            async move {
-                join_shards(vec![failing, survivor], &shutdown, &exits, |res| {
-                    if matches!(res, Ok(Err(_))) {
-                        recorded.fetch_add(1, Ordering::SeqCst);
-                    }
-                })
-                .await;
-            }
-        });
+        let mut errors = 0usize;
 
-        exits.cancelled().await;
-        // A drain with no grace aborts the member as soon as the exit is seen.
-        member.abort();
-        let _ = member.await;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            join_shards(vec![failing, survivor], &shutdown, |res| {
+                if matches!(res, Ok(Err(_))) {
+                    errors += 1;
+                }
+            }),
+        )
+        .await
+        .expect("the member ends once one shard has");
 
-        assert_eq!(
-            recorded.load(Ordering::SeqCst),
-            1,
-            "the shard that triggered the exit is recorded before the exit is reported"
+        assert_eq!(errors, 1);
+        assert!(
+            shutdown.is_cancelled(),
+            "the member's own token is cancelled"
         );
+        assert!(drained.load(Ordering::SeqCst), "the other shard drained");
     }
 
     #[tokio::test]

@@ -22,7 +22,7 @@ use crate::backend::{
     capability::{HasAutoscaling, HasBatchConsumption, HasBroadcast, HasCoordinatedGroups},
     sealed,
 };
-use crate::consumer_supervisor::{ShutdownTally, SupervisorOutcome, any_cancelled};
+use crate::consumer_supervisor::{ShutdownTally, SupervisorOutcome};
 use crate::error::Result;
 use crate::handler::{BatchMessageHandler, MessageHandler};
 use crate::markers::Kafka;
@@ -352,9 +352,7 @@ impl RegistryImpl for KafkaConsumerGroupRegistry {
         }
     }
 
-    const AUTOSCALER_RESPAWNS_MEMBERS: bool = true;
-
-    fn member_exited(&self) -> impl Future<Output = ()> + Send + 'static {
-        any_cancelled(self.member_exit_tokens())
+    fn respawn_dead_members(&mut self) -> bool {
+        Self::respawn_dead_members(self)
     }
 }

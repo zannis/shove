@@ -623,9 +623,6 @@ impl<S: KafkaQueueStatsProvider> AutoscalerBackend for KafkaAutoscalerBackend<S>
                 .groups_mut()
                 .get_mut(group)
                 .ok_or_else(|| ShoveError::Topology(format!("group not found: {group}")))?;
-            // Supervision piggybacks the poll cadence: respawn dead members
-            // before reading counts so the metrics reflect the topped-up group.
-            g.ensure_min();
             (
                 g.queue().to_owned(),
                 g.group_id().to_owned(),
@@ -1206,7 +1203,6 @@ mod tests {
             error_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             panic_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             retiring: Vec::new(),
-            member_exits: CancellationToken::new(),
             respawn: RespawnSupervisor::default(),
         };
         if started {
@@ -1553,7 +1549,6 @@ mod tests {
             error_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             panic_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             retiring: Vec::new(),
-            member_exits: CancellationToken::new(),
             respawn: RespawnSupervisor::default(),
         };
 

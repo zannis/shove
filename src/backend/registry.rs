@@ -88,21 +88,17 @@ pub(crate) trait RegistryImpl: Send {
         drain_timeout: Duration,
     ) -> impl Future<Output = SupervisorOutcome> + Send;
 
-    /// Completes when a member task of any registered group ends while its own
-    /// shutdown token is still live: a member that failed, panicked or
-    /// returned on its own, as opposed to one cancelled by `scale_down` or a
-    /// drain.
-    fn member_exited(&self) -> impl Future<Output = ()> + Send + 'static;
+    /// One supervision tick: in every group, put back members that ended
+    /// without having been scaled down or drained, within the respawn
+    /// backoff. Returns `false` once a group's respawn breaker has opened.
+    fn respawn_dead_members(&mut self) -> bool;
 
-    /// Whether the backend's autoscaler tops a group back up when a member
-    /// ends, so an autoscaled group keeps running past a member's exit
-    /// rather than stop on it.
-    const AUTOSCALER_RESPAWNS_MEMBERS: bool = false;
-
-    /// Start every group, then wait until `signal` resolves, the
-    /// cancellation token fires or a member task ends on its own
-    /// ([`member_exited`](Self::member_exited)). Then cancel the token and drain
-    /// in-flight work within `drain_timeout`, returning the tally.
+    /// Start every group, then supervise them until `signal` resolves or the
+    /// cancellation token fires, putting back members that end on their own.
+    /// Then cancel the token and drain in-flight work within
+    /// `drain_timeout`, returning the tally. If a group's respawn breaker
+    /// opens first, the groups drain the same way and the outcome carries an
+    /// error.
     ///
     /// `drain_timeout == Duration::ZERO` means "abort immediately after the
     /// wait ends".
@@ -118,23 +114,71 @@ pub(crate) trait RegistryImpl: Send {
         async move {
             self.start_all();
             let shutdown = self.cancellation_token();
-            let member_exited = self.member_exited();
-            // Spawned, so a signal that panics still starts the drain.
             let mut signal = tokio::spawn(signal);
-            tokio::select! {
-                _ = &mut signal => {}
-                _ = shutdown.cancelled() => {
+            let ended = supervise(&mut signal, &shutdown, || {
+                std::future::ready(self.respawn_dead_members())
+            })
+            .await;
+            shutdown.cancel();
+            let outcome = self.drain_until_timeout(drain_timeout).await;
+            ended.into_outcome(outcome)
+        }
+    }
+}
+
+/// How often a group run checks its groups for members that ended.
+const SUPERVISION_TICK: Duration = Duration::from_secs(1);
+
+/// Why a supervised group run stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ended {
+    /// The signal resolved or the cancellation token fired.
+    Signalled,
+    /// A group's respawn breaker opened.
+    GaveUp,
+}
+
+impl Ended {
+    /// The drained `outcome`, with at least one error when the run gave up.
+    pub(crate) fn into_outcome(self, mut outcome: SupervisorOutcome) -> SupervisorOutcome {
+        if self == Ended::GaveUp {
+            outcome.errors = outcome.errors.max(1);
+        }
+        outcome
+    }
+}
+
+/// Waits for the spawned `signal` or `shutdown`, running `respawn` every
+/// [`SUPERVISION_TICK`] meanwhile; `respawn` returning `false` ends the wait.
+/// The signal task is gone when this returns: it either completed (a panic
+/// in it counts as a signal) or was aborted and joined.
+pub(crate) async fn supervise<F, Fut>(
+    signal: &mut tokio::task::JoinHandle<()>,
+    shutdown: &CancellationToken,
+    mut respawn: F,
+) -> Ended
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let mut tick = tokio::time::interval(SUPERVISION_TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = &mut *signal => return Ended::Signalled,
+            _ = shutdown.cancelled() => {
+                signal.abort();
+                let _ = (&mut *signal).await;
+                return Ended::Signalled;
+            }
+            _ = tick.tick() => {
+                if !respawn().await {
+                    tracing::warn!("a consumer group could not keep its members up; stopping the groups");
                     signal.abort();
-                    let _ = signal.await;
-                }
-                () = member_exited => {
-                    tracing::warn!("a consumer group member ended before shutdown; stopping the groups");
-                    signal.abort();
-                    let _ = signal.await;
+                    let _ = (&mut *signal).await;
+                    return Ended::GaveUp;
                 }
             }
-            shutdown.cancel();
-            self.drain_until_timeout(drain_timeout).await
         }
     }
 }

@@ -21,11 +21,10 @@ use crate::consumer::{
     resolve_handler_timeout,
 };
 use crate::consumer_group::reject_fifo_concurrency;
-use crate::consumer_supervisor::{
-    AbortOnDrop, ShutdownTally, SupervisorOutcome, join_shards, watch_member,
-};
+use crate::consumer_supervisor::{AbortOnDrop, ShutdownTally, SupervisorOutcome, join_shards};
 use crate::error::{Result, ShoveError};
 use crate::handler::MessageHandler;
+use crate::supervision::{GroupMembers, RespawnSupervisor, ensure_min, harvest_if_finished};
 use crate::topic::{SequencedTopic, Topic};
 
 use crate::backend::consumer::ConsumerImpl;
@@ -246,9 +245,8 @@ pub struct RedisConsumerGroup {
     /// cancelled; retained here so the final drain awaits/aborts and tallies
     /// them instead of detaching the task.
     pub(crate) retiring: Vec<JoinHandle<()>>,
-    /// Cancelled when a member ends before its own shutdown; see
-    /// [`RegistryImpl::member_exited`](crate::backend::RegistryImpl::member_exited).
-    pub(crate) member_exits: CancellationToken,
+    /// Backoff and breaker state for putting back members that ended.
+    pub(crate) respawn: RespawnSupervisor,
 }
 
 impl RedisConsumerGroup {
@@ -267,7 +265,6 @@ impl RedisConsumerGroup {
         T: Topic + 'static,
         H: MessageHandler<T> + 'static,
     {
-        let member_exits = CancellationToken::new();
         let concurrent = config.concurrent_processing();
         // Non-concurrent groups clamp prefetch to 1 so each XREADGROUP fetches
         // at most one message, matching the other backends' "concurrent off"
@@ -313,7 +310,7 @@ impl RedisConsumerGroup {
             error_count,
             panic_count: Arc::new(AtomicUsize::new(0)),
             retiring: Vec::new(),
-            member_exits,
+            respawn: RespawnSupervisor::default(),
         }
     }
 
@@ -333,7 +330,6 @@ impl RedisConsumerGroup {
         T: SequencedTopic + 'static,
         H: MessageHandler<T> + 'static,
     {
-        let member_exits = CancellationToken::new();
         config.min_consumers = 1;
         config.max_consumers = 1;
 
@@ -345,14 +341,12 @@ impl RedisConsumerGroup {
         let client_for_spawner = client.clone();
         let ctx_for_spawner = ctx;
 
-        let exits_for_spawner = member_exits.clone();
         let spawner: Spawner = Arc::new(move |mut options: ConsumerOptionsInner| {
             let handler = handler_factory();
             let consumer = RedisConsumer::new(client_for_spawner.clone());
             let ctx = ctx_for_spawner.clone();
             let ec = ec_for_spawner.clone();
             let pc = pc_for_spawner.clone();
-            let exits = exits_for_spawner.clone();
             options.prefetch_count = prefetch;
             tokio::spawn(async move {
                 let shutdown = options.shutdown.clone();
@@ -368,7 +362,7 @@ impl RedisConsumerGroup {
                         return;
                     }
                 };
-                join_shards(handles, &shutdown, &exits, |res| match res {
+                join_shards(handles, &shutdown, |res| match res {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
                         ec.fetch_add(1, Ordering::Relaxed);
@@ -393,7 +387,7 @@ impl RedisConsumerGroup {
             error_count,
             panic_count,
             retiring: Vec::new(),
-            member_exits,
+            respawn: RespawnSupervisor::default(),
         }
     }
 
@@ -594,7 +588,7 @@ impl RedisConsumerGroup {
         options.max_pending_per_key = self.config.max_pending_per_key();
         options.max_message_size = self.config.max_message_size();
 
-        let handle = watch_member((self.spawner)(options), &child_token, &self.member_exits);
+        let handle = (self.spawner)(options);
         self.consumers.push((child_token, processing, handle));
         debug!(group = %self.queue, consumer_index = self.consumers.len() - 1, "spawned consumer");
     }
@@ -618,12 +612,15 @@ pub struct RedisConsumerGroupRegistry {
 }
 
 impl RedisConsumerGroupRegistry {
-    /// Each group's token that a member ending before its shutdown cancels.
-    pub(crate) fn member_exit_tokens(&self) -> Vec<CancellationToken> {
-        self.groups
-            .values()
-            .map(|group| group.member_exits.clone())
-            .collect()
+    /// One supervision tick over every group; `false` once a group's
+    /// respawn breaker has opened.
+    pub(crate) fn respawn_dead_members(&mut self) -> bool {
+        // Every group is tended, even after one has given up.
+        let mut kept = true;
+        for group in self.groups.values_mut() {
+            kept &= ensure_min(group);
+        }
+        kept
     }
 
     /// Create a new registry backed by the given Redis client.
@@ -847,6 +844,41 @@ impl RedisConsumerGroupRegistry {
 // Tests
 // ---------------------------------------------------------------------------
 
+impl GroupMembers for RedisConsumerGroup {
+    fn queue(&self) -> &str {
+        &self.queue
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.group_token.is_cancelled()
+    }
+
+    fn min_members(&self) -> usize {
+        usize::from(self.config.min_consumers)
+    }
+
+    fn prune_finished(&mut self) {
+        let panic_count = &self.panic_count;
+        let queue = &self.queue;
+        self.consumers
+            .retain_mut(|(_, _, handle)| !harvest_if_finished(handle, panic_count, queue));
+        self.retiring
+            .retain_mut(|handle| !harvest_if_finished(handle, panic_count, queue));
+    }
+
+    fn live_members(&self) -> usize {
+        self.consumers.len()
+    }
+
+    fn respawn(&mut self) -> &mut RespawnSupervisor {
+        &mut self.respawn
+    }
+
+    fn spawn_member(&mut self) {
+        self.spawn_one();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1030,7 +1062,7 @@ mod tests {
                 error_count: Arc::new(AtomicUsize::new(0)),
                 panic_count: Arc::new(AtomicUsize::new(0)),
                 retiring: Vec::new(),
-                member_exits: CancellationToken::new(),
+                respawn: RespawnSupervisor::default(),
             }
         }
 

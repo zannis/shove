@@ -14,9 +14,10 @@ use crate::backend::ConsumerOptionsInner as ConsumerOptions;
 use crate::backends::rabbitmq::client::RabbitMqClient;
 use crate::backends::rabbitmq::consumer::RabbitMqConsumer;
 use crate::consumer::{HandlerTimeoutConfig, resolve_handler_timeout};
-use crate::consumer_supervisor::{AbortOnDrop, ShutdownTally, join_shards, watch_member};
+use crate::consumer_supervisor::{AbortOnDrop, ShutdownTally, join_shards};
 use crate::error::{Result, ShoveError};
 use crate::handler::MessageHandler;
+use crate::supervision::{GroupMembers, RespawnSupervisor, harvest_if_finished};
 use crate::topic::{SequencedTopic, Topic};
 use crate::{DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MAX_PENDING_PER_KEY};
 
@@ -222,9 +223,8 @@ pub struct RabbitMqConsumerGroup {
     /// cancelled; retained here so the final drain awaits/aborts and tallies
     /// them instead of detaching the task.
     pub(crate) retiring: Vec<JoinHandle<()>>,
-    /// Cancelled when a member ends before its own shutdown; see
-    /// [`RegistryImpl::member_exited`](crate::backend::RegistryImpl::member_exited).
-    pub(crate) member_exits: CancellationToken,
+    /// Backoff and breaker state for putting back members that ended.
+    pub(crate) respawn: RespawnSupervisor,
 }
 
 impl RabbitMqConsumerGroup {
@@ -251,7 +251,6 @@ impl RabbitMqConsumerGroup {
         T: Topic + 'static,
         H: MessageHandler<T> + 'static,
     {
-        let member_exits = CancellationToken::new();
         let concurrent = config.concurrent_processing;
         let error_count = Arc::new(AtomicUsize::new(0));
         let ec_for_spawner = error_count.clone();
@@ -317,7 +316,7 @@ impl RabbitMqConsumerGroup {
             panic_count: Arc::new(AtomicUsize::new(0)),
             pool,
             retiring: Vec::new(),
-            member_exits,
+            respawn: RespawnSupervisor::default(),
         })
     }
 
@@ -337,7 +336,6 @@ impl RabbitMqConsumerGroup {
         T: SequencedTopic + 'static,
         H: MessageHandler<T> + 'static,
     {
-        let member_exits = CancellationToken::new();
         let error_count = Arc::new(AtomicUsize::new(0));
         let panic_count = Arc::new(AtomicUsize::new(0));
         let ec_for_spawner = error_count.clone();
@@ -361,14 +359,12 @@ impl RabbitMqConsumerGroup {
         let next: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
 
         let pool_for_spawner = pool.clone();
-        let exits_for_spawner = member_exits.clone();
         let spawner: Spawner = Arc::new(move |options: ConsumerOptions| {
             let consumer = next_connection(&pool_for_spawner, &next)
                 .map(|client| RabbitMqConsumer::new(client.clone()));
             let handler = handler_factory();
             let ec = ec_for_spawner.clone();
             let pc = pc_for_spawner.clone();
-            let exits = exits_for_spawner.clone();
             let ctx = ctx.clone();
             tokio::spawn(async move {
                 let shutdown = options.shutdown.clone();
@@ -382,7 +378,7 @@ impl RabbitMqConsumerGroup {
                         return;
                     }
                 };
-                join_shards(handles, &shutdown, &exits, |res| match res {
+                join_shards(handles, &shutdown, |res| match res {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
                         ec.fetch_add(1, Ordering::Relaxed);
@@ -410,7 +406,7 @@ impl RabbitMqConsumerGroup {
             panic_count,
             pool,
             retiring: Vec::new(),
-            member_exits,
+            respawn: RespawnSupervisor::default(),
         })
     }
 
@@ -637,9 +633,44 @@ impl RabbitMqConsumerGroup {
         options.max_message_size = self.config.max_message_size;
         options.consumer_group = Some(Arc::from(self.name.as_str()));
         let consumer_index = self.consumers.len();
-        let handle = watch_member((self.spawner)(options), &child_token, &self.member_exits);
+        let handle = (self.spawner)(options);
         self.consumers.push((child_token, processing, handle));
         debug!(group = %self.name, consumer_index, "spawned consumer");
+    }
+}
+
+impl GroupMembers for RabbitMqConsumerGroup {
+    fn queue(&self) -> &str {
+        &self.queue
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.group_token.is_cancelled()
+    }
+
+    fn min_members(&self) -> usize {
+        usize::from(self.config.min_consumers)
+    }
+
+    fn prune_finished(&mut self) {
+        let panic_count = &self.panic_count;
+        let queue = &self.queue;
+        self.consumers
+            .retain_mut(|(_, _, handle)| !harvest_if_finished(handle, panic_count, queue));
+        self.retiring
+            .retain_mut(|handle| !harvest_if_finished(handle, panic_count, queue));
+    }
+
+    fn live_members(&self) -> usize {
+        self.consumers.len()
+    }
+
+    fn respawn(&mut self) -> &mut RespawnSupervisor {
+        &mut self.respawn
+    }
+
+    fn spawn_member(&mut self) {
+        self.spawn_one();
     }
 }
 
@@ -702,7 +733,7 @@ mod tests {
             panic_count: Arc::new(AtomicUsize::new(0)),
             pool: Arc::new(Vec::new()),
             retiring: Vec::new(),
-            member_exits: CancellationToken::new(),
+            respawn: RespawnSupervisor::default(),
         }
     }
 

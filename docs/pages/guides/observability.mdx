@@ -270,7 +270,9 @@ Available log levels used by `shove`:
 
 - `"drain timeout elapsed; aborting surviving tasks"` (`warn`) — `run_until_timeout` deadline elapsed. Fields: `timeout_ms`.
 - `"a consumer task ended before shutdown; stopping the rest"` (`warn`) — a `ConsumerSupervisor` task or a `run_fifo_until_timeout` shard returned or panicked with no shutdown asked for, so the rest are drained and the call returns. A failed or panicked task is then logged as `"consumer task failed"` or `"consumer task panicked"`.
-- `"a consumer group member ended before shutdown; stopping the groups"` (`warn`) — a `ConsumerGroup` member, or one shard of a FIFO member, ended without being scaled down or drained, so every group drains and `run_until_timeout` returns. Not logged by an autoscaled group on Kafka or NATS JetStream, whose autoscaler respawns the member.
+- `"respawned consumers to restore the group's member count"` (`info`) — a `ConsumerGroup` put back members that ended on their own. Fields: `group`, `spawned`, `live_before`, `min`.
+- `"a sequenced shard ended before shutdown; restarting its shard set"` (`warn`) — one shard of a `register_fifo` group member ended, so its sibling shards drain and the group respawns the shard set.
+- `"respawn breaker opened: consecutive respawn rounds died; giving up"` (`error`) — five respawn rounds in a row failed. Fields: `group`, `live`, `min`, `consecutive_failures`. Followed by `"a consumer group could not keep its members up; stopping the groups"` (`warn`), after which every group drains and `run_until_timeout` returns with an error.
 
 ## Header propagation
 

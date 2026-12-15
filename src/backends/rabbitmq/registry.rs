@@ -15,6 +15,7 @@ use crate::consumer_supervisor::ShutdownTally;
 use crate::error::{Result, ShoveError};
 use crate::handler::MessageHandler;
 use crate::metrics;
+use crate::supervision::ensure_min;
 use crate::topic::{SequencedTopic, Topic};
 
 /// Registry of all [`RabbitMqConsumerGroup`]s managed by the autoscaler.
@@ -29,12 +30,15 @@ pub struct ConsumerGroupRegistry {
 }
 
 impl ConsumerGroupRegistry {
-    /// Each group's token that a member ending before its shutdown cancels.
-    pub(crate) fn member_exit_tokens(&self) -> Vec<CancellationToken> {
-        self.groups
-            .values()
-            .map(|group| group.member_exits.clone())
-            .collect()
+    /// One supervision tick over every group; `false` once a group's
+    /// respawn breaker has opened.
+    pub(crate) fn respawn_dead_members(&mut self) -> bool {
+        // Every group is tended, even after one has given up.
+        let mut kept = true;
+        for group in self.groups.values_mut() {
+            kept &= ensure_min(group);
+        }
+        kept
     }
 
     pub fn new(client: RabbitMqClient) -> Self {
