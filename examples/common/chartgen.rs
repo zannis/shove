@@ -240,15 +240,12 @@ pub const COST_NO_HANDLER: &str = "no_handler";
 /// disclaimer does not withhold anything from a reader that ignores it.
 ///
 /// A `schema_version` bump is the usual way to make an old reader refuse, and
-/// it is the wrong instrument for the committed document: the version it
-/// declares is a live interlock on the *producer* side, where a v6-shaped
-/// `dlq_drain` row is refused outright, and re-declaring the file v7 opens
-/// the merge gate that refusal currently sits behind. It would not be caught
-/// *here*: [`barrierless_flows`] only stops a barrierless flow from claiming
-/// a setup window, and from v7 `dlq_drain` merely leaves that set, so its v6
-/// shape stays legal to this generator. See the `schema_version` paragraph
-/// under *A withheld cell does not sit in `results[]`* in `benches/README.md`
-/// for the whole argument and the tests pinning both halves. Moving the cell
+/// it is the wrong instrument for a withholding: the version a document
+/// declares is a live interlock on the *producer* side, which refuses to merge
+/// into a document whose version it does not write, so bumping it to retract
+/// two cells would stop every later single-backend refresh of the file. See
+/// the `schema_version` paragraph under *A withheld cell does not sit in
+/// `results[]`* in `benches/README.md`. Moving the cell
 /// out of `results[]` needs no version at all — a reader that does not know
 /// `withheld[]` finds no row for the cell, and cannot derive a ratio from a
 /// row it does not have. Old readers lose exactly the two numbers they must

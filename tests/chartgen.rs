@@ -2610,8 +2610,8 @@ fn a_withheld_baseline_leaves_no_derived_scaling_value_behind() {
     // Relocating a row withholds the measurement. It does not, by itself,
     // withhold what was *computed* from it — and `scaling_efficiency` is
     // computed from exactly the row that moved: each family's throughput over
-    // its one-consumer row. The 64 B / 2c row published 5.490446860977596,
-    // which is 726,872 / 132,388 — the withheld number in quotient form. A
+    // its one-consumer row. The 64 B / 2c row would publish 6.841980369526968,
+    // which is 1,132,925 / 165,584 — the withheld number in quotient form. A
     // reader that correctly finds no 1c row could still present a conclusion
     // derived from the 1c row, which is the same failure as publishing it.
     //
@@ -2686,13 +2686,12 @@ fn a_withheld_baseline_leaves_no_derived_scaling_value_behind() {
 }
 
 #[test]
-fn the_committed_documents_only_v6_deviation_is_the_withheld_derivations() {
-    // The committed document declares v6 and is not a v6 document: the v6
-    // contract typed `scaling_efficiency` `f64`, and six of its rows null it.
-    // The declaration is kept because on this artifact the version field is a
+fn the_committed_documents_only_deviation_is_the_withheld_derivations() {
+    // The committed document declares v7 and is not quite a v7 document: the
+    // v7 field contract types `scaling_efficiency` `f64`, and six of its rows
+    // null it. The declaration is kept because the version field is a
     // producer interlock rather than a description — see the `schema_version`
-    // paragraph in `benches/README.md` and, for the interlock itself,
-    // `the_committed_document_is_one_no_v7_producer_could_have_written`.
+    // paragraph in `benches/README.md`.
     //
     // What a declaration cannot describe has to be bounded instead, which is
     // what this pins: the deviation's *extent*, against the real artifact. A
@@ -2702,16 +2701,16 @@ fn the_committed_documents_only_v6_deviation_is_the_withheld_derivations() {
     // stating if it stays true of every row, so it is asserted over the whole
     // document rather than over the one backend that motivated it.
     //
-    // Expires with the deviation: the six-backend re-measure withholds
-    // nothing, so every row carries a number again, this fails, and the
-    // runbook section it pins is rewritten with it.
+    // Expires with the deviation: a re-measure that withholds nothing leaves
+    // every row carrying a number again, this fails, and the runbook section
+    // it pins is rewritten with it.
     let path =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("benches/results/bench-results.json");
     let raw = std::fs::read_to_string(&path).expect("the committed results document should read");
     let doc: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON");
     assert_eq!(
-        doc["schema_version"], 6,
-        "the committed document is no longer v6 — this test's premise, and the runbook \
+        doc["schema_version"], 7,
+        "the committed document is no longer v7 — this test's premise, and the runbook \
          section it pins, both need revisiting"
     );
 
@@ -3096,32 +3095,30 @@ fn a_row_that_omits_the_derivation_entirely_exhibits_no_deviation() {
 }
 
 #[test]
-fn a_v6_document_reader_clears_the_version_gate_and_then_keeps_no_row_at_all() {
+fn a_v7_field_contract_reader_clears_the_version_gate_and_then_keeps_no_row_at_all() {
     // The runbook states the cost of buying the refusal on the field rather
     // than on the declaration: serde types a document, not a cell, so a reader
-    // built against the v6 `f64` contract clears the version gate this file
-    // still advertises and then loses the whole file rather than the six rows
+    // built against the v7 `f64` field contract clears the version gate this
+    // file advertises and then loses the whole file rather than the six rows
     // it must not read. That is a concession about an unversioned change, and
     // it was prose. Prose is the wrong place for it — it is the *consequence*
     // of the deviation, and the one thing a later edit could quietly soften
-    // (drop the field instead of nulling it, and a v6 reader carrying
+    // (drop the field instead of nulling it, and a reader carrying
     // `#[serde(default)]` takes the file and publishes `0.0` for the withheld
     // families). So it is pinned against the real artifact instead.
     //
-    // The reader modelled here is the *most permissive* v6 reader there can
-    // be: it names only the field whose contract changed, ignores every other
-    // key, and denies nothing. If even that one refuses, every real v6 reader
-    // refuses, because each has at least this field typed `f64`.
+    // The reader modelled here is the *most permissive* such reader there can
+    // be: it names only the field the deviation re-types, ignores every other
+    // key, and denies nothing. If even that one refuses, every real reader of
+    // the declared field contract refuses, because each has at least this
+    // field typed `f64`.
     //
     // Both directions are asserted, because only the pair is discriminating.
     // The refusal alone could come from unrelated shape drift; the control
     // fills in exactly those six nulls, touches nothing else, and shows the
-    // same reader then takes the entire document — every row of all six
-    // backends, `dlq_drain` rows included. Nullability is therefore the whole
-    // of what a v6 reader cannot take from this file, which is also why
-    // relabelling these bytes v7 was never the repair: the rows the version
-    // field interlocks against parse fine, and the one that does not is not a
-    // versioning problem the declaration could describe.
+    // same reader then takes the entire document — every row of all seven
+    // backends. Nullability is therefore the whole of what such a reader
+    // cannot take from this file.
     //
     // Expires with the deviation, like the two tests above it: a re-measure
     // that withholds nothing leaves no null to refuse and this fails.
@@ -3131,17 +3128,17 @@ fn a_v6_document_reader_clears_the_version_gate_and_then_keeps_no_row_at_all() {
     let mut doc: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON");
 
     #[derive(serde::Deserialize)]
-    struct V6Doc {
+    struct V7Doc {
         schema_version: u32,
-        runs: Vec<V6Run>,
+        runs: Vec<V7Run>,
     }
     #[derive(serde::Deserialize)]
-    struct V6Run {
-        results: Vec<V6Row>,
+    struct V7Run {
+        results: Vec<V7Row>,
     }
     #[derive(serde::Deserialize)]
     #[allow(dead_code)]
-    struct V6Row {
+    struct V7Row {
         scaling_efficiency: f64,
     }
 
@@ -3149,15 +3146,15 @@ fn a_v6_document_reader_clears_the_version_gate_and_then_keeps_no_row_at_all() {
     // declares the version it was built for. Whatever protection it gets, it
     // does not get from the declaration.
     assert_eq!(
-        doc["schema_version"], 6,
-        "the committed document no longer advertises v6 — the premise of this test, and the \
+        doc["schema_version"], 7,
+        "the committed document no longer advertises v7 — the premise of this test, and the \
          runbook's read rule, both need revisiting"
     );
 
     use serde_json::error::Category;
-    let err = serde_json::from_str::<V6Doc>(&raw)
+    let err = serde_json::from_str::<V7Doc>(&raw)
         .err()
-        .expect("a reader typed against the v6 `f64` contract must refuse this document outright");
+        .expect("a reader typed against the v7 `f64` contract must refuse this document outright");
     assert_eq!(
         err.classify(),
         Category::Data,
@@ -3188,10 +3185,10 @@ fn a_v6_document_reader_clears_the_version_gate_and_then_keeps_no_row_at_all() {
         "the control only means something against the six nulls the runbook's read rule names"
     );
 
-    let repaired = serde_json::from_str::<V6Doc>(&doc.to_string())
-        .expect("with the six nulls filled in, a v6 reader must take the whole document");
+    let repaired = serde_json::from_str::<V7Doc>(&doc.to_string())
+        .expect("with the six nulls filled in, a v7 reader must take the whole document");
     assert_eq!(
-        repaired.schema_version, 6,
+        repaired.schema_version, 7,
         "the control must not have moved the declaration it is holding fixed"
     );
     assert_eq!(
@@ -3201,46 +3198,8 @@ fn a_v6_document_reader_clears_the_version_gate_and_then_keeps_no_row_at_all() {
             .map(|run| run.results.len())
             .sum::<usize>(),
         published,
-        "the v6 reader must recover every published row, or the refusal above was not caused \
+        "the v7 reader must recover every published row, or the refusal above was not caused \
          by the nullability alone"
-    );
-}
-
-#[test]
-fn a_v7_declaration_of_the_committed_document_is_not_refused() {
-    // One half of why that refusal had to be bought on the field itself
-    // rather than with a `schema_version` bump — the half that binds *here*,
-    // in the reader. The committed document is v6 and its `dlq_drain` rows
-    // were measured by the pre-barrier driver, and this generator would not
-    // object to them under a v7 declaration: `barrierless_flows` only stops a
-    // *barrierless* flow from claiming a setup window, and from v7
-    // `dlq_drain` merely leaves that set, which permits the barrier shape
-    // without requiring it, so `setup_secs: null` with `setup_bound` stays a
-    // legal row to read.
-    //
-    // The producer half — that the same bytes declared v7 are refused per row
-    // by the harness's `validate_run`, so the version field is an interlock
-    // rather than a label — is pinned by
-    // `the_committed_document_is_one_no_v7_producer_could_have_written` in
-    // `examples/common/stress_test.rs` (run by `tests/bench_harness.rs`).
-    //
-    // Pinned because the runbook's reasoning rests on it: if a later rule
-    // does make a v7 document require the barrier shape on `dlq_drain`, this
-    // test fails and that paragraph has to be rewritten rather than silently
-    // becoming true for a different reason.
-    let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("benches/results/bench-results.json");
-    let raw = std::fs::read_to_string(&path).expect("the committed results document should read");
-    assert!(
-        raw.contains("\"schema_version\": 6"),
-        "the committed document is no longer v6 — this test's premise, and the runbook \
-         paragraph it pins, both need revisiting"
-    );
-    let doc = parse(&raw.replacen("\"schema_version\": 6", "\"schema_version\": 7", 1));
-    assert_eq!(doc.schema_version, 7, "the bump did not take");
-    chartgen::validate(&doc).expect(
-        "a v7 declaration of the committed document is accepted — the misstated lineage is \
-         exactly the unchecked cost a version bump would carry here",
     );
 }
 
