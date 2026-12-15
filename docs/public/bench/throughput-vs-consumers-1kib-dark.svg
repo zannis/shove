@@ -30,7 +30,6 @@ messages / second — log scale
 </text>
 <polyline fill="none" opacity="1" stroke="#383835" stroke-width="1" points="84,182 89,182 "/>
 <polyline fill="none" opacity="1" stroke="#3987E5" stroke-width="2" points="162,232 370,196 578,182 786,106 "/>
-<polyline fill="none" opacity="1" stroke="#D95926" stroke-width="2" points="162,259 370,215 578,175 786,151 "/>
 <polyline fill="none" opacity="1" stroke="#199E70" stroke-width="2" points="162,379 370,365 578,354 786,346 "/>
 <polyline fill="none" opacity="1" stroke="#C98500" stroke-width="2" points="162,510 370,513 578,492 786,471 "/>
 <polyline fill="none" opacity="1" stroke="#D55181" stroke-width="2" points="162,303 370,266 578,242 786,232 "/>
@@ -43,14 +42,6 @@ messages / second — log scale
 <circle cx="578" cy="182" r="4" opacity="1" fill="#3987E5" stroke="none" stroke-width="0"/>
 <circle cx="786" cy="106" r="6" opacity="1" fill="#1A1A19" stroke="none" stroke-width="0"/>
 <circle cx="786" cy="106" r="4" opacity="1" fill="#3987E5" stroke="none" stroke-width="0"/>
-<circle cx="162" cy="259" r="6" opacity="1" fill="#1A1A19" stroke="none" stroke-width="0"/>
-<circle cx="162" cy="259" r="4" opacity="1" fill="#D95926" stroke="none" stroke-width="0"/>
-<circle cx="370" cy="215" r="6" opacity="1" fill="#1A1A19" stroke="none" stroke-width="0"/>
-<circle cx="370" cy="215" r="4" opacity="1" fill="#D95926" stroke="none" stroke-width="0"/>
-<circle cx="578" cy="175" r="6" opacity="1" fill="#1A1A19" stroke="none" stroke-width="0"/>
-<circle cx="578" cy="175" r="4" opacity="1" fill="#D95926" stroke="none" stroke-width="0"/>
-<circle cx="786" cy="151" r="6" opacity="1" fill="#1A1A19" stroke="none" stroke-width="0"/>
-<circle cx="786" cy="151" r="4" opacity="1" fill="#D95926" stroke="none" stroke-width="0"/>
 <circle cx="162" cy="379" r="6" opacity="1" fill="#1A1A19" stroke="none" stroke-width="0"/>
 <circle cx="162" cy="379" r="4" opacity="1" fill="#199E70" stroke="none" stroke-width="0"/>
 <circle cx="370" cy="365" r="6" opacity="1" fill="#1A1A19" stroke="none" stroke-width="0"/>
@@ -82,10 +73,6 @@ messages / second — log scale
 <polyline fill="none" opacity="1" stroke="#898781" stroke-width="1" points="792,106 867,106 "/>
 <text x="870" y="106" dy="0.5ex" text-anchor="start" font-family="sans-serif" font-size="12.096774193548388" opacity="1" fill="#C3C2B7">
 inmemory
-</text>
-<polyline fill="none" opacity="1" stroke="#898781" stroke-width="1" points="792,151 867,151 "/>
-<text x="870" y="151" dy="0.5ex" text-anchor="start" font-family="sans-serif" font-size="12.096774193548388" opacity="1" fill="#C3C2B7">
-kafka
 </text>
 <polyline fill="none" opacity="1" stroke="#898781" stroke-width="1" points="792,232 867,232 "/>
 <text x="870" y="232" dy="0.5ex" text-anchor="start" font-family="sans-serif" font-size="12.096774193548388" opacity="1" fill="#C3C2B7">
@@ -122,24 +109,20 @@ consumers
 <text x="114" y="74" dy="0.76em" text-anchor="start" font-family="sans-serif" font-size="14.516129032258064" opacity="1" fill="#C3C2B7">
 inmemory
 </text>
-<rect x="210" y="77" width="14" height="8" opacity="1" fill="#D95926" stroke="none"/>
+<rect x="210" y="77" width="14" height="8" opacity="1" fill="#199E70" stroke="none"/>
 <text x="230" y="74" dy="0.76em" text-anchor="start" font-family="sans-serif" font-size="14.516129032258064" opacity="1" fill="#C3C2B7">
-kafka
-</text>
-<rect x="299" y="77" width="14" height="8" opacity="1" fill="#199E70" stroke="none"/>
-<text x="319" y="74" dy="0.76em" text-anchor="start" font-family="sans-serif" font-size="14.516129032258064" opacity="1" fill="#C3C2B7">
 nats
 </text>
-<rect x="379" y="77" width="14" height="8" opacity="1" fill="#C98500" stroke="none"/>
-<text x="399" y="74" dy="0.76em" text-anchor="start" font-family="sans-serif" font-size="14.516129032258064" opacity="1" fill="#C3C2B7">
+<rect x="290" y="77" width="14" height="8" opacity="1" fill="#C98500" stroke="none"/>
+<text x="310" y="74" dy="0.76em" text-anchor="start" font-family="sans-serif" font-size="14.516129032258064" opacity="1" fill="#C3C2B7">
 rabbitmq
 </text>
-<rect x="495" y="77" width="14" height="8" opacity="1" fill="#D55181" stroke="none"/>
-<text x="515" y="74" dy="0.76em" text-anchor="start" font-family="sans-serif" font-size="14.516129032258064" opacity="1" fill="#C3C2B7">
+<rect x="406" y="77" width="14" height="8" opacity="1" fill="#D55181" stroke="none"/>
+<text x="426" y="74" dy="0.76em" text-anchor="start" font-family="sans-serif" font-size="14.516129032258064" opacity="1" fill="#C3C2B7">
 redis
 </text>
-<rect x="584" y="77" width="14" height="8" opacity="1" fill="#008300" stroke="none"/>
-<text x="604" y="74" dy="0.76em" text-anchor="start" font-family="sans-serif" font-size="14.516129032258064" opacity="1" fill="#C3C2B7">
+<rect x="495" y="77" width="14" height="8" opacity="1" fill="#008300" stroke="none"/>
+<text x="515" y="74" dy="0.76em" text-anchor="start" font-family="sans-serif" font-size="14.516129032258064" opacity="1" fill="#C3C2B7">
 sqs (LocalStack, shape only)
 </text>
 </svg>

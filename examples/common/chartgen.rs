@@ -864,12 +864,6 @@ impl ScenarioResult {
     fn window_secs(&self) -> f64 {
         self.duration_secs.unwrap_or(0.0)
     }
-
-    /// A negligible-handler consume row whose window includes setup: its
-    /// throughput is a lower bound on the drain rate, never the rate itself.
-    fn is_setup_bound(&self) -> bool {
-        self.handler_cost == COST_SETUP_BOUND
-    }
 }
 
 // ── Errors ──────────────────────────────────────────────────────────────────
@@ -1762,7 +1756,7 @@ pub fn load(path: &Path) -> Result<Document, ChartError> {
 pub enum Family {
     ThroughputVsConsumers,
     ThroughputVsPayload,
-    ParallelVsSequenced,
+    ParallelVsBatch,
     DispatchLatency,
     FrameworkOverhead,
 }
@@ -1773,7 +1767,7 @@ impl Family {
     pub const ALL: [Family; 5] = [
         Family::ThroughputVsConsumers,
         Family::ThroughputVsPayload,
-        Family::ParallelVsSequenced,
+        Family::ParallelVsBatch,
         Family::DispatchLatency,
         Family::FrameworkOverhead,
     ];
@@ -1791,7 +1785,7 @@ impl Family {
         match self {
             Self::ThroughputVsConsumers => "throughput-vs-consumers",
             Self::ThroughputVsPayload => "throughput-vs-payload",
-            Self::ParallelVsSequenced => "parallel-vs-sequenced",
+            Self::ParallelVsBatch => "parallel-vs-batch",
             Self::DispatchLatency => "dispatch-latency",
             Self::FrameworkOverhead => "framework-overhead",
         }
@@ -1802,7 +1796,7 @@ impl Family {
     pub fn sweeps_payload(self) -> bool {
         matches!(
             self,
-            Self::ThroughputVsConsumers | Self::ParallelVsSequenced | Self::DispatchLatency
+            Self::ThroughputVsConsumers | Self::ParallelVsBatch | Self::DispatchLatency
         )
     }
 
@@ -1810,7 +1804,7 @@ impl Family {
         match self {
             Self::ThroughputVsConsumers => "Throughput vs consumer count",
             Self::ThroughputVsPayload => "Throughput vs payload size",
-            Self::ParallelVsSequenced => "Parallel vs sequenced consume",
+            Self::ParallelVsBatch => "Parallel vs batch consume",
             Self::DispatchLatency => "Dispatch latency percentiles",
             Self::FrameworkOverhead => "Framework overhead per message",
         }
@@ -3328,38 +3322,13 @@ where
 
 // ── Grouped bar charts (families 3, 4 and 5) ────────────────────────────────
 
-/// One bar in a group.
-///
-/// `lower_bound` marks a setup-bound consume window: the recorded throughput
-/// can only under-state the drain rate (the window is only ever too long), so
-/// the bar is drawn at its value but muted, and its value label carries the
-/// `≥`.
-/// That keeps the one mode that *cannot* separate setup (sequenced consume
-/// holds no readiness barrier in any version — its window contains the publish
-/// of its own corpus) on the chart as a bounded claim instead of either a
-/// false absolute or a silent omission.
-#[derive(Debug, Clone, Copy)]
-struct Bar {
-    value: f64,
-    lower_bound: bool,
-}
-
-impl Bar {
-    fn absolute(value: f64) -> Self {
-        Self {
-            value,
-            lower_bound: false,
-        }
-    }
-}
-
 /// One x-axis group. `bars` is positional against the chart's series list;
 /// `None` means "no published bar here" and is drawn as an explicit `n/s`
 /// marker, never as a zero-height bar.
 #[derive(Debug, Clone)]
 struct BarGroup {
     label: String,
-    bars: Vec<Option<Bar>>,
+    bars: Vec<Option<f64>>,
     /// `representative: false` — bars are normalised within the group and the
     /// axis numbers do not describe them.
     shape_only: bool,
@@ -3376,11 +3345,13 @@ fn bar_chart(
     x_desc: &str,
     series: &[(String, RGBColor)],
     groups: &[BarGroup],
-    shape_note: Option<(String, RGBColor)>,
+    legend_extra: Vec<(String, RGBColor)>,
 ) -> Result<(), ChartError> {
     let render = |e: DrawingAreaErrorKind<std::io::Error>| ChartError::Render(e.to_string());
     let theme = mode.theme();
-    let legend: Vec<(String, RGBColor)> = series.iter().cloned().chain(shape_note).collect();
+    // Series first, then the text-only qualifiers (muted swatch): withheld
+    // cells and shape-only groups.
+    let legend: Vec<(String, RGBColor)> = series.iter().cloned().chain(legend_extra).collect();
     let (legend_slots, legend_rows) = legend_layout(&legend)?;
     let (area, _) = frame(root, doc, mode, title, subtitle, legend_rows)?;
 
@@ -3395,7 +3366,7 @@ fn bar_chart(
             // scaling peak maps coordinates to NaN and the render completes
             // as a clean-looking corrupt SVG. Shape-only groups feed their
             // own scaling peak, so they are guarded too.
-            if !b.value.is_finite() {
+            if !b.is_finite() {
                 return Err(ChartError::Render(format!(
                     "group `{}` holds a non-finite bar value",
                     g.label
@@ -3405,8 +3376,8 @@ fn bar_chart(
     }
     for g in groups.iter().filter(|g| !g.shape_only) {
         for b in g.bars.iter().flatten() {
-            if b.value > peak {
-                peak = b.value;
+            if *b > peak {
+                peak = *b;
             }
         }
     }
@@ -3471,7 +3442,7 @@ fn bar_chart(
         .iter()
         .filter(|g| g.shape_only)
         .flat_map(|g| g.bars.iter().flatten())
-        .fold(0.0f64, |a, b| a.max(b.value));
+        .fold(0.0f64, |a, b| a.max(*b));
     for (gi, group) in groups.iter().enumerate() {
         // A shape-only group is scaled so relative heights survive while the
         // magnitudes do not. The scaling peak depends on the layout: in a
@@ -3483,11 +3454,7 @@ fn bar_chart(
         let local_peak = if series.len() == 1 {
             shape_peak_across_groups
         } else {
-            group
-                .bars
-                .iter()
-                .flatten()
-                .fold(0.0f64, |a, b| a.max(b.value))
+            group.bars.iter().flatten().fold(0.0f64, |a, b| a.max(*b))
         };
         for (si, (_, colour)) in series.iter().enumerate() {
             // Slots tile edge to edge in data space; the pixel-space
@@ -3504,20 +3471,19 @@ fn bar_chart(
                     // subordinate to every published absolute.
                     let height = if group.shape_only {
                         if local_peak > 0.0 {
-                            y_hi * 0.45 * (bar.value / local_peak)
+                            y_hi * 0.45 * (bar / local_peak)
                         } else {
                             0.0
                         }
                     } else {
-                        bar.value
+                        bar
                     };
-                    // Muted fill for anything the axis numbers do not fully
-                    // describe: a normalised group, or a lower-bound bar
-                    // whose label carries the ≥. Pre-blended to an opaque
+                    // Muted fill for a normalised group, which the axis
+                    // numbers do not describe. Pre-blended to an opaque
                     // hex — the rounded cap below is a same-color shape
                     // union, and a translucent fill would compound to
                     // visible seams where its shapes overlap.
-                    let fill = if group.shape_only || bar.lower_bound {
+                    let fill = if group.shape_only {
                         theme.blend_muted(*colour)
                     } else {
                         *colour
@@ -3531,11 +3497,7 @@ fn bar_chart(
                     // their height is normalised and a number on it would
                     // be read as the magnitude the rule withholds.
                     if !group.shape_only {
-                        let label = if bar.lower_bound {
-                            format!("≥{}", fmt_count(bar.value))
-                        } else {
-                            fmt_count(bar.value)
-                        };
+                        let label = fmt_count(bar);
                         let (px, py) = chart.plotting_area().map_coordinate(&(centre, height));
                         root.draw_text(&label, &value_label, (px, py - 3))
                             .map_err(render)?;
@@ -3644,136 +3606,69 @@ where
     Ok(())
 }
 
-// ── Family 3: parallel vs sequenced ─────────────────────────────────────────
+// ── Family 3: parallel vs batch ─────────────────────────────────────────────
 
-/// The consume flows, as a lookup against the schema's closed set. Membership
-/// is decided here; which *bar* a row lands in is decided by its `mode` field,
-/// which exists so a flow name never has to be parsed for that.
-/// The plain competing/ordered/batch consume flows — family 3's slice.
+/// The two drained consume flows family 3 compares, as `(flow, legend
+/// label)`. Each group's bars are positional against this list.
 ///
-/// `consumer_group` is deliberately absent: its rows share `mode:
-/// "parallel"`, but a coordinated group is a different subscription topology,
-/// and its throughput must not silently stand in for plain consume — in a
-/// zero-handler run it often wins the best-of fold, so the "parallel" bar
-/// would quietly be a consumer-group number. Which *bar* a row lands in is
-/// still decided by its `mode` field; this list only bounds the slice.
-const CONSUME_FLOWS: &[&str] = &["consume_parallel", "consume_fifo", "consume_batch"];
+/// `consume_fifo` is absent by design: a sequenced consumer holds no
+/// readiness barrier, so its window is never a drain and its rate is not
+/// comparable with these. `consumer_group` is absent too: a coordinated
+/// group is a different subscription topology, and in a zero-handler run it
+/// often wins a best-of fold, so a "parallel" bar would quietly be a
+/// consumer-group number.
+const BATCH_COMPARISON: &[(&str, &str)] =
+    &[("consume_parallel", "parallel"), ("consume_batch", "batch")];
 
-/// `(mode, legend label)`.
-const MODES: &[(&str, &str)] = &[
-    ("parallel", "parallel"),
-    ("fifo", "sequenced (fifo)"),
-    ("batch", "batch"),
-];
+/// Whether a row is `flow`'s one-consumer drain at `payload` — the cell
+/// family 3 compares, published or withheld.
+fn in_batch_cell(r: &ScenarioResult, flow: &str, payload: u64) -> bool {
+    canonical_flow(&r.flow) == flow
+        && r.payload_bytes == payload
+        && r.consumers == BASE_CONSUMERS
+        && r.is_charted_method()
+}
 
-fn render_parallel_vs_sequenced(
+fn render_parallel_vs_batch(
     doc: &Document,
     root: &DrawingArea<SVGBackend<'_>, Shift>,
-    render_mode: Mode,
+    mode: Mode,
     payload: u64,
 ) -> Result<(), ChartError> {
-    let series: Vec<(String, RGBColor)> = MODES
+    let series: Vec<(String, RGBColor)> = BATCH_COMPARISON
         .iter()
         .enumerate()
-        .map(|(i, (_, label))| ((*label).to_string(), palette_colour(render_mode, i)))
+        .map(|(i, (_, label))| ((*label).to_string(), palette_colour(mode, i)))
         .collect();
 
+    // Every backend is read at one consumer, so no bar stands for a more
+    // parallel cell than its neighbour's.
     let mut groups = Vec::new();
     let mut charted: Vec<&BackendRun> = Vec::new();
+    let mut legend_extra: Vec<(String, RGBColor)> = Vec::new();
     for run in &doc.runs {
-        // Per mode: an absolute bar from the framework rows if any exist,
-        // else a lower-bound bar from the setup-bound rows. Sequenced consume
-        // holds no readiness barrier, so its zero/fast rows are *always*
-        // setup-bound — without the lower-bound arm the ordering-cost chart
-        // would lose the sequenced bar it exists to show. Sleeping-handler
-        // rows (`handler_bound` / `handler_amortised`) never reach either arm:
-        // their number is the simulated sleep, not shove.
-        // One worker count per backend, shared by every mode it measured:
-        // the modes pin different counts (fifo to the shard count, batch to
-        // its configured set), and comparing a 1-worker parallel bar against
-        // an 8-worker fifo bar inverted the ordering-cost story on four of
-        // five committed backends. The least-parallel count every measured
-        // mode shares is the honest common ground; when no shared count
-        // exists, each mode falls back to its own minimum.
-        let mode_counts: Vec<BTreeSet<u32>> = MODES
+        let bars: Vec<Option<f64>> = BATCH_COMPARISON
             .iter()
-            .map(|(mode, _)| {
-                run.results
-                    .iter()
-                    .filter(|r| {
-                        r.mode == *mode
-                            && CONSUME_FLOWS.contains(&canonical_flow(&r.flow))
-                            && r.payload_bytes == payload
-                            && r.is_charted_method()
-                            && (r.is_framework() || r.is_setup_bound())
-                            && r.window_ok()
-                    })
-                    .map(|r| r.consumers)
-                    .collect()
+            .map(|(flow, _)| {
+                best_by_throughput(
+                    run.results
+                        .iter()
+                        .filter(|r| in_batch_cell(r, flow, payload) && r.is_publishable()),
+                )
+                .map(|r| r.throughput_msg_per_sec)
             })
             .collect();
-        let common_count: Option<u32> = mode_counts
-            .iter()
-            .filter(|c| !c.is_empty())
-            .cloned()
-            .reduce(|a, b| a.intersection(&b).copied().collect())
-            .and_then(|shared| shared.into_iter().next());
-
-        let bars: Vec<Option<Bar>> = MODES
-            .iter()
-            .enumerate()
-            .map(|(mi, (mode, _))| {
-                // Rungs are not candidates for either arm: their window
-                // contains the harness's own producer. A cell the host rather
-                // than the backend bounded is out of this slice for free — it
-                // is in `withheld[]`, not in `results[]`, and both arms read
-                // `results[]`.
-                let in_mode = |r: &&ScenarioResult| {
-                    r.mode == *mode
-                        && CONSUME_FLOWS.contains(&canonical_flow(&r.flow))
-                        && r.payload_bytes == payload
-                        && r.is_charted_method()
-                };
-                // Either arm publishes a number, so either arm is held to
-                // the window floor: a lower bound read off a 0.18 s window is
-                // noise with a `≥` in front of it, and drawn at its value it
-                // scales the axis every real bar is read against.
-                let arm = |lower_bound: bool| -> Option<Bar> {
-                    let is_arm = |r: &&ScenarioResult| {
-                        r.window_ok()
-                            && if lower_bound {
-                                r.is_setup_bound()
-                            } else {
-                                r.is_framework()
-                            }
-                    };
-                    let at = match common_count {
-                        Some(c) if mode_counts.get(mi).is_some_and(|m| m.contains(&c)) => c,
-                        _ => run
-                            .results
-                            .iter()
-                            .filter(in_mode)
-                            .filter(is_arm)
-                            .map(|r| r.consumers)
-                            .min()?,
-                    };
-                    best_by_throughput(
-                        run.results
-                            .iter()
-                            .filter(in_mode)
-                            .filter(is_arm)
-                            .filter(|r| r.consumers == at),
-                    )
-                    .map(|r| Bar {
-                        value: r.throughput_msg_per_sec,
-                        lower_bound,
-                    })
-                };
-                arm(false).or_else(|| arm(true))
-            })
-            .collect();
-
-        // A backend with no bar in any mode has nothing to draw; the docs
+        // A withheld cell is never a bar; its `n/s` slot alone would read as
+        // a cell that was never measured, so the legend names it.
+        for (flow, label) in BATCH_COMPARISON {
+            if run.withheld.iter().any(|r| in_batch_cell(r, flow, payload)) {
+                legend_extra.push((
+                    format!("{} {label}: withheld", run.backend),
+                    mode.theme().muted,
+                ));
+            }
+        }
+        // A backend with no bar in either flow has nothing to draw; the docs
         // page beside the chart says why it is absent.
         if bars.iter().any(Option::is_some) {
             groups.push(BarGroup {
@@ -3784,21 +3679,22 @@ fn render_parallel_vs_sequenced(
             charted.push(run);
         }
     }
+    legend_extra.extend(shape_only_legend(mode, &charted));
 
     bar_chart(
         doc,
         root,
-        render_mode,
-        Family::ParallelVsSequenced.title(),
+        mode,
+        Family::ParallelVsBatch.title(),
         &format!(
-            "consume modes · {} · higher is better",
+            "consume_parallel vs consume_batch, {BASE_CONSUMERS} consumer · {} · higher is better",
             fmt_payload(payload)
         ),
         "messages / second",
         "backend",
         &series,
         &groups,
-        shape_only_legend(render_mode, &charted),
+        legend_extra,
     )
 }
 
@@ -3881,9 +3777,9 @@ fn render_dispatch_latency(
         groups.push(BarGroup {
             label: group_label(run),
             bars: vec![
-                Some(Bar::absolute(row.dispatch_p50_ms)),
-                Some(Bar::absolute(row.dispatch_p95_ms)),
-                Some(Bar::absolute(row.dispatch_p99_ms)),
+                Some(row.dispatch_p50_ms),
+                Some(row.dispatch_p95_ms),
+                Some(row.dispatch_p99_ms),
             ],
             shape_only: !run.representative,
         });
@@ -3909,7 +3805,7 @@ fn render_dispatch_latency(
         "backend",
         &series,
         &groups,
-        shape_only_legend(mode, &charted),
+        shape_only_legend(mode, &charted).into_iter().collect(),
     )
 }
 
@@ -4044,7 +3940,7 @@ fn render_framework_overhead(
             )
         });
         let bar = match measured {
-            Some(row) => Some(Bar::absolute(1e9 / row.throughput_msg_per_sec)),
+            Some(row) => Some(1e9 / row.throughput_msg_per_sec),
             None if is_unsupported(run, flow) => None,
             None => continue,
         };
@@ -4078,7 +3974,7 @@ fn render_framework_overhead(
         "flow",
         &series,
         &groups,
-        None,
+        Vec::new(),
     )
 }
 
@@ -4094,7 +3990,7 @@ fn render_into(
     match chart.family {
         Family::ThroughputVsConsumers => render_throughput_vs_consumers(doc, root, mode, payload),
         Family::ThroughputVsPayload => render_throughput_vs_payload(doc, root, mode),
-        Family::ParallelVsSequenced => render_parallel_vs_sequenced(doc, root, mode, payload),
+        Family::ParallelVsBatch => render_parallel_vs_batch(doc, root, mode, payload),
         Family::DispatchLatency => render_dispatch_latency(doc, root, mode, payload),
         Family::FrameworkOverhead => render_framework_overhead(doc, root, mode),
     }

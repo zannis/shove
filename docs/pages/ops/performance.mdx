@@ -73,7 +73,7 @@ offered-load ladder only, by design: it has ladder rows for `consume_parallel`
 and `consume_batch`, plus `publish_single`, `publish_batch` and `broadcast`
 rows, and no drain rows. It appears in the dispatch-latency chart like every
 other backend; with no drain, it is left out of the throughput, payload and
-parallel-vs-sequenced charts. It has no consumer-group, sequenced or DLQ-drain row,
+parallel-vs-batch charts. It has no consumer-group, sequenced or DLQ-drain row,
 because core NATS cannot run those flows.
 
 ### Throughput vs consumer count
@@ -95,27 +95,26 @@ The cost of moving 64 B, 1 KiB and 64 KiB messages through the same flow.
 
 Every point is a single-consumer drain.
 
-### Parallel vs sequenced
+### Parallel vs batch
 
-What ordering costs: the same workload consumed in parallel and through
-sequenced (FIFO) delivery.
+What batching buys: the plain parallel consumer against `BatchConsumer`, both
+drained with one consumer, per backend.
 
-![Parallel vs sequenced throughput, per backend](/bench/parallel-vs-sequenced-dark.svg)
+![Parallel vs batch throughput, per backend](/bench/parallel-vs-batch-dark.svg)
 
-Each backend's bars are read at the least-parallel worker count its measured
-modes share: one worker in-process, eight for NATS JetStream, RabbitMQ, Redis
-and SQS, because their sequenced consumers are pinned to eight shards. At 64 KiB
-Redis's modes share no count, so its sequenced bar is at eight workers and its
-other bars at their own minimum; those bars are not a like-for-like comparison.
+The 1 KiB and 64 KiB variants (`parallel-vs-batch-1kib.svg`,
+`parallel-vs-batch-64kib.svg`) follow the same rules. The batch bars ran
+`max_batch_size` 500 and `max_batch_age` 250 ms, except SQS, which clamps a
+batch to `ReceiveMessage`'s maximum of 10 messages. Redis's one-consumer batch
+drains at 64 B and 1 KiB are withheld (see
+[What the 0.18.0 document does not show](#what-the-0180-document-does-not-show)),
+so those slots read `n/s` and the legend says `redis batch: withheld`. Core NATS
+has no drain, so it has no bars here.
 
-The sequenced (FIFO) bar is a lower bound. Sequenced consume holds no readiness
-barrier, so its window cannot separate setup from drain and the true rate is at
-least the bar shown. It is drawn muted and its value label reads `≥`. The
-in-process sequenced cells drain in under 1 s, so in-process shows `n/s` there.
-
-The batch bars ran `max_batch_size` 500 and `max_batch_age` 250 ms, except SQS,
-which clamps a batch to `ReceiveMessage`'s maximum of 10 messages. Core NATS has
-no drain and no sequenced consumption, so it has no bars here.
+Sequenced (FIFO) throughput has no chart. A sequenced consumer holds no
+readiness barrier, so its window cannot separate setup from drain: its rate is
+only a lower bound, not comparable with these drains. The in-process sequenced
+cells finished in under 1 s, too short to publish even as a bound.
 
 ### Dispatch latency
 

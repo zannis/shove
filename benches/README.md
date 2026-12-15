@@ -39,7 +39,7 @@ The consume flows (`consumer_group`, `consume_parallel`, `consume_batch`, and
 the throughput ceiling; the ladder, below, is the latency measurement. The
 charts never put the two on one axis: the throughput charts publish those
 flows from drain rows only, and a cell that has rungs but no drain row is
-withheld and captioned as such.
+not plotted.
 
 For each cell the harness publishes the whole corpus **before any consumer
 exists**, through the same producer pool the ladder uses, then starts the
@@ -152,7 +152,7 @@ consumers: on this host every Kafka cell of the pass that introduced the
 drain topped out producer-bound, which is why the ceiling comes from the
 drain. A rung never supplies a throughput
 point: the throughput charts publish the consume flows from drain rows only,
-and a cell with rungs but no drain row is withheld and captioned as such.
+and a cell with rungs but no drain row is not plotted.
 The ladder feeds the dispatch-latency chart alone, and only through rungs
 that were **sustained**: the consumers ended the window, and never fell
 mid-window, more than 5 percent behind what was published.
@@ -343,9 +343,9 @@ with ladder rows for `consume_parallel` and `consume_batch`, rows for
 `publish_single`, `publish_batch` and `broadcast`, and no drain row by design.
 
 The charts follow from that. A `nats-core` consume cell holds rungs only, so
-the throughput charts caption it as ladder-only by design (the legend reads
-`nats-core (no drain)`), never as a lost drain; chartgen keys this on its
-`DRAINLESS_BACKENDS` list, which mirrors the harness. Its sustained rungs feed
+the throughput and parallel-vs-batch charts leave it out, and the performance
+page says it has no drain by design; chartgen's `DRAINLESS_BACKENDS` list
+mirrors the harness's. Its sustained rungs feed
 the dispatch-latency chart like every other backend's, which is where its
 numbers are published.
 
@@ -476,7 +476,7 @@ cells reported at 49 152. A rate measured over a 0.1 s window does not predict
 the rate over a 5 s one, so size the corpus from the window you want, not from
 the throughput a sub-floor cell happened to report. `MIN_FRAMEWORK_CORPUS_MESSAGES`'s
 own doc declines to chase a window that hardware speed keeps moving — a cell
-landing under the floor is withheld and captioned, which costs one bar rather
+landing under the floor is not plotted, which costs one bar rather
 than the pass.
 
 It moves the 1 KiB leg too, by design: at 3 GiB that leg was byte-bound at
@@ -756,9 +756,9 @@ The rest of what makes a hand-added claim safe in a generated document:
   backend's leg keeps that backend's entries. Re-measuring the withheld
   backend writes ordinary rows and no entries, deliberately: the claim is
   about one number, and a new number has to earn it again.
-- **A withheld cell is never a gap.** The chart generator captions it with its
-  cause rather than letting the absence read as a measurement never taken, and
-  a run whose cells are all withheld is not a silently-failed run.
+- **A withheld cell is never a gap.** The parallel-vs-batch chart names it in
+  its legend (`redis batch: withheld`), the performance page states its cause,
+  and a run whose cells are all withheld is not a silently-failed run.
 
 ## Regenerating the charts
 
@@ -768,11 +768,15 @@ scripts/bench.sh charts
 
 This renders every SVG under `docs/public/bench/` from the results document
 and then runs the chart-generator test target, which byte-compares the
-committed SVGs against the committed document. CI runs the same test, so a
+committed SVGs against the committed document. Each chart carries only a
+title, a one-line subtitle, its axes and legend, and a one-line provenance
+footer; every caveat a reader needs lives on `docs/pages/ops/performance.mdx`
+beside the chart, and a test holds that page to the document's failures,
+withheld cells and non-representative runs. CI runs the same test, so a
 results change that is not accompanied by regenerated charts fails there.
 
 The unsuffixed files are the 64 B charts. The three families that slice on a
-single payload (throughput vs consumers, parallel vs sequenced, dispatch
+single payload (throughput vs consumers, parallel vs batch, dispatch
 latency) also render at each larger harness payload as a `-1kib` / `-64kib`
 sibling, each with its own `-dark` variant.
 

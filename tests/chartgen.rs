@@ -629,22 +629,37 @@ fn a_setup_bound_row_never_plots_an_absolute_drain_rate() {
 }
 
 #[test]
-fn the_sequenced_bar_is_a_labelled_lower_bound() {
-    // Sequenced consume holds no readiness barrier in any version — its
-    // window contains the publish of its own corpus — so its rows are always
-    // setup-bound. The ordering-cost chart keeps the bar — losing it would
-    // gut the one chart that shows what ordering costs — but as a muted bar
-    // whose value label carries the `≥`, rather than a false absolute.
-    let svg = chartgen::render_to_string(
-        &parse(&document(&inmemory_run(true))),
-        Family::ParallelVsSequenced,
-        Mode::Light,
-    )
-    .expect("chart should render");
-
+fn no_consume_fifo_row_ever_reaches_the_parallel_vs_batch_chart() {
+    // The chart compares the two drained consume flows; a sequenced row is
+    // neither, and its setup-bound window is not a drain rate.
+    let run = format!(
+        r#"{{
+          "backend": "kafka", "representative": true,
+          "results": [{},{},{}], "failures": [], "unsupported": []
+        }}"#,
+        scenario("consume_parallel", "parallel", 64, 1, 30_000.0),
+        scenario("consume_batch", "batch", 64, 1, 70_000.0),
+        scenario_with_cost("consume_fifo", "fifo", 64, 1, 987_654.0, "setup_bound")
+    );
+    let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
+    let svg = chartgen::render_to_string(&doc, Family::ParallelVsBatch, Mode::Light)
+        .expect("chart should render");
+    let labels: Vec<String> = texts(&svg).into_iter().map(|(_, _, _, t)| t).collect();
     assert!(
-        texts(&svg).iter().any(|(_, _, _, c)| c == "≥4.0k"),
-        "the sequenced bar's value must read as a lower bound"
+        labels.iter().any(|t| t == "30k") && labels.iter().any(|t| t == "70k"),
+        "both drained flows must be plotted: {labels:?}"
+    );
+    for leaked in ["988k", "≥988k", "4.0k", "≥4.0k"] {
+        assert!(
+            !labels.iter().any(|t| t == leaked),
+            "a consume_fifo value reached the chart: {leaked}"
+        );
+    }
+    assert!(
+        !labels
+            .iter()
+            .any(|t| t.contains("sequenced") || t.contains("fifo")),
+        "the chart has no sequenced series: {labels:?}"
     );
 }
 
@@ -680,7 +695,7 @@ fn a_sleeping_handler_row_never_reaches_a_throughput_chart() {
     for family in [
         Family::ThroughputVsConsumers,
         Family::ThroughputVsPayload,
-        Family::ParallelVsSequenced,
+        Family::ParallelVsBatch,
     ] {
         let svg =
             chartgen::render_to_string(&doc, family, Mode::Light).expect("chart should render");
@@ -1389,7 +1404,7 @@ fn a_consumer_group_row_never_feeds_the_parallel_bar() {
         scenario("consumer_group", "parallel", 64, 1, 7_654_321.0)
     );
     let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
-    let svg = chartgen::render_to_string(&doc, Family::ParallelVsSequenced, Mode::Light)
+    let svg = chartgen::render_to_string(&doc, Family::ParallelVsBatch, Mode::Light)
         .expect("chart should render");
     for magnitude in ["7654321", "7.7M", "7.65M", "8.6M"] {
         assert!(
@@ -1397,28 +1412,6 @@ fn a_consumer_group_row_never_feeds_the_parallel_bar() {
             "the consumer_group magnitude reached the ordering chart: {magnitude}"
         );
     }
-}
-
-#[test]
-fn the_fifo_bar_uses_the_mode_pinned_worker_count() {
-    // The fifo driver pins its workers to the shard count, so its rows carry
-    // consumers=8 even in a 1-consumer sweep. Requiring the global slice
-    // count would erase the sequenced bar — the one this chart exists for.
-    let run = format!(
-        r#"{{
-          "backend": "kafka", "representative": true,
-          "results": [{},{}], "failures": [], "unsupported": []
-        }}"#,
-        scenario("consume_parallel", "parallel", 64, 1, 30_000.0),
-        scenario("consume_fifo", "fifo", 64, 8, 4_400.0)
-    );
-    let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
-    let svg = chartgen::render_to_string(&doc, Family::ParallelVsSequenced, Mode::Light)
-        .expect("chart should render");
-    assert!(
-        texts(&svg).iter().any(|(_, _, _, c)| c == "≥4.4k"),
-        "the fifo bar was dropped despite being measured"
-    );
 }
 
 // ── The caption block cannot swallow the chart ──────────────────────────────
@@ -1846,16 +1839,16 @@ fn a_shape_only_group_cannot_launder_a_non_finite_bar() {
 }
 
 #[test]
-fn family3_compares_modes_at_a_shared_worker_count() {
-    // parallel measured at 1 and 8 workers, fifo only at 8: the bars must
-    // both come from the 8-worker cells — a 1-worker parallel bar against an
-    // 8-worker fifo bar inverted the ordering-cost story.
-    let rows = format!(
-        "{},{},{}",
+fn the_parallel_vs_batch_bars_are_single_consumer_drains() {
+    // Every backend is compared at one consumer, so a bar never stands for a
+    // more parallel cell than its neighbour's.
+    let rows = [
         scenario("consume_parallel", "parallel", 64, 1, 33_333.0),
         scenario("consume_parallel", "parallel", 64, 8, 88_888.0),
-        scenario_with_cost("consume_fifo", "fifo", 64, 8, 44_444.0, "setup_bound")
-    );
+        scenario("consume_batch", "batch", 64, 1, 44_444.0),
+        scenario("consume_batch", "batch", 64, 8, 99_999.0),
+    ]
+    .join(",");
     let run = format!(
         r#"{{
           "backend": "kafka", "representative": true,
@@ -1863,15 +1856,16 @@ fn family3_compares_modes_at_a_shared_worker_count() {
         }}"#
     );
     let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
-    let svg = chartgen::render_to_string(&doc, Family::ParallelVsSequenced, Mode::Light)
+    let svg = chartgen::render_to_string(&doc, Family::ParallelVsBatch, Mode::Light)
         .expect("chart should render");
+    let labels: Vec<String> = texts(&svg).into_iter().map(|(_, _, _, t)| t).collect();
     assert!(
-        !svg.contains("33.3k") && !svg.contains("33333"),
-        "the 1-worker parallel magnitude must not be charted when 8 is the shared count"
+        labels.iter().any(|t| t == "33k") && labels.iter().any(|t| t == "44k"),
+        "the one-consumer drains must be the bars: {labels:?}"
     );
     assert!(
-        texts(&svg).iter().any(|(_, _, _, c)| c == "89k"),
-        "the parallel bar must come from the shared 8-worker cell"
+        !labels.iter().any(|t| t == "89k" || t == "100k"),
+        "an eight-consumer drain reached the chart: {labels:?}"
     );
 }
 
@@ -1953,11 +1947,10 @@ fn a_host_bounded_row_is_withheld_from_the_ordering_chart_and_said_to_be() {
     )));
 
     let svg_published =
-        chartgen::render_to_string(&published, Family::ParallelVsSequenced, Mode::Light)
+        chartgen::render_to_string(&published, Family::ParallelVsBatch, Mode::Light)
             .expect("the unmarked control should render");
-    let svg_withheld =
-        chartgen::render_to_string(&withheld, Family::ParallelVsSequenced, Mode::Light)
-            .expect("a marked row is a valid row, so the chart still renders");
+    let svg_withheld = chartgen::render_to_string(&withheld, Family::ParallelVsBatch, Mode::Light)
+        .expect("a marked row is a valid row, so the chart still renders");
 
     // The batch bar's value label is the one string that tracks the bar.
     let has_bar = |svg: &str| texts(svg).iter().any(|(_, _, _, c)| c == "80k");
@@ -1967,8 +1960,58 @@ fn a_host_bounded_row_is_withheld_from_the_ordering_chart_and_said_to_be() {
     );
     assert!(
         !has_bar(&svg_withheld),
-        "a host-bounded row must not reach the ordering chart's batch bar"
+        "a host-bounded row must not reach the chart's batch bar"
     );
+    // The absence is marked where the reader looks for the bar's identity.
+    let says_withheld = |svg: &str| {
+        texts(svg)
+            .iter()
+            .any(|(_, _, _, c)| c == "kafka batch: withheld")
+    };
+    assert!(
+        says_withheld(&svg_withheld),
+        "the withheld cell is unmarked"
+    );
+    assert!(
+        !says_withheld(&svg_published),
+        "a published cell was marked"
+    );
+}
+
+#[test]
+fn the_committed_withheld_batch_drains_are_marked_not_plotted() {
+    // Redis's one-consumer batch drains at 64 B and 1 KiB are in
+    // `withheld[]`: the chart draws no bar for them, marks the slot `n/s`,
+    // and names them in the legend. At 64 KiB nothing is withheld.
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("benches/results/bench-results.json");
+    let doc = chartgen::load(&path).expect("the committed results document should load");
+    for payload in [64u64, 1024, 65536] {
+        let chart = Chart {
+            family: Family::ParallelVsBatch,
+            payload,
+        };
+        let svg = chartgen::render_chart_to_string(&doc, chart, Mode::Light)
+            .unwrap_or_else(|e| panic!("{chart:?} should render: {e}"));
+        let withheld = doc.runs.iter().any(|run| {
+            run.withheld.iter().any(|r| {
+                r.flow == "consume_batch" && r.consumers == 1 && r.payload_bytes == payload
+            })
+        });
+        let marked = texts(&svg)
+            .iter()
+            .any(|(_, _, _, c)| c == "redis batch: withheld");
+        assert_eq!(
+            marked, withheld,
+            "{chart:?}: legend marker disagrees with withheld[]"
+        );
+        if withheld {
+            assert!(
+                svg.contains("n/s"),
+                "{chart:?}: the withheld slot has no marker"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1987,7 +2030,7 @@ fn a_comparability_marker_outside_the_closed_set_is_refused() {
             ),
         )
     )));
-    let err = chartgen::render_to_string(&doc, Family::ParallelVsSequenced, Mode::Light)
+    let err = chartgen::render_to_string(&doc, Family::ParallelVsBatch, Mode::Light)
         .expect_err("an unknown marker is refused");
     assert!(
         err.to_string().contains("not a comparability marker"),
@@ -2016,7 +2059,7 @@ fn a_marker_on_a_published_row_is_refused_because_an_old_reader_ignores_it() {
             ),
         )
     )));
-    let err = chartgen::render_to_string(&doc, Family::ParallelVsSequenced, Mode::Light)
+    let err = chartgen::render_to_string(&doc, Family::ParallelVsBatch, Mode::Light)
         .expect_err("a marked row in results[] is refused");
     assert!(
         err.to_string().contains("belongs in `withheld[]`"),
@@ -2039,7 +2082,7 @@ fn a_cell_cannot_be_published_and_withheld_at_once() {
         host_bounded(&row, "host_clock_floor")
     );
     let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
-    let err = chartgen::render_to_string(&doc, Family::ParallelVsSequenced, Mode::Light)
+    let err = chartgen::render_to_string(&doc, Family::ParallelVsBatch, Mode::Light)
         .expect_err("a cell published and withheld at once is refused");
     assert!(
         err.to_string().contains("withheld and also published"),
@@ -2057,7 +2100,7 @@ fn a_withheld_cell_without_a_cause_is_refused() {
         inmemory_run(true),
         batch_run_withheld_json("kafka", scenario("consume_batch", "batch", 64, 1, 80_000.0))
     )));
-    let err = chartgen::render_to_string(&doc, Family::ParallelVsSequenced, Mode::Light)
+    let err = chartgen::render_to_string(&doc, Family::ParallelVsBatch, Mode::Light)
         .expect_err("a withheld cell with no marker is refused");
     assert!(
         err.to_string().contains("carries no comparability marker"),
@@ -2833,14 +2876,14 @@ fn payload_variants_keep_the_headline_filenames_and_name_their_payload() {
         [
             "throughput-vs-consumers.svg",
             "throughput-vs-payload.svg",
-            "parallel-vs-sequenced.svg",
+            "parallel-vs-batch.svg",
             "dispatch-latency.svg",
             "framework-overhead.svg",
             "throughput-vs-consumers-1kib.svg",
-            "parallel-vs-sequenced-1kib.svg",
+            "parallel-vs-batch-1kib.svg",
             "dispatch-latency-1kib.svg",
             "throughput-vs-consumers-64kib.svg",
-            "parallel-vs-sequenced-64kib.svg",
+            "parallel-vs-batch-64kib.svg",
             "dispatch-latency-64kib.svg",
         ]
     );
@@ -2929,40 +2972,6 @@ fn a_publish_row_with_a_sub_second_window_never_becomes_an_overhead_bar() {
         .filter(|(_, _, _, t)| t == "publish_single" || t == "publish_batch")
         .count();
     assert_eq!(columns, 0, "a withheld flow must not open an axis column");
-}
-
-#[test]
-fn a_short_window_lower_bound_is_not_drawn() {
-    // A setup-bound fifo row from a 0.18 s window: the bound is technically
-    // true, but a value read off a window that short is noise, and drawn at
-    // 219k msg/s it scaled the whole axis so every real bar became a sliver.
-    let mut run = inmemory_run(true);
-    run = run.replace(
-        &scenario("consume_fifo", "fifo", 64, 1, 4_000.0),
-        &scenario_with_window(
-            "consume_fifo",
-            "fifo",
-            64,
-            1,
-            219_087.0,
-            "setup_bound",
-            0.18,
-        ),
-    );
-    let doc = parse(&document(&run));
-    let svg = chartgen::render_to_string(&doc, Family::ParallelVsSequenced, Mode::Light)
-        .expect("chart should render");
-
-    for magnitude in ["219087", "219k", "200k", "250k"] {
-        assert!(
-            !svg.contains(magnitude),
-            "the ordering chart drew or scaled to a lower bound from a 0.18 s window ({magnitude})"
-        );
-    }
-    assert!(
-        svg.contains("n/s"),
-        "the withheld fifo bar must leave an explicit marker, not a blank slot"
-    );
 }
 
 #[test]
@@ -3275,7 +3284,7 @@ fn a_sleeping_handler_only_cell_leaves_the_bar_families_rendering_without_it() {
         rows.join(",")
     );
     let doc = parse(&document(&run));
-    for family in [Family::ParallelVsSequenced, Family::FrameworkOverhead] {
+    for family in [Family::ParallelVsBatch, Family::FrameworkOverhead] {
         let svg =
             chartgen::render_to_string(&doc, family, Mode::Light).expect("chart should render");
         assert!(
@@ -3290,21 +3299,37 @@ fn an_axis_peak_that_cannot_take_headroom_is_refused() {
     // Headroom is a multiplication; near f64::MAX it overflows to infinity
     // and plotters maps every coordinate to NaN in a clean-looking file.
     // Since v6 a consume row's rate is re-derived from integer counts, so no
-    // valid method-measured row can carry such a rate; the FIFO lower-bound
-    // bar has no account and still scales the bar chart's axis.
+    // valid row can carry such a rate; a sustained rung's percentiles are only
+    // held finite, and they scale the latency chart's axis.
     let huge = format!("{:e}", f64::MAX / 1.05);
-    let run = format!(
-        r#"{{
-          "backend": "kafka", "representative": true,
-          "results": [{}], "failures": [], "unsupported": []
-        }}"#,
-        scenario("consume_fifo", "fifo", 64, 1, 1.0).replace(
-            "\"throughput_msg_per_sec\": 1,",
-            &format!("\"throughput_msg_per_sec\": {huge},")
-        )
+    let rung = load_scenario(
+        "consume_parallel",
+        64,
+        1,
+        25_000,
+        24_950.0,
+        249_000,
+        24_900.0,
+        0.4,
     );
-    let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
-    match chartgen::render_to_string(&doc, Family::ParallelVsSequenced, Mode::Light) {
+    let start = rung
+        .find("\"dispatch_p99_ms\": ")
+        .expect("the rung carries a p99");
+    let end = start
+        + rung[start..]
+            .find(',')
+            .expect("the p99 is followed by a comma");
+    let rung = format!(
+        "{}\"dispatch_p99_ms\": {huge}{}",
+        &rung[..start],
+        &rung[end..]
+    );
+    let doc = parse(&document(&format!(
+        "{},{}",
+        inmemory_run(true),
+        kafka_ladder_run(&[rung])
+    )));
+    match chartgen::render_to_string(&doc, Family::DispatchLatency, Mode::Light) {
         Err(ChartError::Render(msg)) => assert!(msg.contains("headroom"), "{msg}"),
         other => panic!("expected a Render refusal, got {other:?}"),
     }
@@ -3482,7 +3507,7 @@ fn an_sqs_supervisor_row_is_charted_as_the_parallel_consume_it_spells() {
         scenario("supervisor", "parallel", 64, 2, 1_700.0)
     );
     let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
-    for family in [Family::ThroughputVsConsumers, Family::ParallelVsSequenced] {
+    for family in [Family::ThroughputVsConsumers, Family::ParallelVsBatch] {
         let svg =
             chartgen::render_to_string(&doc, family, Mode::Light).expect("chart should render");
         assert!(
@@ -3693,19 +3718,14 @@ fn a_legend_entry_that_cannot_fit_the_canvas_is_refused() {
 #[test]
 fn every_published_bar_carries_a_value_label() {
     // On a shared linear axis one fast backend makes the others a few
-    // pixels tall; the label is what keeps them readable. Lower bounds are
-    // labelled with the ≥ they are.
+    // pixels tall; the label is what keeps them readable.
     let doc = parse(&document(&inmemory_run(true)));
-    let svg = chartgen::render_to_string(&doc, Family::ParallelVsSequenced, Mode::Light)
+    let svg = chartgen::render_to_string(&doc, Family::ParallelVsBatch, Mode::Light)
         .expect("chart should render");
     let labels: Vec<String> = texts(&svg).into_iter().map(|(_, _, _, t)| t).collect();
     assert!(
         labels.iter().any(|t| t == "10k"),
         "parallel bar has no value label: {labels:?}"
-    );
-    assert!(
-        labels.iter().any(|t| t == "≥4.0k"),
-        "the lower-bound bar must be labelled with ≥: {labels:?}"
     );
     let svg = chartgen::render_to_string(&doc, Family::FrameworkOverhead, Mode::Light)
         .expect("chart should render");
@@ -3718,7 +3738,7 @@ fn every_published_bar_carries_a_value_label() {
 }
 
 #[test]
-fn a_shape_only_bar_carries_no_value_and_no_absolute_bound() {
+fn a_shape_only_bar_carries_no_value_label() {
     let run = format!(
         r#"{{
           "backend": "sqs", "representative": false,
@@ -3730,11 +3750,11 @@ fn a_shape_only_bar_carries_no_value_and_no_absolute_bound() {
         scenario("consume_fifo", "fifo", 64, 1, 333.0)
     );
     let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
-    let svg = chartgen::render_to_string(&doc, Family::ParallelVsSequenced, Mode::Light)
+    let svg = chartgen::render_to_string(&doc, Family::ParallelVsBatch, Mode::Light)
         .expect("chart should render");
     let labels: Vec<String> = texts(&svg).into_iter().map(|(_, _, _, t)| t).collect();
     assert!(
-        !labels.iter().any(|t| t == "777" || t == "≥333"),
+        !labels.iter().any(|t| t == "777" || t == "333"),
         "a shape-only bar was labelled with its magnitude: {labels:?}"
     );
 }
@@ -5111,7 +5131,7 @@ fn a_drainless_backend_is_left_out_of_the_drain_charts() {
         inmemory_run(true),
         nats_core_ladder_run()
     )));
-    for family in [Family::ThroughputVsConsumers, Family::ParallelVsSequenced] {
+    for family in [Family::ThroughputVsConsumers, Family::ParallelVsBatch] {
         let svg =
             chartgen::render_to_string(&doc, family, Mode::Light).expect("chart should render");
         assert!(!svg.contains("25k"), "{family:?}: a rung is never a point");
@@ -5206,7 +5226,6 @@ fn the_docs_page_names_every_caveat_the_committed_charts_leave_out() {
     }
     for needle in [
         "n/s",
-        "≥",
         "under 1 s",
         "least-parallel",
         "max_batch_size",
