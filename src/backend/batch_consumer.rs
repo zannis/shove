@@ -62,10 +62,9 @@
 //! an accepted `basic.nack` retires the delivery with no later commit to wait
 //! on, NATS at the server-confirmed `confirmed_ack` (see
 //! `backends::nats::consumer::settle_reject_batch`), and SQS in
-//! `backends::sns::router::route_reject_batch`, which is a single
-//! `ChangeMessageVisibilityBatch(0)` — shove never publishes to a DLQ there
-//! (AWS redrive owns that), so there is no hand-off whose outcome a later
-//! commit could contradict. This is deferred-settlement machinery, and it
+//! `backends::sns::router::route_reject_batch`, which deletes a message only
+//! after the DLQ accepted its copy, and otherwise makes it visible again, so
+//! there is no hand-off whose outcome a later commit could contradict. This is deferred-settlement machinery, and it
 //! stays `kafka`-only: every backend now batches, and none of the others
 //! settles a reject asynchronously. A future backend that does would widen
 //! the gate — and even then, per the module doc above, never below `kafka`.

@@ -11,10 +11,8 @@
 //!   flush**, in message units it may cover many of.
 //! - A rejected batch's `shove_messages_failed_total{reason="rejected"}`
 //!   moves once per message, while `shove_messages_discarded_total` does
-//!   **not** move at all — SQS never publishes to a DLQ itself; every
-//!   `route_reject`/`route_reject_batch` call resets visibility and lets
-//!   AWS-side redrive own any DLQ move, so the discard counter is opted out
-//!   backend-wide (see `router::route_reject`'s doc).
+//!   **not** move at all — the batch is dead-lettered into the topic's DLQ,
+//!   so every message still has a copy.
 //!
 //! Split into its own binary — as `tests/metrics_inmemory_batch.rs` is, for
 //! the same reason — because `metrics-util::debugging::DebuggingRecorder`
@@ -353,12 +351,9 @@ impl BatchMessageHandler<RejectMetricsTopic> for RejectOnceHandler {
     }
 }
 
-/// The metrics half of `tests/sns_sqs_batch.rs`'s
-/// `reject_mechanics_leave_messages_on_the_queue` acceptance criterion,
-/// split out for `DebuggingRecorder` isolation (see module doc): a rejected
-/// batch must move `messages_failed_total` once per message and must NOT
-/// move `messages_discarded_total` at all, since SQS's reject path never
-/// publishes to a DLQ itself.
+/// A rejected batch must move `messages_failed_total` once per message and
+/// must NOT move `messages_discarded_total` at all, since its messages are
+/// in the DLQ.
 #[tokio::test(flavor = "current_thread")]
 async fn reject_records_failed_and_leaves_discard_untouched() {
     let recorder = DebuggingRecorder::new();
@@ -401,8 +396,6 @@ async fn reject_records_failed_and_leaves_discard_untouched() {
     }
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-    // Stop before the DeadLetter arm's backoff sleep elapses and the batch
-    // is re-received — one rejected flush is all this needs.
     shutdown.cancel();
     handle.await.unwrap().ok();
 
@@ -424,6 +417,6 @@ async fn reject_records_failed_and_leaves_discard_untouched() {
             &[("topic", REJECT_QUEUE), ("reason", "rejected")],
         ),
         0,
-        "SQS never publishes to a DLQ itself, so the discard counter must not move"
+        "the messages are in the DLQ, so the discard counter must not move"
     );
 }

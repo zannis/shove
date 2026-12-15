@@ -1,6 +1,8 @@
+use aws_sdk_sqs::error::ProvideErrorMetadata;
 use aws_sdk_sqs::types::{
     BatchResultErrorEntry, ChangeMessageVisibilityBatchRequestEntry,
     DeleteMessageBatchRequestEntry, Message, MessageAttributeValue, MessageSystemAttributeName,
+    SendMessageBatchRequestEntry,
 };
 use std::time::Duration;
 use tracing::{debug, error, warn};
@@ -45,12 +47,14 @@ pub(crate) async fn route_ack(
 /// Delete up to 10 messages from SQS in a single `DeleteMessageBatch` call.
 ///
 /// Using this instead of individual `DeleteMessage` calls settles a full
-/// batch in one API round-trip instead of up to ten.
+/// batch in one API round-trip instead of up to ten. Returns how many deletes
+/// failed, a failed request counting once per handle it carried.
 pub(crate) async fn route_ack_batch(
     sqs: &aws_sdk_sqs::Client,
     queue_url: &str,
     receipt_handles: Vec<String>,
-) {
+) -> usize {
+    let mut failed = 0usize;
     debug!(
         queue_url,
         batch_size = receipt_handles.len(),
@@ -80,9 +84,13 @@ pub(crate) async fn route_ack_batch(
             .send()
             .await
         {
-            Err(e) => error!(queue_url, error = %e, "failed to batch delete (ack) SQS messages"),
+            Err(e) => {
+                failed = failed.saturating_add(chunk.len());
+                error!(queue_url, error = %e, "failed to batch delete (ack) SQS messages");
+            }
             Ok(out) => {
                 for failure in out.failed() {
+                    failed = failed.saturating_add(1);
                     error!(
                         queue_url,
                         id = failure.id(),
@@ -93,6 +101,7 @@ pub(crate) async fn route_ack_batch(
             }
         }
     }
+    failed
 }
 
 /// The API's per-`ChangeMessageVisibility[Batch]` cap on `VisibilityTimeout`,
@@ -114,8 +123,8 @@ pub(crate) const SQS_MAX_VISIBILITY_TIMEOUT_SECS: i32 = 43200;
 /// `Duration::ZERO` passes through as `0` unchanged — the deliberate
 /// make-visible-now case both `route_requeue_batch` (a `ReceiveMessage`
 /// error stranding already-buffered handles — those messages did nothing
-/// wrong) and `route_reject_batch` (the terminal reject arm, which always
-/// wants visibility 0) rely on.
+/// wrong) and `route_reject_batch` (which releases a rejected batch with
+/// visibility 0) rely on.
 pub(crate) fn visibility_seconds_for_delay(delay: Duration) -> i32 {
     if delay.is_zero() {
         return 0;
@@ -296,44 +305,258 @@ pub(crate) async fn route_requeue_batch(
     change_visibility_batch(sqs, queue_url, receipt_handles, visibility_timeout).await;
 }
 
-/// Batch-wide `DeadLetter` mechanic: `record_failed` once per message (so
-/// `messages_failed_total` stays comparable to the single-message
-/// `route_reject`, which records one increment per rejected delivery) plus a
-/// single `ChangeMessageVisibilityBatch` call resetting every handle's
-/// visibility to 0 immediately, redelivering the whole batch until the
-/// queue's `maxReceiveCount` redrive moves it to a DLQ (or, with no redrive
-/// policy, until SQS's retention period expires — same as the single-message
-/// `route_reject`, which this mirrors exactly). Every reject path must name
-/// its reason; nothing here decides one on its own.
+/// Batch-wide `DeadLetter` mechanic. Returns whether every message left the
+/// queue, so the batch will not be received again.
+///
+/// With `dlq_url`, the batch is dead-lettered explicitly, as
+/// [`route_dead_letter`] does for one message: `SendMessageBatch` to the DLQ,
+/// then `DeleteMessageBatch` for the messages it accepted. A message the DLQ
+/// refused is made visible again for another try.
+///
+/// Without one, `record_failed` once per message (so `messages_failed_total`
+/// stays comparable to the single-message [`route_reject`]) plus a single
+/// `ChangeMessageVisibilityBatch` call resetting every handle's visibility to
+/// 0, which redelivers the whole batch until SQS's retention period expires.
+/// Every reject path must name its reason; nothing here decides one on its
+/// own.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn route_reject_batch(
     sqs: &aws_sdk_sqs::Client,
     queue_url: &str,
-    receipt_handles: &[String],
+    dlq_url: Option<&str>,
+    messages: &[Message],
     topology: &QueueTopology,
     group: Option<&str>,
     reason: metrics::FailReason,
-) {
-    if receipt_handles.is_empty() {
-        return;
+) -> bool {
+    if messages.is_empty() {
+        return true;
     }
-    metrics::record_failed_n(
-        topology.queue(),
-        group,
-        reason,
-        receipt_handles.len() as u64,
+    if let Some(dlq_url) = dlq_url {
+        let mut retired = true;
+        for range in dead_letter_chunks(messages) {
+            let chunk = messages.get(range).unwrap_or_default();
+            retired &=
+                dead_letter_chunk(sqs, queue_url, dlq_url, chunk, topology, group, reason).await;
+        }
+        return retired;
+    }
+    metrics::record_failed_n(topology.queue(), group, reason, messages.len() as u64);
+    warn!(
+        queue_url,
+        "rejecting batch on queue with no DLQ configured — messages will cycle until SQS retention expires"
     );
-    if topology.dlq().is_none() {
-        warn!(
-            queue_url,
-            "rejecting batch on queue with no DLQ configured — messages will cycle until SQS retention expires"
-        );
-    }
     debug!(
         queue_url,
-        batch_size = receipt_handles.len(),
+        batch_size = messages.len(),
         "rejecting batch (ChangeMessageVisibilityBatch, visibility=0)"
     );
-    change_visibility_batch(sqs, queue_url, receipt_handles, 0).await;
+    change_visibility_batch(sqs, queue_url, &receipt_handles(messages), 0).await;
+    false
+}
+
+fn receipt_handles<'a>(messages: impl IntoIterator<Item = &'a Message>) -> Vec<String> {
+    messages
+        .into_iter()
+        .map(|m| m.receipt_handle().unwrap_or_default().to_string())
+        .collect()
+}
+
+/// The `SendMessageBatch` cap on the summed size of a call's messages, in
+/// bytes: 256 KiB, the lowest the API has had.
+const MAX_BATCH_PAYLOAD_BYTES: usize = 262_144;
+
+/// A message's size as SQS counts it against [`MAX_BATCH_PAYLOAD_BYTES`]: the
+/// body plus every attribute's name, type and value.
+fn payload_bytes(message: &Message) -> usize {
+    let attrs = message.message_attributes().into_iter().flatten();
+    attrs.fold(
+        message.body().map_or(0, str::len),
+        |total, (name, value)| {
+            let value_len = value
+                .string_value()
+                .map_or(0, str::len)
+                .saturating_add(value.binary_value().map_or(0, |b| b.as_ref().len()));
+            total
+                .saturating_add(name.len())
+                .saturating_add(value.data_type().len())
+                .saturating_add(value_len)
+        },
+    )
+}
+
+/// Splits `messages` into consecutive `SendMessageBatch` calls of at most
+/// [`MAX_BATCH_ENTRIES`] messages and [`MAX_BATCH_PAYLOAD_BYTES`] in total. A
+/// message over the byte cap on its own gets a call to itself: SQS accepted it
+/// once, so its size is within what this queue allows.
+fn dead_letter_chunks(messages: &[Message]) -> Vec<std::ops::Range<usize>> {
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    let mut bytes = 0usize;
+    for (i, message) in messages.iter().enumerate() {
+        let size = payload_bytes(message);
+        let full = i.saturating_sub(start) >= MAX_BATCH_ENTRIES
+            || bytes.saturating_add(size) > MAX_BATCH_PAYLOAD_BYTES;
+        if i > start && full {
+            chunks.push(start..i);
+            start = i;
+            bytes = 0;
+        }
+        bytes = bytes.saturating_add(size);
+    }
+    if start < messages.len() {
+        chunks.push(start..messages.len());
+    }
+    chunks
+}
+
+/// One `SendMessageBatch` to the DLQ, then one `DeleteMessageBatch` for what it
+/// accepted, with [`dead_letter`]'s rules per message: a message the DLQ can
+/// never take is dropped and counted as lost, and one it refused for now is
+/// released after its [`refusal_backoff`]. Returns whether every message of
+/// `chunk` left the queue: nothing refused, and every delete confirmed.
+async fn dead_letter_chunk(
+    sqs: &aws_sdk_sqs::Client,
+    queue_url: &str,
+    dlq_url: &str,
+    chunk: &[Message],
+    topology: &QueueTopology,
+    group: Option<&str>,
+    reason: metrics::FailReason,
+) -> bool {
+    let entries: Vec<_> = chunk
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| {
+            SendMessageBatchRequestEntry::builder()
+                .id(i.to_string())
+                .message_body(m.body().unwrap_or_default())
+                .set_message_attributes(m.message_attributes().cloned())
+                .build()
+                .ok()
+        })
+        .collect();
+    let mut settled = vec![DeadLetter::Refused; chunk.len()];
+    match sqs
+        .send_message_batch()
+        .queue_url(dlq_url)
+        .set_entries(Some(entries))
+        .send()
+        .await
+    {
+        Err(e) => {
+            error!(queue_url, dlq_url, error = %e, "failed to send batch to the DLQ");
+            record_backend_error(BackendLabel::SnsSqs, BackendErrorKind::Publish);
+        }
+        Ok(out) => {
+            for failure in out.failed() {
+                error!(
+                    queue_url,
+                    dlq_url,
+                    id = failure.id(),
+                    code = failure.code(),
+                    "failed to send a batch message to the DLQ"
+                );
+                record_backend_error(BackendLabel::SnsSqs, BackendErrorKind::Publish);
+                if is_permanent_send_error(Some(failure.code()))
+                    && let Some(slot) = failure
+                        .id()
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|i| settled.get_mut(i))
+                {
+                    *slot = DeadLetter::Dropped;
+                }
+            }
+            for ok in out.successful() {
+                if let Some(slot) = ok
+                    .id()
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| settled.get_mut(i))
+                {
+                    *slot = DeadLetter::Sent;
+                }
+            }
+        }
+    }
+
+    let with = |wanted: DeadLetter| -> Vec<&Message> {
+        chunk
+            .iter()
+            .zip(&settled)
+            .filter(|(_, s)| **s == wanted)
+            .map(|(m, _)| m)
+            .collect()
+    };
+    let (dead, lost, kept) = (
+        with(DeadLetter::Sent),
+        with(DeadLetter::Dropped),
+        with(DeadLetter::Refused),
+    );
+    if let Some(delay) = kept.iter().map(|m| refusal_backoff(m)).min() {
+        let handles = receipt_handles(kept.iter().copied());
+        change_visibility_batch(
+            sqs,
+            queue_url,
+            &handles,
+            visibility_seconds_for_delay(delay),
+        )
+        .await;
+    }
+    let mut undeleted = 0usize;
+    for m in &lost {
+        error!(
+            queue_url,
+            dlq_url,
+            message_id = m.message_id().unwrap_or_default(),
+            reason = reason.as_label(),
+            "the DLQ can never take this message, dropping it"
+        );
+        if !drop_lost(sqs, queue_url, m, topology, group, reason).await {
+            undeleted = undeleted.saturating_add(1);
+        }
+    }
+    if !dead.is_empty() {
+        metrics::record_failed_n(topology.queue(), group, reason, dead.len() as u64);
+        for m in &dead {
+            warn!(
+                queue_url,
+                dlq_url,
+                message_id = m.message_id().unwrap_or_default(),
+                reason = reason.as_label(),
+                "message dead-lettered"
+            );
+        }
+        let handles = receipt_handles(dead.iter().copied());
+        let failed = route_ack_batch(sqs, queue_url, handles).await;
+        for _ in 0..failed {
+            record_backend_error(BackendLabel::SnsSqs, BackendErrorKind::Ack);
+        }
+        undeleted = undeleted.saturating_add(failed);
+    }
+    kept.is_empty() && undeleted == 0
+}
+
+/// Deletes a message nothing can hold a copy of and counts it as lost once the
+/// delete is confirmed. Returns whether it was deleted.
+async fn drop_lost(
+    sqs: &aws_sdk_sqs::Client,
+    queue_url: &str,
+    message: &Message,
+    topology: &QueueTopology,
+    group: Option<&str>,
+    reason: metrics::FailReason,
+) -> bool {
+    let lost = metrics::record_terminal(topology.queue(), group, reason, true);
+    let deleted = route_ack(sqs, queue_url, message.receipt_handle().unwrap_or_default()).await;
+    if deleted {
+        lost.confirm_lost();
+    } else {
+        record_backend_error(BackendLabel::SnsSqs, BackendErrorKind::Ack);
+        lost.survived();
+    }
+    deleted
 }
 
 fn next_retry_count(retry_count: u32) -> u32 {
@@ -387,9 +610,10 @@ pub(crate) async fn route_retry(
 
 /// Delete + re-send a message whose last permitted run returned `Retry`, with
 /// its `x-retry-count` past the budget and no delay, so the arrival gate
-/// rejects the copy and redrive moves it to the DLQ. A plain [`route_reject`]
-/// would leave the count at the last permitted run, and the handler would run
-/// again on every redelivery.
+/// rejects the copy before the handler. Only on a queue with no DLQ: with one,
+/// [`route_dead_letter`] dead-letters the message instead. Returns whether the
+/// copy was sent; a caller releases the original after [`refusal_backoff`]
+/// when it was not.
 pub(crate) async fn route_exhausted(
     sqs: &aws_sdk_sqs::Client,
     queue_url: &str,
@@ -397,7 +621,7 @@ pub(crate) async fn route_exhausted(
     body: &str,
     message_attributes: &std::collections::HashMap<String, MessageAttributeValue>,
     retry_count: u32,
-) {
+) -> bool {
     resend_to_queue(
         sqs,
         queue_url,
@@ -407,7 +631,7 @@ pub(crate) async fn route_exhausted(
         next_retry_count(retry_count),
         0,
     )
-    .await;
+    .await
 }
 
 /// Change message visibility timeout for retry with escalating delay.
@@ -445,31 +669,185 @@ pub(crate) async fn route_retry_fifo(
         retry_count, timeout_secs, "changing visibility for retry (FIFO)"
     );
 
-    if let Err(e) = sqs
-        .change_message_visibility()
-        .queue_url(queue_url)
-        .receipt_handle(receipt_handle)
-        .visibility_timeout(timeout_secs)
-        .send()
-        .await
-    {
-        warn!(queue_url, error = %e, "failed to change visibility for retry");
-    }
+    set_visibility(sqs, queue_url, receipt_handle, timeout_secs, "retry").await;
     Duration::from_secs(u64::from(timeout_secs.unsigned_abs()))
 }
 
-/// Reject a message. Sets visibility to 0 so SQS redelivers it immediately,
-/// incrementing ApproximateReceiveCount. Once maxReceiveCount is exceeded,
-/// SQS native redrive moves it to the DLQ.
+/// Terminal reject on a standard queue.
 ///
-/// ## Why SQS never records a discard
+/// With `dlq_url`, the message is dead-lettered explicitly by [`dead_letter`].
+/// A send the DLQ refused for now leaves the message on the queue, hidden for
+/// [`refusal_backoff`] and then received again. Its `ApproximateReceiveCount`
+/// moves on, so the retry gate, which counts receives ([`get_retry_count`]), stops
+/// handing it to the handler once its budget is spent and tries the dead
+/// letter again instead.
 ///
-/// This is the terminal path on SQS, and it deletes nothing: the message stays
-/// on the queue and becomes visible again. Whether it eventually reaches a DLQ
-/// is decided by the queue's *AWS-side* redrive policy, which `shove` does not
-/// own and cannot read from `topology`. So neither branch here is a discard —
-/// with a redrive policy the message is dead-lettered by SQS, and without one
-/// it cycles until the retention period expires.
+/// Without `dlq_url`, this is [`route_reject`]. A FIFO (sequenced) queue never
+/// comes here: its retry budget and ordering depend on the redrive policy, so
+/// it keeps [`route_reject`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn route_dead_letter(
+    sqs: &aws_sdk_sqs::Client,
+    queue_url: &str,
+    dlq_url: Option<&str>,
+    receipt_handle: &str,
+    message: &Message,
+    topology: &QueueTopology,
+    group: Option<&str>,
+    reason: metrics::FailReason,
+    cause: &str,
+) {
+    let Some(dlq_url) = dlq_url else {
+        return route_reject(sqs, queue_url, receipt_handle, topology, group, reason).await;
+    };
+    let settled = dead_letter(
+        sqs,
+        queue_url,
+        dlq_url,
+        receipt_handle,
+        message,
+        topology,
+        group,
+        reason,
+        cause,
+    )
+    .await;
+    if settled == DeadLetter::Refused {
+        release_after_refusal(sqs, queue_url, receipt_handle, message).await;
+    }
+}
+
+/// What became of a dead letter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeadLetter {
+    /// The DLQ holds the message.
+    Sent,
+    /// The DLQ refused it for now; the message is still on the queue.
+    Refused,
+    /// The DLQ can never take it, too large or invalid for it; the message was
+    /// dropped from the queue and counted as a discard.
+    Dropped,
+}
+
+/// Whether SQS refused a send for a reason no later try gets past: the message
+/// is too large for the queue or invalid. The code may carry the
+/// `AWS.SimpleQueueService.` prefix.
+fn is_permanent_send_error(code: Option<&str>) -> bool {
+    code.and_then(|c| c.rsplit('.').next())
+        .is_some_and(|c| matches!(c, "InvalidParameterValue" | "InvalidMessageContents"))
+}
+
+/// How long a message whose dead letter or re-send was refused stays hidden
+/// before it is received again: 2s doubling with each receive, capped at 512s,
+/// so an outage is not retried at full API rate.
+fn refusal_backoff(message: &Message) -> Duration {
+    let exponent = receive_count(message).unwrap_or(1).clamp(1, 9);
+    Duration::from_secs(1u64.checked_shl(exponent).unwrap_or(512))
+}
+
+/// Makes a message whose dead letter or re-send was refused visible again after
+/// its [`refusal_backoff`].
+pub(crate) async fn release_after_refusal(
+    sqs: &aws_sdk_sqs::Client,
+    queue_url: &str,
+    receipt_handle: &str,
+    message: &Message,
+) {
+    let timeout = visibility_seconds_for_delay(refusal_backoff(message));
+    set_visibility(sqs, queue_url, receipt_handle, timeout, "refused send").await;
+}
+
+/// Sends the message to the DLQ with its body and message attributes, then
+/// deletes it from `queue_url`. Only a send the DLQ accepted counts
+/// `messages_failed_total`, once, under `reason`, and logs one `WARN` carrying
+/// `cause`, the detail a caller would otherwise log itself.
+///
+/// A refusal deletes nothing; it is logged and counted as a `publish` backend
+/// error, and releasing the message is the caller's choice. A refusal no retry
+/// gets past ([`is_permanent_send_error`]) is different: the message could
+/// never leave the queue, so it is deleted and counted in both
+/// `messages_failed_total` and `messages_discarded_total`, since nothing holds
+/// a copy.
+///
+/// When the delete fails after the send, the message returns once its
+/// visibility timeout lapses and can be handled and dead-lettered a second
+/// time. That is the same at-least-once property as [`route_retry`]'s delete
+/// + re-send; the failure is logged and counted as an `ack` backend error.
+#[allow(clippy::too_many_arguments)]
+async fn dead_letter(
+    sqs: &aws_sdk_sqs::Client,
+    queue_url: &str,
+    dlq_url: &str,
+    receipt_handle: &str,
+    message: &Message,
+    topology: &QueueTopology,
+    group: Option<&str>,
+    reason: metrics::FailReason,
+    cause: &str,
+) -> DeadLetter {
+    if let Err(e) = sqs
+        .send_message()
+        .queue_url(dlq_url)
+        .message_body(message.body().unwrap_or_default())
+        .set_message_attributes(message.message_attributes().cloned())
+        .send()
+        .await
+    {
+        record_backend_error(BackendLabel::SnsSqs, BackendErrorKind::Publish);
+        if is_permanent_send_error(e.code()) {
+            error!(
+                queue_url,
+                dlq_url,
+                error = %e,
+                message_id = message.message_id().unwrap_or_default(),
+                reason = reason.as_label(),
+                cause,
+                "the DLQ can never take this message, dropping it"
+            );
+            drop_lost(sqs, queue_url, message, topology, group, reason).await;
+            return DeadLetter::Dropped;
+        }
+        error!(
+            queue_url,
+            dlq_url,
+            error = %e,
+            reason = reason.as_label(),
+            cause,
+            "failed to send message to the DLQ"
+        );
+        return DeadLetter::Refused;
+    }
+    metrics::record_failed(topology.queue(), group, reason);
+    warn!(
+        queue_url,
+        dlq_url,
+        message_id = message.message_id().unwrap_or_default(),
+        reason = reason.as_label(),
+        cause,
+        "message dead-lettered"
+    );
+    if !route_ack(sqs, queue_url, receipt_handle).await {
+        record_backend_error(BackendLabel::SnsSqs, BackendErrorKind::Ack);
+    }
+    DeadLetter::Sent
+}
+
+/// Reject a message by setting its visibility to 0, so SQS redelivers it
+/// immediately and increments `ApproximateReceiveCount`. Once that passes the
+/// redrive policy's `maxReceiveCount`, SQS moves it to the DLQ.
+///
+/// The terminal path of FIFO (sequenced) queues, and of standard queues with
+/// no DLQ; a standard queue with a DLQ dead-letters through
+/// [`route_dead_letter`].
+///
+/// ## Why this path never records a discard
+///
+/// This path deletes nothing: the message stays on the queue and becomes
+/// visible again. On a FIFO queue it reaches the DLQ through redrive; on a
+/// standard queue with no DLQ it cycles until the retention period expires.
+/// Neither is a discard. [`route_dead_letter`] deletes a message once the DLQ
+/// accepted the copy, which is not a discard either; the one SQS discard is a
+/// dead letter the DLQ can never take (see [`dead_letter`]).
 ///
 /// So this records `record_failed`, never `record_terminal`.
 /// `shove_messages_discarded_total` promises that every increment is a message
@@ -480,15 +858,15 @@ pub(crate) async fn route_retry_fifo(
 ///
 /// ## Why `reason` is a required argument
 ///
-/// Because SQS opts out of the discard counter, `messages_failed_total` is the
-/// only signal an SQS operator has — and it is what the observability guide now
+/// Because SQS almost never counts a discard, `messages_failed_total` is the
+/// main signal an SQS operator has — and it is what the observability guide now
 /// tells them to alert on. The metric is therefore recorded *here* rather than
 /// at the call sites: this consumer hand-rolls its retry-budget and validation
 /// checks in a dozen-odd places across the standard, concurrent, sequenced and
 /// buffered-pending loops, and instrumenting them individually is exactly how
 /// the sequenced and buffered paths came to record nothing at all. Every path
-/// that rejects a delivery ends here, so a new one cannot be added without
-/// naming its reason.
+/// that rejects a delivery ends here or in [`route_dead_letter`], so a new one
+/// cannot be added without naming its reason.
 ///
 /// Releasing a message that was never dispatched — the graceful-shutdown drain
 /// — is not a failure and must use [`route_requeue`] instead.
@@ -539,15 +917,27 @@ async fn reject_visibility(
             "rejecting message on queue with no DLQ configured — message will cycle until SQS retention expires"
         );
     }
+    set_visibility(sqs, queue_url, receipt_handle, 0, "reject").await;
+}
+
+/// One `ChangeMessageVisibility` call. A failure is logged, naming `what` the
+/// change was for, and the message returns once its current visibility lapses.
+async fn set_visibility(
+    sqs: &aws_sdk_sqs::Client,
+    queue_url: &str,
+    receipt_handle: &str,
+    visibility_timeout: i32,
+    what: &'static str,
+) {
     if let Err(e) = sqs
         .change_message_visibility()
         .queue_url(queue_url)
         .receipt_handle(receipt_handle)
-        .visibility_timeout(0)
+        .visibility_timeout(visibility_timeout)
         .send()
         .await
     {
-        warn!(queue_url, error = %e, "failed to change visibility for reject");
+        warn!(queue_url, error = %e, what, "failed to change visibility");
     }
 }
 
@@ -561,23 +951,15 @@ pub(crate) async fn route_requeue(
     queue_url: &str,
     receipt_handle: &str,
 ) {
-    if let Err(e) = sqs
-        .change_message_visibility()
-        .queue_url(queue_url)
-        .receipt_handle(receipt_handle)
-        .visibility_timeout(0)
-        .send()
-        .await
-    {
-        warn!(queue_url, error = %e, "failed to change visibility for requeue");
-    }
+    set_visibility(sqs, queue_url, receipt_handle, 0, "requeue").await;
 }
 
 /// Delete the original message and re-send it to the same queue with
-/// updated message attributes and an optional delay.
+/// updated message attributes and an optional delay. Returns whether the copy
+/// was sent.
 ///
 /// On send failure the original is NOT deleted — it will return via
-/// its visibility timeout.
+/// its visibility timeout, unless the caller releases it sooner.
 async fn resend_to_queue(
     sqs: &aws_sdk_sqs::Client,
     queue_url: &str,
@@ -586,13 +968,19 @@ async fn resend_to_queue(
     existing_attrs: &std::collections::HashMap<String, MessageAttributeValue>,
     retry_count: u32,
     delay_seconds: i32,
-) {
+) -> bool {
     // Clone existing attributes and set/overwrite x-retry-count.
-    let retry_attr = MessageAttributeValue::builder()
+    let retry_attr = match MessageAttributeValue::builder()
         .data_type("String")
         .string_value(retry_count.to_string())
         .build()
-        .expect("building MessageAttributeValue should not fail");
+    {
+        Ok(attr) => attr,
+        Err(e) => {
+            error!(queue_url, error = %e, "failed to build the retry-count attribute");
+            return false;
+        }
+    };
 
     let mut req = sqs
         .send_message()
@@ -624,6 +1012,7 @@ async fn resend_to_queue(
                 );
                 record_backend_error(BackendLabel::SnsSqs, BackendErrorKind::Ack);
             }
+            true
         }
         Err(e) => {
             // Send failed — do NOT delete, original returns via visibility timeout.
@@ -634,6 +1023,7 @@ async fn resend_to_queue(
                 delay_seconds,
                 "failed to re-send message to queue"
             );
+            false
         }
     }
 }
@@ -678,22 +1068,24 @@ pub(crate) async fn route_defer(
     .await;
 }
 
-/// Extract retry count from SQS message attributes.
+/// The retry count of a standard-queue delivery: the runs it has already had.
 ///
-/// Prefers the explicit `x-retry-count` message attribute (set by our
-/// retry/defer re-send path). Falls back to `ApproximateReceiveCount - 1`
-/// for first-delivery or legacy messages that lack the attribute.
+/// That is the explicit `x-retry-count` attribute a retry or defer re-send
+/// carries, plus the receives of this copy before this one; for a message
+/// never re-sent, `ApproximateReceiveCount - 1`. Counting the copy's own
+/// receives keeps a count frozen in the attribute from handing the message to
+/// the handler past its budget when the copy comes back without a re-send,
+/// after a refused dead letter or a failed re-send.
 pub(crate) fn get_retry_count(message: &Message) -> u32 {
-    // Prefer explicit x-retry-count attribute (set by our retry/defer resend).
-    if let Some(count) = message
+    let earlier_receives = receive_count_retries(message);
+    message
         .message_attributes()
         .and_then(|a| a.get(RETRY_COUNT_ATTR))
         .and_then(|v| v.string_value())
         .and_then(|s| s.parse::<u32>().ok())
-    {
-        return count;
-    }
-    receive_count_retries(message)
+        .map_or(earlier_receives, |count| {
+            count.saturating_add(earlier_receives)
+        })
 }
 
 fn receive_count(message: &Message) -> Option<u32> {
@@ -842,20 +1234,17 @@ mod tests {
     }
 
     #[test]
-    fn get_retry_count_prefers_custom_attribute() {
+    fn get_retry_count_adds_receives_to_the_custom_attribute() {
         let attr = MessageAttributeValue::builder()
             .data_type("String")
             .string_value("3")
             .build()
             .unwrap();
         let msg = Message::builder()
-            .attributes(
-                MessageSystemAttributeName::ApproximateReceiveCount,
-                "10", // ARC says 9, but x-retry-count says 3
-            )
+            .attributes(MessageSystemAttributeName::ApproximateReceiveCount, "10")
             .message_attributes(RETRY_COUNT_ATTR, attr)
             .build();
-        assert_eq!(get_retry_count(&msg), 3);
+        assert_eq!(get_retry_count(&msg), 12);
     }
 
     fn forged_attr_message(arc: &str, forged: &str) -> Message {
@@ -929,11 +1318,6 @@ mod tests {
             .attributes(MessageSystemAttributeName::ApproximateReceiveCount, "abc")
             .build();
         assert_eq!(get_retry_count(&garbage), 0);
-    }
-
-    #[test]
-    fn standard_retry_count_still_prefers_attribute() {
-        assert_eq!(get_retry_count(&forged_attr_message("4", "0")), 0);
     }
 
     #[test]
@@ -1022,6 +1406,96 @@ mod tests {
             .map(<[String]>::len)
             .collect();
         assert_eq!(sizes, [10, 10, 5]);
+    }
+
+    #[test]
+    fn retry_count_adds_the_copys_own_receives_to_its_attribute() {
+        assert_eq!(get_retry_count(&forged_attr_message("1", "2")), 2);
+        assert_eq!(get_retry_count(&forged_attr_message("3", "2")), 4);
+        assert_eq!(get_retry_count(&forged_attr_message("4", "0")), 3);
+    }
+
+    #[test]
+    fn retry_count_saturates() {
+        assert_eq!(
+            get_retry_count(&forged_attr_message("5", &u32::MAX.to_string())),
+            u32::MAX
+        );
+    }
+
+    #[test]
+    fn only_invalid_or_oversized_sends_are_permanent() {
+        assert!(is_permanent_send_error(Some("InvalidParameterValue")));
+        assert!(is_permanent_send_error(Some("InvalidMessageContents")));
+        assert!(is_permanent_send_error(Some(
+            "AWS.SimpleQueueService.InvalidMessageContents"
+        )));
+        assert!(!is_permanent_send_error(Some(
+            "AWS.SimpleQueueService.NonExistentQueue"
+        )));
+        assert!(!is_permanent_send_error(Some("QueueDoesNotExist")));
+        assert!(!is_permanent_send_error(Some("ThrottlingException")));
+        assert!(!is_permanent_send_error(None));
+    }
+
+    #[test]
+    fn refusal_backoff_doubles_with_each_receive_up_to_its_cap() {
+        let at = |count: &str| {
+            refusal_backoff(
+                &Message::builder()
+                    .attributes(MessageSystemAttributeName::ApproximateReceiveCount, count)
+                    .build(),
+            )
+        };
+        assert_eq!(at("1"), Duration::from_secs(2));
+        assert_eq!(at("3"), Duration::from_secs(8));
+        assert_eq!(at("50"), Duration::from_secs(512));
+        assert_eq!(
+            refusal_backoff(&Message::builder().build()),
+            Duration::from_secs(2)
+        );
+    }
+
+    fn sized(body_len: usize) -> Message {
+        Message::builder().body("x".repeat(body_len)).build()
+    }
+
+    #[test]
+    fn dead_letters_are_sent_ten_to_a_call() {
+        let messages: Vec<_> = (0..25).map(|_| sized(1)).collect();
+        assert_eq!(dead_letter_chunks(&messages), [0..10, 10..20, 20..25]);
+    }
+
+    #[test]
+    fn a_call_stays_within_the_batch_payload_cap() {
+        let half = MAX_BATCH_PAYLOAD_BYTES / 2;
+        let messages = [sized(half), sized(half), sized(1), sized(half)];
+        assert_eq!(dead_letter_chunks(&messages), [0..2, 2..4]);
+    }
+
+    #[test]
+    fn a_message_over_the_payload_cap_is_sent_alone() {
+        let messages = [sized(1), sized(MAX_BATCH_PAYLOAD_BYTES + 1), sized(1)];
+        assert_eq!(dead_letter_chunks(&messages), [0..1, 1..2, 2..3]);
+    }
+
+    #[test]
+    fn attributes_count_toward_the_payload() {
+        let attr = MessageAttributeValue::builder()
+            .data_type("String")
+            .string_value("abcd")
+            .build()
+            .unwrap();
+        let msg = Message::builder()
+            .body("12345")
+            .message_attributes("key", attr)
+            .build();
+        assert_eq!(payload_bytes(&msg), 5 + 3 + 6 + 4);
+    }
+
+    #[test]
+    fn no_messages_need_no_call() {
+        assert!(dead_letter_chunks(&[]).is_empty());
     }
 
     #[test]

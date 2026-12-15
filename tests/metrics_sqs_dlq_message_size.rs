@@ -38,21 +38,16 @@
 //!
 //! # How the message reaches the DLQ
 //!
-//! SQS does not republish on reject: `route_reject` sets visibility to 0 and
-//! lets **native redrive** retire the message, exactly as
-//! `dlq_consumer_handles_dead_message` in `sns_sqs_integration.rs` does. So
-//! this drives the real path — publish, reject, poll the DLQ until the message
-//! lands, stop the main consumer, then run `run_dlq` — rather than seeding the
-//! DLQ queue directly.
+//! The consumer dead-letters the rejected message into the DLQ itself, as
+//! `dlq_consumer_handles_dead_message` in `sns_sqs_integration.rs` relies on.
+//! So this drives the real path — publish, reject, poll the DLQ until the
+//! message lands, stop the main consumer, then run `run_dlq` — rather than
+//! seeding the DLQ queue directly.
 //!
-//! That is also why the *main* series' sample count is not pinned to an exact
-//! number below. With `max_retries(1)` the retry gate short-circuits ahead of
-//! `record_message_size` from the second receive onward, so the intended count
-//! is one; but how many redrive receives report which `ApproximateReceiveCount`
-//! is LocalStack fidelity, not consumer behaviour. The main series is asserted
-//! to be non-empty and to carry only the expected length — enough to prove the
-//! DLQ sample is a *second*, distinct sample without making this test a
-//! redelivery-counting test.
+//! The *main* series' sample count is not pinned to an exact number below:
+//! the main series is asserted to be non-empty and to carry only the expected
+//! length — enough to prove the DLQ sample is a *second*, distinct sample
+//! without making this test a redelivery-counting test.
 //!
 //! Uses `metrics-util::debugging::DebuggingRecorder`, which takes the *global*
 //! recorder slot and whose `snapshot()` drains what it reads. Hence its own

@@ -169,10 +169,9 @@ async fn main() {
         })
     });
 
-    // SQS dead-letters asynchronously: shove's reject path resets visibility
-    // and the broker-side redrive policy moves a message only after
-    // maxReceiveCount receives, so the fill phase must watch the DLQ itself
-    // fill rather than trust its handler-invocation count.
+    // The fill phase watches the DLQ itself fill rather than trust its
+    // handler-invocation count: a dead letter the DLQ refused puts the
+    // message back on the queue, and its handler runs again.
     let depth_endpoint = endpoint.clone();
     let dlq_depth: harness::DlqDepthFn = Box::new(move || {
         let endpoint = depth_endpoint.clone();
