@@ -323,8 +323,7 @@ pub const DEVIATION_NULLABLE_SCALING_EFFICIENCY: &str = "nullable_scaling_effici
 /// file.) Used for the empty-run declaration rule and the framework-overhead
 /// columns; deliberately **not** used to reject unknown flows — the contract
 /// bumps `schema_version` only on removal or semantic change, so a future
-/// additive flow must keep rendering (and be named in captions) rather than
-/// hard-fail here.
+/// additive flow must keep rendering rather than hard-fail here.
 pub const KNOWN_FLOWS: &[&str] = &[
     "publish_single",
     "publish_batch",
@@ -344,13 +343,9 @@ pub const IN_PROCESS_BACKEND: &str = "inmemory";
 /// `HarnessConfig::without_drain`: their broker keeps nothing for a consumer
 /// that is not yet listening, so a corpus published before the consumers
 /// start is never delivered and the consume flows run only the offered-load
-/// ladder. Their consume cells are captioned as such on the throughput
-/// charts, and their rungs feed the dispatch-latency chart like any other.
+/// ladder. They have no line or bar on the throughput charts, and their
+/// rungs feed the dispatch-latency chart like any other.
 pub const DRAINLESS_BACKENDS: &[&str] = &["nats-core"];
-
-fn is_drainless(run: &BackendRun) -> bool {
-    DRAINLESS_BACKENDS.contains(&run.backend.as_str())
-}
 
 /// The flows that construct no consumer — the only rows that may carry
 /// [`COST_NO_HANDLER`], and the only rows that may not carry anything else.
@@ -417,7 +412,7 @@ pub const PAYLOAD_SIZES: &[u64] = &[64, 1024, 65536];
 /// The flow a row is charted under: the alias target when the flow is
 /// another flow's name on one backend, else itself. Every slice selects on
 /// this, so a measured SQS `supervisor` row lands in the parallel-consume
-/// slice instead of being captioned as a missing `consume_parallel`.
+/// slice instead of being dropped as a missing `consume_parallel`.
 fn canonical_flow(flow: &str) -> &str {
     ALIASED_FLOWS
         .iter()
@@ -451,8 +446,7 @@ pub const MIN_PUBLISHABLE_WINDOW_SECS: f64 = 1.0;
 /// every other backend for the same `run` primitive through the same harness
 /// (SQS has no coordinated groups, so its parallel consume *is* the
 /// supervisor). A run that measured the primitive under one name has not
-/// skipped the other — captioning the alias as an unmeasured gap says a
-/// measurement was missed when none was.
+/// skipped the other.
 pub const ALIASED_FLOWS: &[(&str, &str)] = &[("supervisor", "consume_parallel")];
 
 #[derive(Debug, Clone, Deserialize)]
@@ -512,9 +506,8 @@ pub struct BackendRun {
     #[serde(default)]
     pub results: Vec<ScenarioResult>,
     /// Cells the harness ran and could not measure. A failed cell is *absent*
-    /// from `results[]`, and an absence reads as a smaller sweep — so every
-    /// family whose slice lost cells to failures says so in its caption
-    /// instead of rendering a clean-looking chart over the gap.
+    /// from `results[]`; the line families still open its category on the
+    /// axis, and a failed drain is never stood in for by its rungs.
     #[serde(default)]
     pub failures: Vec<FailedRow>,
     #[serde(default)]
@@ -522,8 +515,8 @@ pub struct BackendRun {
     /// Cells the harness measured and the document declines to publish,
     /// because the measuring host rather than the backend set the number —
     /// see [`COMPARABILITY_KINDS`] for why they live here rather than as a
-    /// marked row in `results[]`. Every entry carries its cause. Read for
-    /// captions only: a withheld cell is never a gap, and never a point.
+    /// marked row in `results[]`. Every entry carries its cause. Validated
+    /// only: a withheld cell is never a point.
     #[serde(default)]
     pub withheld: Vec<ScenarioResult>,
 }
@@ -544,7 +537,7 @@ pub struct Unsupported {
 }
 
 /// A failed cell: its slice coordinates, to intersect a chart family's
-/// slice, and the harness's diagnostic. The captions only count failures,
+/// slice, and the harness's diagnostic. The charts only read coordinates,
 /// but the diagnostic is what makes an entry an *account* of the cell rather
 /// than a bare coordinate — an empty run is exempt from the silent-run rule
 /// only because its failures explain it, so a blank one is refused.
@@ -596,8 +589,8 @@ pub struct ScenarioResult {
     /// The `consume_batch` knobs a batch row ran with — present on every row
     /// of that flow, absent everywhere else. Non-ignorable since v3: without
     /// them a 50-message-batch row and a 500-message-batch row are
-    /// byte-identical, so any chart that publishes a batch number states
-    /// these in its caption.
+    /// byte-identical, so the docs page beside any chart that publishes a
+    /// batch number states them.
     #[serde(default)]
     pub max_batch_size: Option<u64>,
     #[serde(default)]
@@ -867,8 +860,7 @@ impl ScenarioResult {
             .is_some_and(|d| d.is_finite() && d >= MIN_PUBLISHABLE_WINDOW_SECS)
     }
 
-    /// The measured window, for captions naming a withheld row. Zero only on
-    /// a row `validate` has refused.
+    /// The measured window. Zero only on a row `validate` has refused.
     fn window_secs(&self) -> f64 {
         self.duration_secs.unwrap_or(0.0)
     }
@@ -886,13 +878,6 @@ impl ScenarioResult {
 /// that a bad results document cannot produce a clean-looking chart.
 #[derive(Debug)]
 pub enum ChartError {
-    /// A caption block that overran the canvas by a bounded number of lines
-    /// at the base [`HEIGHT`]. Never surfaced by the public render entry
-    /// points: they catch it and render again on a canvas grown by exactly
-    /// `extra_lines` caption lines (see [`MAX_CAPTION_GROWTH_LINES`]).
-    CaptionOverflow {
-        extra_lines: i32,
-    },
     /// Rule 1 — a document from a schema this generator does not understand.
     UnsupportedSchemaVersion {
         found: u32,
@@ -957,7 +942,7 @@ pub enum ChartError {
     },
     /// A document-level provenance field is empty. A chart without a date is
     /// the problem this generator exists to fix, so an empty one cannot be
-    /// allowed to render a blank caption.
+    /// allowed to render a blank footer.
     MissingProvenance {
         what: &'static str,
     },
@@ -977,11 +962,6 @@ pub enum ChartError {
 impl fmt::Display for ChartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::CaptionOverflow { extra_lines } => write!(
-                f,
-                "caption block overruns the base canvas by {extra_lines} line(s); the \
-                 renderer grows the canvas and renders again"
-            ),
             Self::UnsupportedSchemaVersion { found, expected } => write!(
                 f,
                 "unsupported schema_version {found}: this chartgen understands \
@@ -1075,9 +1055,9 @@ impl fmt::Display for ChartError {
             ),
             Self::MissingProvenance { what } => write!(
                 f,
-                "the document's {what} is empty. Every caption renders the \
-                 provenance block, and a chart without one is the problem \
-                 this generator exists to fix."
+                "the document's {what} is empty. Every chart's footer renders \
+                 the provenance, and a chart without it is the problem this \
+                 generator exists to fix."
             ),
             Self::MissingInProcessRun => write!(
                 f,
@@ -1186,9 +1166,10 @@ pub fn validate(doc: &Document) -> Result<(), ChartError> {
     validate_document_contract(doc)?;
     let barrierless = barrierless_flows(doc.schema_version);
 
-    // Everything the provenance block prints as text. The numeric hardware
-    // fields are not gated: the harness writes 0 where a host does not
-    // expose them, and the label already carries that as "0c / 0 GB".
+    // The document's provenance, part of which every chart's footer prints.
+    // The numeric hardware fields are not gated: the harness writes 0 where a
+    // host does not expose them, and the label already carries that as
+    // "0c / 0 GB".
     for (what, value) in [
         ("generated_at", &doc.generated_at),
         ("shove_version", &doc.shove_version),
@@ -1403,15 +1384,14 @@ pub fn validate(doc: &Document) -> Result<(), ChartError> {
             }
             // Since v3 the batch knobs are present on every `consume_batch`
             // row and no other — a knob-less batch bar has no stated batch
-            // size, and knobs on a non-batch row caption a batch that never
+            // size, and knobs on a non-batch row describe a batch that never
             // ran.
             let has_knobs = row.max_batch_size.is_some() && row.max_batch_age_ms.is_some();
             if row.flow == "consume_batch" && !has_knobs {
                 return malformed("a consume_batch row is missing its batch knobs");
             }
             // Zero is unrepresentable in the writer (its builders assert
-            // > 0), so a zero here is a corrupt row that would caption
-            // "up to 0 messages per batch".
+            // > 0), so a zero here is a corrupt row.
             if row.max_batch_size == Some(0) || row.max_batch_age_ms == Some(0) {
                 return malformed("a batch knob is zero, which no run can produce");
             }
@@ -1560,9 +1540,7 @@ pub fn validate(doc: &Document) -> Result<(), ChartError> {
         }
         // A cell cannot be both published and withheld. The duplicate would
         // not merely be untidy: the `results[]` copy plots, so the document
-        // would publish exactly the number its `withheld[]` copy disclaims,
-        // and the caption would call the cell withheld while its bar stood
-        // on the chart.
+        // would publish exactly the number its `withheld[]` copy disclaims.
         // `method` and the rung's offered rate are part of the key, not
         // decoration: one cell carries a drain row *and* a rung per offered
         // rate, all sharing flow/mode/payload/consumers/handler. Without them
@@ -1706,8 +1684,8 @@ pub fn validate(doc: &Document) -> Result<(), ChartError> {
             continue;
         }
         // A run that measured nothing but *recorded why* is not silent: its
-        // failures[] entries are the loud account of what happened, and the
-        // slice captions surface them. Rule 5 targets the run with neither
+        // failures[] entries are the loud account of what happened. Rule 5
+        // targets the run with neither
         // numbers nor an account.
         if !run.failures.is_empty() {
             continue;
@@ -1896,23 +1874,9 @@ impl Chart {
 // ── Style: one render path, two selected themes ─────────────────────────────
 
 pub const WIDTH: u32 = 960;
-/// The base canvas height: tall enough that a full caption block — every
-/// backend's declared holes, the lower-bound and worker-count qualifiers,
-/// three provenance lines — still leaves the plot body [`MIN_PLOT_PX`] high.
-/// At 560 the committed ordering chart's nineteen caption lines squeezed the
-/// bars into ~50px. A caption that overruns this by up to
-/// [`MAX_CAPTION_GROWTH_LINES`] lines grows the canvas by exactly those lines
-/// instead of being refused: six backends' worth of qualifiers is a real
-/// document, not a pathology (the six-backend document's ordering chart
-/// carried 23 lines against a budget of 21).
 pub const HEIGHT: u32 = 640;
-/// The most caption lines the canvas may grow by past [`HEIGHT`]. Beyond it
-/// the caption is a defect in the document or the notes, and the chart is
-/// refused with the budget it went over rather than published as a footnote
-/// with a sliver of plot on top.
-pub const MAX_CAPTION_GROWTH_LINES: i32 = 8;
 /// The least plot-body height the frame will render. Below this the bars are
-/// slivers between the legend and the caption, and a chart that cannot be
+/// slivers between the legend and the footer, and a chart that cannot be
 /// read is refused rather than published.
 pub const MIN_PLOT_PX: i32 = 150;
 
@@ -2009,11 +1973,11 @@ struct Theme {
     surface: RGBColor,
     /// Title ink.
     primary: RGBColor,
-    /// Read-out ink: subtitle, captions, category labels, bar value labels,
+    /// Read-out ink: subtitle, category labels, bar value labels,
     /// the rule-3 "n/s" markers, the refusal-panel sentence, legend text and
     /// line end-labels. Anything a reader consults for meaning.
     secondary: RGBColor,
-    /// Furniture ink: axis tick labels, axis descriptions, provenance lines,
+    /// Furniture ink: axis tick labels, axis descriptions, the provenance footer,
     /// end-label leaders. Present, recessive.
     muted: RGBColor,
     /// Hairline gridlines, one step off the surface.
@@ -2091,12 +2055,7 @@ const FONT: &str = "sans-serif";
 /// legible on both a light and a dark page.
 const TITLE_PX: i32 = 26;
 const LABEL_PX: i32 = 18;
-/// Caption/footer text: ~12px rendered. Smaller than the old 18 on purpose —
-/// the caption block is contract prose, and at the old size it visually
-/// dominated the chart it captions (family 3's twelve lines pushed the plot
-/// toward the MIN_PLOT_PX floor). A consequence worth naming: a shorter
-/// footer means some documents that previously refused via the frame guard
-/// now render — the guard itself is unchanged, the refused set shrinks.
+/// Footer text: ~12px rendered, recessive under the chart it signs.
 const FOOT_PX: i32 = 15;
 /// Bar value labels: ~12px rendered, the smallest size still legible, so a
 /// value fits above a narrow grouped bar.
@@ -2171,122 +2130,22 @@ fn muted(mode: Mode, px: i32) -> TextStyle<'static> {
 
 // ── How each backend is accounted for in a chart ────────────────────────────
 
-/// Every backend in the document lands in exactly one of these for every
-/// chart. There is deliberately no "silently absent" case: rule 3 exists
-/// because omission reads to a reader as "we forgot to measure it".
+/// What a chart draws for one backend. A backend with no publishable point
+/// is left out of the chart entirely; the docs page beside the chart says
+/// why, so the chart itself carries no caption prose.
 #[derive(Debug, Clone)]
 enum Presence {
-    /// Real numbers, safe to publish as absolute values. `withheld` names the
-    /// slice's categories that hold no plotted point and why — a shorter
-    /// line must read as a caveat, not as a smaller sweep or a failed cell.
-    Absolute {
-        points: Vec<(f64, f64)>,
-        withheld: Vec<Withheld>,
-    },
+    /// Real numbers, safe to publish as absolute values.
+    Absolute(Vec<(f64, f64)>),
     /// `representative: false` — the shape is real, the magnitude is not.
     /// Values are normalised to their own maximum and the axis numbers never
     /// describe them.
-    ShapeOnly {
-        points: Vec<(f64, f64)>,
-        withheld: Vec<Withheld>,
-    },
-    /// The slice was measured, but no cell may be published: every row is
-    /// setup-bound, under the window floor, or a sleeping handler. Named
-    /// rather than plotted — a lower bound drawn as a line would be read as
-    /// the rate.
-    WithheldOnly(Vec<Withheld>),
-    /// Declared in `unsupported[]`: the backend cannot do this flow at all.
-    Unsupported(String),
-    /// Supported, but this document carries no row for the chart's slice.
-    NotMeasured,
-}
-
-/// Why one category of a backend's line has no plotted point.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum WithheldKind {
-    /// Rows exist, but every candidate's window is under
-    /// [`MIN_PUBLISHABLE_WINDOW_SECS`]. On a barrier-holding flow this is the
-    /// only way a negligible-handler row ends up `setup_bound`, so it is
-    /// named as the cause rather than as "coordination cost".
-    ShortWindow,
-    /// A setup-bound row whose window is long enough: the marker means the
-    /// driver could not separate setup from drain.
-    SetupBound,
-    /// Only sleeping-handler rows: the number is the simulated sleep.
-    HandlerBound,
-    /// Every row of the cell carries a [`COMPARABILITY_KINDS`] marker: the
-    /// measuring host bounded the rate, so it is not this backend's.
-    HostFloor,
-    /// This cell's drain failed: its rungs, whatever they sustained, are not
-    /// its ceiling.
-    DrainFailed,
-    /// The cell has offered-load rungs and no drain row: a rung's window
-    /// contains the harness's own producer, so none of them is a ceiling.
-    RungsOnly,
-    /// [`RungsOnly`](Self::RungsOnly) on a [`DRAINLESS_BACKENDS`] backend,
-    /// where the missing drain row is the design rather than a lost cell.
-    Drainless,
-    /// The harness ran the cell and recorded a failure for it.
-    Failed,
-    /// No row and no recorded failure for this category — a gap, not a
-    /// capability hole.
-    Gap,
-}
-
-impl WithheldKind {
-    fn describe(self) -> String {
-        match self {
-            Self::ShortWindow => format!(
-                "window under {MIN_PUBLISHABLE_WINDOW_SECS} s, too short to publish as a rate"
-            ),
-            Self::SetupBound => "setup-bound (window includes coordination cost)".to_string(),
-            Self::HandlerBound => {
-                "sleeping-handler rows only (the number is the simulated sleep)".to_string()
-            }
-            Self::HostFloor => {
-                "host-bounded rows only (the measuring host's clock, not the backend's rate)"
-                    .to_string()
-            }
-            Self::DrainFailed => format!(
-                "{} (a failed drain; the cell's ladder rungs are not its ceiling)",
-                failed_text()
-            ),
-            Self::RungsOnly => {
-                "offered-load rungs only (a rung's window contains the harness's own producer, \
-                 so it is not a ceiling; no drain row)"
-                    .to_string()
-            }
-            Self::Drainless => drainless_text().to_string(),
-            Self::Failed => failed_text().to_string(),
-            Self::Gap => gap_text().to_string(),
-        }
-    }
-}
-
-/// One withheld cell: the category label it sits at, and why.
-#[derive(Debug, Clone)]
-struct Withheld {
-    label: String,
-    kind: WithheldKind,
-}
-
-/// "…at consumers 2, 4; …at consumers 8" — the withheld cells grouped by
-/// cause, each naming its categories on the chart's own x axis.
-fn describe_withheld(withheld: &[Withheld], x_desc: &str) -> String {
-    let mut by_kind: BTreeMap<WithheldKind, Vec<&str>> = BTreeMap::new();
-    for w in withheld {
-        by_kind.entry(w.kind).or_default().push(w.label.as_str());
-    }
-    by_kind
-        .iter()
-        .map(|(kind, labels)| format!("{} at {x_desc} {}", kind.describe(), labels.join(", ")))
-        .collect::<Vec<_>>()
-        .join("; ")
+    ShapeOnly(Vec<(f64, f64)>),
 }
 
 /// Normalise to the series' own maximum, so the curve's shape survives but no
 /// absolute magnitude is ever recoverable from the chart.
-fn shape_only(points: Vec<(f64, f64)>, withheld: Vec<Withheld>) -> Presence {
+fn shape_only(points: Vec<(f64, f64)>) -> Presence {
     // The peak is always positive here: every point is a
     // `throughput_msg_per_sec` that `validate` already required to be finite
     // and greater than zero.
@@ -2294,127 +2153,96 @@ fn shape_only(points: Vec<(f64, f64)>, withheld: Vec<Withheld>) -> Presence {
         .iter()
         .fold(0.0f64, |a, (_, y)| a.max(*y))
         .max(f64::MIN_POSITIVE);
-    Presence::ShapeOnly {
-        points: points.into_iter().map(|(x, y)| (x, y / peak)).collect(),
-        withheld,
-    }
+    Presence::ShapeOnly(points.into_iter().map(|(x, y)| (x, y / peak)).collect())
 }
 
-/// Build one `Presence` per backend for a chart slice.
-///
-/// `extract` returns the slice's *publishable* points for a run (framework
-/// rows only); `withheld` returns, per category with no publishable point,
-/// why — measured-but-unpublishable cells, and gaps; `flows_for_support`
-/// names the flow whose `unsupported[]` entry explains a wholly absent
-/// backend. A backend whose every category is a gap measured nothing in the
-/// slice and is accounted for as unsupported or not measured instead.
-fn presences<F, W>(
-    doc: &Document,
-    flows_for_support: &[&str],
-    extract: F,
-    withheld: W,
-) -> BTreeMap<String, Presence>
+/// One `Presence` per backend with a publishable point in the slice.
+/// `extract` returns the slice's publishable points for a run.
+fn presences<F>(doc: &Document, extract: F) -> BTreeMap<String, Presence>
 where
     F: Fn(&BackendRun) -> Vec<(f64, f64)>,
-    W: Fn(&BackendRun) -> Vec<Withheld>,
 {
-    let mut out = BTreeMap::new();
-    for run in &doc.runs {
-        let points = extract(run);
-        let withheld = withheld(run);
-        let measured_something = withheld.iter().any(|w| w.kind != WithheldKind::Gap);
-        let presence = if !points.is_empty() {
-            if run.representative {
-                Presence::Absolute { points, withheld }
+    doc.runs
+        .iter()
+        .filter_map(|run| {
+            let points = extract(run);
+            if points.is_empty() {
+                None
+            } else if run.representative {
+                Some((run.backend.clone(), Presence::Absolute(points)))
             } else {
-                shape_only(points, withheld)
+                Some((run.backend.clone(), shape_only(points)))
             }
-        } else if measured_something {
-            Presence::WithheldOnly(withheld)
-        } else if let Some(reason) = flows_for_support
-            .iter()
-            .find_map(|flow| unsupported_reason(run, flow))
-        {
-            Presence::Unsupported(reason)
-        } else {
-            Presence::NotMeasured
-        };
-        out.insert(run.backend.clone(), presence);
-    }
-    out
+        })
+        .collect()
 }
 
-fn unsupported_reason(run: &BackendRun, flow: &str) -> Option<String> {
-    run.unsupported
+/// The deployment a non-representative run was measured on, as its labels
+/// name it.
+fn deployment(run: &BackendRun) -> Option<&str> {
+    match &run.broker {
+        Some(b) if b.name.to_ascii_lowercase().contains("localstack") => Some("LocalStack"),
+        Some(b) if !b.name.is_empty() => Some(b.name.as_str()),
+        _ => None,
+    }
+}
+
+/// A bar group's category label: a non-representative backend names the
+/// deployment it was measured on.
+fn group_label(run: &BackendRun) -> String {
+    match (run.representative, deployment(run)) {
+        (false, Some(d)) => format!("{} ({d})", run.backend),
+        _ => run.backend.clone(),
+    }
+}
+
+/// A non-representative series' legend label. "shape only" is load-bearing:
+/// the series sits on an absolute axis, normalised, so without it the
+/// position reads as a magnitude.
+fn shape_only_label(run: &BackendRun) -> String {
+    match deployment(run) {
+        Some(d) => format!("{} ({d}, shape only)", run.backend),
+        None => format!("{} (shape only)", run.backend),
+    }
+}
+
+/// The trailing legend entry of a multi-series bar chart holding
+/// shape-only groups: their bars are normalised, so the entry says so.
+fn shape_only_legend(mode: Mode, runs: &[&BackendRun]) -> Option<(String, RGBColor)> {
+    let names: Vec<&str> = runs
         .iter()
-        .find(|u| u.flow == flow)
-        .map(|u| u.reason.clone())
+        .filter(|r| !r.representative)
+        .map(|r| r.backend.as_str())
+        .collect();
+    (!names.is_empty()).then(|| {
+        (
+            format!("{}: shape only", names.join(", ")),
+            mode.theme().muted,
+        )
+    })
+}
+
+fn is_unsupported(run: &BackendRun, flow: &str) -> bool {
+    run.unsupported.iter().any(|u| u.flow == flow)
 }
 
 // ── Rendering ───────────────────────────────────────────────────────────────
 
-/// Two lines of provenance, rendered into every chart. A chart without a date
-/// is the problem this whole thing exists to fix, so this is not optional and
-/// not per-family.
-fn provenance(doc: &Document) -> Vec<String> {
-    let first = format!(
-        "Generated {} — shove {} — {}",
-        doc.generated_at, doc.shove_version, doc.hardware.label
-    );
-    let mut parts: Vec<String> = Vec::new();
-    if !doc.hardware.cpu.is_empty() {
-        parts.push(doc.hardware.cpu.clone());
-    }
-    if doc.hardware.physical_cores > 0 {
-        parts.push(format!("{} cores", doc.hardware.physical_cores));
-    }
-    if doc.hardware.ram_gb > 0 {
-        parts.push(format!("{} GB RAM", doc.hardware.ram_gb));
-    }
-    if !doc.hardware.os.is_empty() {
-        parts.push(doc.hardware.os.clone());
-    }
-    if !doc.rust_version.is_empty() {
-        parts.push(doc.rust_version.clone());
-    }
-    // The handler profiles the dataset was measured under, on the chart's
-    // face: an all-`zero (no-op)` dataset is a deliberate Tier B choice (the
-    // charts publish shove's own ceiling, not handler throughput), and that
-    // choice must be legible on the artifact itself, not in a PR thread.
-    let handlers: BTreeSet<&str> = doc
-        .runs
-        .iter()
-        .flat_map(|run| {
-            run.results
-                .iter()
-                .map(|row| row.handler.as_str())
-                .chain(run.failures.iter().map(|f| f.handler.as_str()))
-        })
-        .filter(|h| !h.is_empty())
-        .collect();
-    if handlers.is_empty() {
-        // A document whose every run is declared unsupported ran no cell
-        // under any profile; say so rather than drop the line, so the
-        // absence is a statement and not a missing field.
-        parts.push("handler: none — no cells were run".to_string());
-    } else {
-        let joined = handlers.into_iter().collect::<Vec<_>>().join(", ");
-        parts.push(format!("handler: {joined}"));
-    }
-    // The document-level failure count. Per-slice captions name failures a
-    // chart lost cells to, but a failure in a flow no family charts (the
-    // committed document's broadcast timeouts, for instance) would otherwise
-    // be invisible on every published artifact — silence indistinguishable
-    // from a clean run.
-    let mut lines = vec![first, parts.join(" — ")];
-    let failed: usize = doc.runs.iter().map(|r| r.failures.len()).sum();
-    if failed > 0 {
-        lines.push(format!(
-            "{failed} recorded failure(s) in the dataset — see failures[]"
-        ));
-    }
-    lines.retain(|l| !l.is_empty());
-    lines
+/// Where every chart's method and caveats are documented.
+const METHOD_URL: &str = "shove.rs/ops/performance";
+
+/// The one provenance line every chart carries. A chart without a date is
+/// the problem this whole thing exists to fix, so this is not optional and
+/// not per-family; the full host and toolchain live on the docs page.
+fn footer(doc: &Document) -> String {
+    let date = doc
+        .generated_at
+        .split_once('T')
+        .map_or(doc.generated_at.as_str(), |(date, _)| date);
+    format!(
+        "shove {} · {} · {date} · method: {METHOD_URL}",
+        doc.shove_version, doc.hardware.cpu
+    )
 }
 
 fn fmt_count(v: f64) -> String {
@@ -2470,9 +2298,9 @@ const LEGEND_ROW: i32 = 16;
 /// What sits between the plot body's bottom and the footer's first baseline:
 /// the chart's bottom margin plus the reserved gap.
 const PLOT_BOTTOM_GAP: i32 = 26 + 18;
-/// Baseline-to-baseline spacing for the footer lines.
+/// Baseline-to-baseline spacing for the refusal panel's accounting lines.
 const LINE: i32 = 16;
-/// Characters per footer line.
+/// Characters per refusal-panel line.
 ///
 /// An estimate, not a measurement — and deliberately so. `plotters` runs
 /// without the `ttf` feature, so it has no real text metrics either, and an
@@ -2482,9 +2310,8 @@ const LINE: i32 = 16;
 /// fallback fonts (the overflow test checks the same extents at 0.55em).
 const NOTE_WRAP: usize = 118;
 
-/// Break a note across lines at word boundaries so a long `unsupported[]`
-/// reason cannot run off the canvas. A reason that leaves the page is the same
-/// failure as no reason at all.
+/// Break a refusal-panel line at word boundaries so it cannot run off the
+/// canvas. A line that leaves the page is the same failure as no line at all.
 fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut current = String::new();
@@ -2527,48 +2354,38 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-/// Draw the title, the provenance footer and any non-plotted backend notes,
-/// then hand back the region the chart body should occupy.
-///
-/// `notes` carries the `Unsupported` / `NotMeasured` backends. They are printed
-/// as text rather than dropped, because a missing bar and a missing backend are
-/// indistinguishable to a reader otherwise.
-/// Characters per subtitle line — the subtitle renders at [`LABEL_PX`]
-/// (~14.5px), wider than the footer's type, so its wrap is tighter.
-const SUBTITLE_WRAP: usize = 100;
-/// Baseline-to-baseline spacing for wrapped subtitle lines.
-const SUBTITLE_LINE: i32 = 19;
+/// Where the subtitle's baseline sits; the title's is at 18.
+const SUBTITLE_Y: i32 = 48;
+/// Where the footer's baseline sits, up from the canvas bottom.
+const FOOTER_INSET: i32 = 26;
 
-/// What `frame` proved about the canvas it framed: the extra top margin its
-/// wrapped subtitle consumed, and the vertical band `[band_top, band_bottom]`
-/// its guard proved free between the chrome and the footer. Consumers center
-/// or guard against THIS, never against a re-derivation of frame's
-/// internals — the re-derived copy is the one that drifts.
+/// What `frame` proved about the canvas it framed: the vertical band
+/// `[band_top, band_bottom]` its guard proved free between the chrome and
+/// the footer. Consumers center or guard against THIS, never against a
+/// re-derivation of frame's internals — the re-derived copy is the one that
+/// drifts.
 struct FrameLayout {
-    subtitle_extra: i32,
     band_top: i32,
     band_bottom: i32,
 }
 
+/// Draw the title, the one-line subtitle and the one-line provenance footer,
+/// then hand back the region the chart body should occupy.
 fn frame<'b>(
     root: &DrawingArea<SVGBackend<'b>, Shift>,
     doc: &Document,
     mode: Mode,
     title: &str,
     subtitle: &str,
-    notes: &[String],
     legend_rows: i32,
 ) -> Result<(DrawingArea<SVGBackend<'b>, Shift>, FrameLayout), ChartError> {
     let render = |e: DrawingAreaErrorKind<std::io::Error>| ChartError::Render(e.to_string());
     let theme = mode.theme();
+    let canvas_h = HEIGHT as i32;
 
     // The surface: exactly one canvas-sized rect, in the mode's own surface
     // color, so the file is self-contained on any page it is embedded in.
     // The whitelist test counts on there being exactly one.
-    // The canvas may stand taller than `HEIGHT` on a retry (see
-    // `render_validated`), so every vertical anchor reads the area's own
-    // height rather than the constant.
-    let canvas_h = i32::try_from(root.dim_in_pixel().1).unwrap_or(HEIGHT as i32);
     root.fill(&theme.surface).map_err(render)?;
     // A hairline ring so the chart reads as a deliberate card where the page
     // plane is close to the surface color. Alpha serializes as an `opacity`
@@ -2583,17 +2400,9 @@ fn frame<'b>(
     ))
     .map_err(render)?;
 
-    // One legend row fits the band under the subtitle; every further row —
-    // and every wrapped subtitle line — pushes the chart body down rather
-    // than overprinting the plot.
+    // One legend row fits the band under the subtitle; every further row
+    // pushes the chart body down rather than overprinting the plot.
     let legend_extra = LEGEND_ROW.saturating_mul(legend_rows.saturating_sub(1).max(0));
-    let subtitle_lines = wrap(subtitle, SUBTITLE_WRAP);
-    let subtitle_extra = SUBTITLE_LINE.saturating_mul(
-        i32::try_from(subtitle_lines.len())
-            .unwrap_or(i32::MAX)
-            .saturating_sub(1)
-            .max(0),
-    );
 
     root.draw_text(
         title,
@@ -2601,321 +2410,36 @@ fn frame<'b>(
         (GUTTER, 18),
     )
     .map_err(render)?;
-    for (i, line) in subtitle_lines.iter().enumerate() {
-        root.draw_text(
-            line,
-            &secondary(mode, LABEL_PX),
-            (
-                GUTTER,
-                48i32.saturating_add(
-                    SUBTITLE_LINE.saturating_mul(i32::try_from(i).unwrap_or(i32::MAX)),
-                ),
-            ),
-        )
+    root.draw_text(subtitle, &secondary(mode, LABEL_PX), (GUTTER, SUBTITLE_Y))
         .map_err(render)?;
-    }
 
-    // The footer: caption notes are read-outs (secondary ink), provenance is
-    // furniture (muted). Both wrap at the same width and share the upward
-    // layout from a fixed bottom, so the last baseline plus its descender
-    // always clears the canvas edge.
-    let mut footer: Vec<(String, bool)> = notes
-        .iter()
-        .flat_map(|n| wrap(n, NOTE_WRAP))
-        .map(|l| (l, false))
-        .collect();
-    for line in provenance(doc) {
-        footer.extend(wrap(&line, NOTE_WRAP).into_iter().map(|l| (l, true)));
-    }
-
-    let bottom = canvas_h - 26;
-    let lines = i32::try_from(footer.len()).unwrap_or(i32::MAX);
-    let top_of_footer = bottom.saturating_sub(LINE.saturating_mul(lines.saturating_sub(1)));
-    // The plot body runs from the chart area's top margin to the footer top
-    // less the reserved gap and bottom margin; below MIN_PLOT_PX of that, the
-    // bars are slivers — and past zero plotters draws the plot over the
-    // legend rather than erroring. A document that gets here gets a loud
-    // refusal instead of a garbage chart. The band this guard proves free is
-    // returned in `FrameLayout`; the refusal panel guards and centers
-    // against that, never against a copy of this arithmetic.
-    if top_of_footer
-        < PLOT_TOP
-            .saturating_add(legend_extra)
-            .saturating_add(subtitle_extra)
-            + MIN_PLOT_PX
-            + PLOT_BOTTOM_GAP
-    {
-        // Name the chart and the budget it went over. The chart step runs
-        // after the whole measurement sequence, so this message is read hours
-        // from the decision that caused it; "the caption block is too tall"
-        // alone leaves the reader to work out which of eleven charts refused,
-        // and by how much, before they can trim anything.
-        let floor = PLOT_TOP
-            .saturating_add(legend_extra)
-            .saturating_add(subtitle_extra)
-            + MIN_PLOT_PX
-            + PLOT_BOTTOM_GAP;
-        let budget = (bottom - floor) / LINE + 1;
-        // A bounded overrun at the base height is not a refusal but a
-        // request for a taller canvas: `render_validated` renders again with
-        // exactly the missing lines added. Only a second overrun (the canvas
-        // already grown) or a runaway caption reaches the refusal below.
-        let deficit = floor.saturating_sub(top_of_footer);
-        let extra_lines = deficit.saturating_add(LINE - 1) / LINE;
-        if canvas_h == HEIGHT as i32 && extra_lines <= MAX_CAPTION_GROWTH_LINES {
-            return Err(ChartError::CaptionOverflow { extra_lines });
-        }
+    let footer_y = canvas_h - FOOTER_INSET;
+    let band_top = PLOT_TOP.saturating_add(legend_extra);
+    let band_bottom = footer_y.saturating_sub(PLOT_BOTTOM_GAP);
+    // Below MIN_PLOT_PX the bars are slivers — and past zero plotters draws
+    // the plot over the legend rather than erroring. A legend that tall gets
+    // a loud refusal instead of a garbage chart.
+    if band_bottom.saturating_sub(band_top) < MIN_PLOT_PX {
         return Err(ChartError::Render(format!(
-            "`{title}`: the caption block ({} lines) leaves no room for the chart body \
-             — this chart's budget is {budget} lines",
-            footer.len()
+            "`{title}`: a {legend_rows}-row legend leaves no room for the chart body"
         )));
     }
-    for (i, (line, is_provenance)) in footer.iter().enumerate() {
-        let style = if *is_provenance {
-            muted(mode, FOOT_PX)
-        } else {
-            secondary(mode, FOOT_PX)
-        };
-        root.draw_text(
-            line,
-            &style,
-            (
-                GUTTER,
-                top_of_footer
-                    .saturating_add(LINE.saturating_mul(i32::try_from(i).unwrap_or(i32::MAX))),
-            ),
-        )
+    root.draw_text(&footer(doc), &muted(mode, FOOT_PX), (GUTTER, footer_y))
         .map_err(render)?;
-    }
 
-    let reserved = (canvas_h - top_of_footer + 18).max(0) as u32;
+    let reserved = (FOOTER_INSET + 18).max(0) as u32;
     Ok((
         root.margin(
-            (70 + subtitle_extra + legend_extra).max(0) as u32,
+            (70 + legend_extra).max(0) as u32,
             reserved,
             FRAME_MARGIN as u32,
             FRAME_MARGIN as u32,
         ),
         FrameLayout {
-            subtitle_extra,
-            band_top: PLOT_TOP
-                .saturating_add(legend_extra)
-                .saturating_add(subtitle_extra),
-            band_bottom: top_of_footer.saturating_sub(PLOT_BOTTOM_GAP),
+            band_top,
+            band_bottom,
         },
     ))
-}
-
-/// The notes line for each backend that is not plotted.
-fn notes_for(doc: &Document, presences: &BTreeMap<String, Presence>, x_desc: &str) -> Vec<String> {
-    let mut notes = Vec::new();
-    for (backend, presence) in presences {
-        match presence {
-            // The document's own reason, verbatim, with no prefix of ours:
-            // the harness's capability holes are self-describing ("SQS does
-            // not implement HasCoordinatedGroups…"), and a hand-declared
-            // entry whose reason says "not measured in this document" must
-            // not be promoted into a "not supported" library claim by
-            // caption prose. The axis n/s marker is the rule-3 marker; the
-            // reason carries the classification.
-            Presence::Unsupported(reason) => notes.push(format!("{backend}: {reason}")),
-            // Deliberately NOT "not supported": this variant means the
-            // capability exists and this document simply carries no row for
-            // the slice. Publishing it as a capability hole would be a false
-            // claim about the library rather than about the run.
-            Presence::NotMeasured => notes.push(format!("{backend}: {}", gap_text())),
-            Presence::WithheldOnly(withheld) => {
-                // A backend whose only presence is failures did not measure
-                // anything; "measured, but" would be the wrong prefix.
-                if withheld
-                    .iter()
-                    .all(|w| matches!(w.kind, WithheldKind::Failed | WithheldKind::DrainFailed))
-                {
-                    notes.push(format!(
-                        "{backend}: {}",
-                        describe_withheld(withheld, x_desc)
-                    ));
-                } else {
-                    notes.push(format!(
-                        "{backend}: measured, but no drain rate is published for this slice — {}",
-                        describe_withheld(withheld, x_desc)
-                    ));
-                }
-            }
-            Presence::ShapeOnly { withheld, .. } => {
-                // The fallback arm exists so the caveat cannot silently
-                // vanish if the map key ever diverges from run.backend — a
-                // normalised series with no caption would read as absolute.
-                let mut note = match doc.runs.iter().find(|r| &r.backend == backend) {
-                    Some(run) => shape_only_note(run),
-                    None => format!(
-                        "{backend}: shape only — not representative; magnitudes \
-                         are not published"
-                    ),
-                };
-                // The shape has holes too, and the caveat must not swallow
-                // the reasons for them.
-                if !withheld.is_empty() {
-                    note.push_str(&format!(
-                        "; not plotted: {}",
-                        describe_withheld(withheld, x_desc)
-                    ));
-                }
-                notes.push(note);
-            }
-            Presence::Absolute { withheld, .. } if !withheld.is_empty() => notes.push(format!(
-                "{backend}: partial — not plotted: {}",
-                describe_withheld(withheld, x_desc)
-            )),
-            Presence::Absolute { .. } => {}
-        }
-    }
-    notes
-}
-
-/// The shared "supported but absent" caption text — a claim about the run,
-/// never about the library. Hand-copies of this sentence drifted once
-/// already; every family reads it from here.
-fn gap_text() -> &'static str {
-    "no measurement for this slice in this run (supported — a gap, not a \
-     capability hole)"
-}
-
-/// The shared caption for a slice that was measured but whose every window
-/// is under [`MIN_PUBLISHABLE_WINDOW_SECS`]: the row exists, the marker is
-/// honest, and the number still is not a rate anyone should read.
-/// The shared caption for a slice measured only under a sleeping handler:
-/// a real measurement the charts refuse on purpose, never a gap.
-fn sleeping_handler_text() -> &'static str {
-    "measured only with a sleeping handler — the number is the simulated sleep, not \
-     shove, so it is not published"
-}
-
-/// The shared caption for a slice whose every row carries a
-/// [`COMPARABILITY_KINDS`] marker: measured, honestly accounted, and withheld
-/// because the number belongs to the measuring host rather than to the
-/// backend. Never a gap — the measurement exists and the document says why it
-/// is not a result.
-fn withheld_by_host_text() -> &'static str {
-    "measured, but the host rather than the backend bounded the rate (see the rows' \
-     comparability marker in the results document), so it is not published"
-}
-
-/// The shared caption for a consume cell of a [`DRAINLESS_BACKENDS`] backend:
-/// measured on the ladder, and never drained by design.
-fn drainless_text() -> &'static str {
-    "offered-load rungs only, by design: the broker keeps nothing for a consumer not yet \
-     listening, so no drain runs; the rungs are in the dispatch-latency chart"
-}
-
-/// The shared caption for a cell the harness ran and could not measure.
-fn failed_text() -> &'static str {
-    "failed to run — absent, not zero; see failures[] in the results document"
-}
-
-fn short_window_text() -> String {
-    format!(
-        "measured, but every window under {MIN_PUBLISHABLE_WINDOW_SECS} s — too short \
-         to publish as a rate, even a lower bound"
-    )
-}
-
-/// Collapse per-mode caption entries into lines. `entries` is
-/// `text → (mode index → backends)`; modes that share a text *and* a backend
-/// list are named on one line ("sqs / parallel, sequenced (fifo): …") rather
-/// than repeating a three-line reason per mode — which is what pushed the
-/// committed ordering chart's plot body down to ~50px.
-fn mode_notes(entries: &BTreeMap<String, BTreeMap<usize, Vec<String>>>) -> Vec<String> {
-    let mut notes = Vec::new();
-    for (text, per_mode) in entries {
-        // Group the modes by their backend list, preserving mode order.
-        let mut segments: Vec<(Vec<String>, Vec<&str>)> = Vec::new();
-        for (mi, backends) in per_mode {
-            let label = MODES.get(*mi).map(|m| m.2).unwrap_or("?");
-            match segments.iter_mut().find(|(b, _)| b == backends) {
-                Some((_, labels)) => labels.push(label),
-                None => segments.push((backends.clone(), vec![label])),
-            }
-        }
-        let joined = segments
-            .iter()
-            .map(|(backends, labels)| format!("{} / {}", backends.join(", "), labels.join(", ")))
-            .collect::<Vec<_>>()
-            .join("; ");
-        notes.push(format!("{joined}: {text}"));
-    }
-    notes
-}
-
-/// Why a run's magnitudes are not published, naming the deployment when the
-/// document carries one. The LocalStack phrasing is kept verbatim for the
-/// deployment the rule was written for; any other non-representative broker
-/// is named rather than mislabelled as LocalStack.
-fn shape_only_note(run: &BackendRun) -> String {
-    let why = match &run.broker {
-        Some(b) if b.name.to_ascii_lowercase().contains("localstack") => {
-            "LocalStack, not AWS".to_string()
-        }
-        Some(b) if !b.name.is_empty() => format!("measured on {}", b.name),
-        _ => "no representative deployment in this run".to_string(),
-    };
-    format!(
-        "{}: shape only — not representative ({why}); magnitudes are not published",
-        run.backend
-    )
-}
-
-/// Caption lines for cells the harness ran and could not measure in a chart's
-/// slice. A failed cell is absent from `results[]`, and an unexplained
-/// absence reads as a smaller sweep — or, worse, as a capability hole.
-///
-/// One line per *count*, not one per backend. The sentence is the same for
-/// every backend that lost the same number of cells, and the slices a failure
-/// lands in are the ones already carrying the mode notes, the batch knobs and
-/// the drain account — the caption block has a fixed budget before the chart
-/// body has no room left, so restating the sentence per backend is what turns
-/// a second failed backend into a refusal. Backends sharing a count are named
-/// in document order; the lines run fewest failures first.
-fn failure_notes<P>(runs: &[BackendRun], in_slice: P) -> Vec<String>
-where
-    P: Fn(&FailedRow) -> bool,
-{
-    let mut by_count: BTreeMap<usize, Vec<&str>> = BTreeMap::new();
-    for run in runs {
-        let failed = run.failures.iter().filter(|f| in_slice(f)).count();
-        if failed > 0 {
-            by_count
-                .entry(failed)
-                .or_default()
-                .push(run.backend.as_str());
-        }
-    }
-    by_count
-        .into_iter()
-        .map(|(failed, backends)| {
-            // Every word here is spent against a caption line the tightest
-            // family has one to spare of: naming the backends and the count
-            // is what the reader cannot reconstruct, and "see failures[]"
-            // already says where — the provenance line under it names the
-            // document. Past six backends the full set no longer fits one
-            // line with "to run", so that list drops it.
-            let names = backends.join(", ");
-            let plural = if failed == 1 { "" } else { "s" };
-            let full = format!(
-                "{names}: {failed} cell{plural} in this slice failed to run — absent, \
-                 not zero; see failures[]"
-            );
-            if full.chars().count() <= NOTE_WRAP {
-                full
-            } else {
-                format!(
-                    "{names}: {failed} cell{plural} in this slice failed — absent, not zero; \
-                     see failures[]"
-                )
-            }
-        })
-        .collect()
 }
 
 /// The best-observed row by throughput. First-wins on exact ties, which keeps
@@ -2963,7 +2487,7 @@ fn absolute_range(
     let mut floor = f64::MAX;
     let mut seen = false;
     for presence in presences.values() {
-        if let Presence::Absolute { points, .. } = presence {
+        if let Presence::Absolute(points) = presence {
             for (_, y) in points {
                 if *y > peak {
                     peak = *y;
@@ -3148,13 +2672,11 @@ fn draw_legend(
     mode: Mode,
     entries: &[(String, RGBColor)],
     slots: &[(i32, i32)],
-    y_offset: i32,
 ) -> Result<(), ChartError> {
     let render = |e: DrawingAreaErrorKind<std::io::Error>| ChartError::Render(e.to_string());
     for ((label, colour), (row, x)) in entries.iter().zip(slots.iter().copied()) {
         let y = LEGEND_ORIGIN
             .1
-            .saturating_add(y_offset)
             .saturating_add(LEGEND_ROW.saturating_mul(row));
         // The swatch carries the series color; the label wears text ink —
         // identity comes from the mark beside the text, never the text.
@@ -3199,8 +2721,7 @@ fn render_throughput_vs_consumers(
         mode,
         Family::ThroughputVsConsumers.title(),
         &format!(
-            "{} — {} payload — higher is better",
-            HEADLINE_FLOW,
+            "{HEADLINE_FLOW} · {} · higher is better",
             fmt_payload(payload)
         ),
         "throughput-vs-consumers",
@@ -3209,7 +2730,6 @@ fn render_throughput_vs_consumers(
             fmt_payload(payload)
         ),
         "consumers",
-        &[HEADLINE_FLOW],
         in_slice,
         |r| r.consumers,
         |c| format!("{c}"),
@@ -3233,11 +2753,10 @@ fn render_throughput_vs_payload(
         root,
         mode,
         Family::ThroughputVsPayload.title(),
-        &format!("{HEADLINE_FLOW} — {BASE_CONSUMERS} consumer — higher is better"),
+        &format!("{HEADLINE_FLOW} · {BASE_CONSUMERS} consumer · higher is better"),
         "throughput-vs-payload",
         format!("{HEADLINE_FLOW} @ {BASE_CONSUMERS} consumer ({COST_FRAMEWORK} rows)"),
         "payload size",
-        &[HEADLINE_FLOW],
         in_slice,
         |r| r.payload_bytes,
         |s| fmt_payload(*s),
@@ -3247,11 +2766,11 @@ fn render_throughput_vs_payload(
 }
 
 /// The shared slice pipeline for the two line families: union the category
-/// keys from framework rows (a setup-bound cell must not open an empty
-/// category), refuse an empty slice, fold each backend to its **best
-/// framework row per category** — a valid document can carry two rows at one
-/// key (two tiers, two corpus sizes), and a line needs one value per x, not a
-/// vertical zigzag whose value is document order — then render.
+/// keys every backend attempted, refuse an empty slice, fold each backend to
+/// its **best publishable row per category** — a valid document can carry
+/// two rows at one key (two tiers, two corpus sizes), and a line needs one
+/// value per x, not a vertical zigzag whose value is document order — then
+/// render.
 #[allow(clippy::too_many_arguments)]
 fn render_line_family<K, P, KF, LF, FF, FK>(
     doc: &Document,
@@ -3262,7 +2781,6 @@ fn render_line_family<K, P, KF, LF, FF, FK>(
     family_key: &'static str,
     slice_desc: String,
     x_desc: &str,
-    flows_for_support: &[&str],
     in_slice: P,
     key_of: KF,
     label_of: LF,
@@ -3278,7 +2796,7 @@ where
     FK: Fn(&FailedRow) -> K + Copy,
 {
     // Every category any backend attempted — measured, withheld or failed —
-    // is on the axis. A category only framework rows opened would drop a
+    // is on the axis. A category only publishable rows opened would drop a
     // payload every backend measured but none could publish, and the sweep
     // would read as one size narrower than it was.
     let mut keys: BTreeSet<K> = BTreeSet::new();
@@ -3293,7 +2811,6 @@ where
     let keys: Vec<K> = keys.into_iter().collect();
     // Nothing attempted in the slice at all is a chart with nothing to say.
     // A slice where every cell is withheld, failed or unsupported is not:
-    // the axis and the captions are the account of why no line exists, and
     // refusing here would take every other family down with it.
     if keys.is_empty() {
         return Err(ChartError::NoDataForChart {
@@ -3301,105 +2818,23 @@ where
             slice: slice_desc,
         });
     }
-    let presences = presences(
-        doc,
-        flows_for_support,
-        |run| {
-            // Positions come straight from the sorted key list, so the
-            // points are sorted by construction.
-            keys.iter()
-                .enumerate()
-                .filter_map(|(i, k)| {
-                    best_by_throughput(
-                        run.results
-                            .iter()
-                            .filter(|r| in_slice(r) && r.is_publishable() && key_of(r) == *k),
-                    )
-                    .map(|r| (i as f64, r.throughput_msg_per_sec))
-                })
-                .collect()
-        },
-        |run| {
-            // Every category with no publishable point gets a reason. A
-            // failed cell is left to `failure_notes`, which counts it.
-            keys.iter()
-                .filter_map(|k| {
-                    let all_rows: Vec<&ScenarioResult> = run
-                        .results
+    let presences = presences(doc, |run| {
+        // Positions come straight from the sorted key list, so the points
+        // are sorted by construction.
+        keys.iter()
+            .enumerate()
+            .filter_map(|(i, k)| {
+                best_by_throughput(
+                    run.results
                         .iter()
-                        .filter(|r| in_slice(r) && key_of(r) == *k)
-                        .collect();
-                    if all_rows.iter().any(|r| r.is_publishable()) {
-                        return None;
-                    }
-                    // Only rows of a chartable method explain the cell; a
-                    // consume cell with rungs alone is named as such, and
-                    // one whose drain failed is a failed drain whatever
-                    // its rungs did. A failure of another method (a rung)
-                    // does not make the cell a failed one.
-                    let rows: Vec<&ScenarioResult> = all_rows
-                        .iter()
-                        .copied()
-                        .filter(|r| r.is_charted_method())
-                        .collect();
-                    let chartable_failure = |f: &FailedRow| {
-                        !LOAD_FLOWS.contains(&f.flow.as_str()) || f.method() == Some(Method::Drain)
-                    };
-                    let failed = run.failures.iter().any(|f| {
-                        in_failed_slice(f) && failed_key_of(f) == *k && chartable_failure(f)
-                    });
-                    let failed_drain = run.failures.iter().any(|f| {
-                        in_failed_slice(f)
-                            && failed_key_of(f) == *k
-                            && f.method() == Some(Method::Drain)
-                    });
-                    // A host-bounded cell is not in `results[]`, so without
-                    // this the slice would read as a gap — "never measured" —
-                    // which is the one thing the document knows is false.
-                    let host_bounded = run.withheld.iter().any(|r| in_slice(r) && key_of(r) == *k);
-                    let kind = if rows.is_empty() && failed_drain {
-                        WithheldKind::DrainFailed
-                    } else if rows.is_empty() && host_bounded {
-                        // Ahead of the rungs-only arm: a cell whose drain was
-                        // withheld and whose rungs ran is withheld, not
-                        // rungs-only. Captioning it as a sleeping handler or
-                        // a setup-bound window would name a cause the
-                        // document does not claim.
-                        WithheldKind::HostFloor
-                    } else if rows.is_empty() && !all_rows.is_empty() && is_drainless(run) {
-                        WithheldKind::Drainless
-                    } else if rows.is_empty() && !all_rows.is_empty() {
-                        WithheldKind::RungsOnly
-                    } else if rows.iter().any(|r| r.is_setup_bound()) {
-                        if rows
-                            .iter()
-                            .filter(|r| r.is_setup_bound())
-                            .all(|r| !r.window_ok())
-                        {
-                            WithheldKind::ShortWindow
-                        } else {
-                            WithheldKind::SetupBound
-                        }
-                    } else if !rows.is_empty() {
-                        WithheldKind::HandlerBound
-                    } else if failed {
-                        WithheldKind::Failed
-                    } else {
-                        WithheldKind::Gap
-                    };
-                    Some(Withheld {
-                        label: label_of(k),
-                        kind,
-                    })
-                })
-                .collect()
-        },
-    );
+                        .filter(|r| in_slice(r) && r.is_publishable() && key_of(r) == *k),
+                )
+                .map(|r| (i as f64, r.throughput_msg_per_sec))
+            })
+            .collect()
+    });
 
     let labels: Vec<String> = keys.iter().map(label_of).collect();
-    let mut extra = alias_notes(doc, in_slice);
-    extra.extend(drain_notes(&doc.runs, in_slice));
-    extra.extend(failure_notes(&doc.runs, in_failed_slice));
     line_chart(
         doc,
         root,
@@ -3410,163 +2845,7 @@ where
         &labels,
         x_desc,
         &presences,
-        &extra,
     )
-}
-
-/// The caption lines a drain slice owes its reader: which series the rule
-/// covers (only the consume flows drain; FIFO, publish, broadcast and DLQ
-/// points keep their own captions), what the window was, that no producer
-/// ran inside it, the corpus sizes, and any redeliveries the consumers saw.
-/// Empty when no in-slice row is a drain.
-///
-/// The corpus is stated **per backend as soon as the backends disagree**. A
-/// drain rate is a rate whatever the corpus size, but the corpus is what sets
-/// the window length, and a slice where one backend ran a deliberately
-/// smaller one is a documented deviation the reader has to be able to see. An
-/// unattributed set ("6M / 30k") names both sizes and tells nobody which bar
-/// is which, which is worse than either naming one or naming them all — so
-/// the flat sentence is kept only for the case it is actually true of, every
-/// backend on the same corpus. Attributed, the backends sharing a corpus are
-/// grouped onto one entry rather than one each: they disagree because one
-/// deviates, so an entry each spends caption lines restating the pinned size.
-fn drain_notes<P>(runs: &[BackendRun], in_slice: P) -> Vec<String>
-where
-    P: Fn(&ScenarioResult) -> bool,
-{
-    let mut drained: Vec<&str> = Vec::new();
-    let mut per_backend: Vec<(&str, BTreeSet<u64>)> = Vec::new();
-    let mut flows: BTreeSet<&str> = BTreeSet::new();
-    let mut duplicates: Vec<String> = Vec::new();
-    for run in runs {
-        let mut dups = 0u64;
-        let mut corpora: BTreeSet<u64> = BTreeSet::new();
-        for r in run.results.iter().filter(|r| in_slice(r)) {
-            let Some(d) = &r.drain else {
-                continue;
-            };
-            corpora.insert(d.corpus);
-            flows.insert(canonical_flow(&r.flow));
-            dups = dups.saturating_add(d.duplicates);
-        }
-        if !corpora.is_empty() {
-            drained.push(run.backend.as_str());
-            per_backend.push((run.backend.as_str(), corpora));
-            if dups > 0 {
-                duplicates.push(format!("{} saw {dups} redeliveries", run.backend));
-            }
-        }
-    }
-    let mut notes = Vec::new();
-    if !drained.is_empty() {
-        // Every backend on one corpus reads as one number; the moment two
-        // disagree the sentence stops naming a size and a second line
-        // attributes them.
-        let uniform = per_backend
-            .iter()
-            .all(|(_, c)| *c == per_backend[0].1)
-            .then(|| fmt_counts(&per_backend[0].1));
-        let corpus_clause = match &uniform {
-            Some(sizes) => format!("a corpus of {sizes} messages"),
-            None => "its corpus".to_string(),
-        };
-        notes.push(format!(
-            "drain ({}): each {} point is the processing rate of the consumers from the moment \
-             every worker was assigned until 90 % of {}, published before \
-             they started, had been consumed; no producer ran in the window",
-            drained.join(", "),
-            flows.iter().copied().collect::<Vec<_>>().join(" / "),
-            corpus_clause,
-        ));
-        if uniform.is_none() {
-            // Attributed does not mean one entry per backend. The backends
-            // disagree because one of them deviates — the matrix pins a single
-            // corpus and SQS alone runs a smaller one — so an entry each
-            // repeats the same sizes five times to say one thing. This note
-            // shares the caption block with the mode, lower-bound and batch
-            // notes, and that block has a fixed budget before the chart body
-            // has no room left; the repetition is what spends the line.
-            // Backends on the same corpus are grouped and named in document
-            // order, as are the groups themselves — which puts the pinned
-            // corpus before the deviation that differs from it. Groups are
-            // separated by `;` so a group's backend list cannot be misread as
-            // running into the next group.
-            let mut groups: Vec<(&BTreeSet<u64>, Vec<&str>)> = Vec::new();
-            for (backend, corpora) in &per_backend {
-                match groups.iter_mut().find(|(c, _)| *c == corpora) {
-                    Some((_, sharing)) => sharing.push(backend),
-                    None => groups.push((corpora, vec![backend])),
-                }
-            }
-            notes.push(format!(
-                "corpus differs by backend: {} — a smaller corpus is a shorter window, not a \
-                 different measurement",
-                groups
-                    .iter()
-                    .map(|(corpora, sharing)| format!(
-                        "{} {}",
-                        sharing.join(", "),
-                        fmt_counts(corpora)
-                    ))
-                    .collect::<Vec<_>>()
-                    .join("; "),
-            ));
-        }
-        if !duplicates.is_empty() {
-            notes.push(format!(
-                "redeliveries counted once: {}",
-                duplicates.join("; ")
-            ));
-        }
-    }
-    notes
-}
-
-/// Corpus sizes as they read in a caption: one backend's slice can span
-/// payload legs whose byte cap sized them differently, so this is a set.
-fn fmt_counts(corpora: &BTreeSet<u64>) -> String {
-    corpora
-        .iter()
-        .map(|c| fmt_count(*c as f64))
-        .collect::<Vec<_>>()
-        .join(" / ")
-}
-
-/// One caption line per backend whose in-slice rows arrived under an alias:
-/// the bar or line is real, and the reader must be told which name it was
-/// measured under.
-fn alias_notes<P>(doc: &Document, in_slice: P) -> Vec<String>
-where
-    P: Fn(&ScenarioResult) -> bool,
-{
-    let mut notes = Vec::new();
-    for run in &doc.runs {
-        let mut aliases: BTreeSet<(&str, &str)> = BTreeSet::new();
-        for r in run.results.iter().filter(|r| in_slice(r)) {
-            let target = canonical_flow(&r.flow);
-            if target != r.flow {
-                aliases.insert((r.flow.as_str(), target));
-            }
-        }
-        for (alias, target) in aliases {
-            // The harness declares the canonical flow unsupported on the
-            // aliasing backend with a reason that names the alias; that
-            // declaration is not a contradiction of the measured rows, it
-            // explains them — so it is carried verbatim rather than
-            // dropped behind our own prose.
-            match unsupported_reason(run, target) {
-                Some(reason) => {
-                    notes.push(format!("{}: measured as {alias} — {reason}", run.backend))
-                }
-                None => notes.push(format!(
-                    "{}: measured as {alias} — this backend's spelling of {target} (the same \
-                     run primitive)",
-                    run.backend
-                )),
-            }
-        }
-    }
-    notes
 }
 
 /// One plotted line: its identity, ink, pre-mapped points and weight class.
@@ -3651,11 +2930,8 @@ fn line_chart(
     x_labels: &[String],
     x_desc: &str,
     presences: &BTreeMap<String, Presence>,
-    extra_notes: &[String],
 ) -> Result<(), ChartError> {
     let render = |e: DrawingAreaErrorKind<std::io::Error>| ChartError::Render(e.to_string());
-    let mut notes = notes_for(doc, presences, x_desc);
-    notes.extend_from_slice(extra_notes);
     // Color follows the backend, through the fixed slot map — never the
     // iteration index of whatever happens to be plotted. The lookup is total
     // by construction (`slots` is built from the same keys iterated below),
@@ -3672,42 +2948,21 @@ fn line_chart(
         Ok(palette_colour(mode, slot))
     };
     // The legend is known before anything is drawn, and its row count
-    // decides where the chart body starts.
+    // decides where the chart body starts. Only plotted series are in it.
     let mut legend: Vec<(String, RGBColor)> = Vec::new();
     for (backend, presence) in presences {
         let label = match presence {
-            Presence::Absolute { points, .. } if points.len() == 1 => {
-                format!("{backend} (single point)")
-            }
-            Presence::Absolute { .. } => backend.clone(),
-            Presence::ShapeOnly { .. } => format!("{backend} (shape only)"),
-            // A line chart has no slot to put the rule-3 marker in, so
-            // the legend is the axis-adjacent place a backend with no
-            // line must still appear — otherwise the plot reads as a
-            // smaller sweep and the caption is the only witness.
-            Presence::Unsupported(_) => format!("{backend} (n/s)"),
-            Presence::NotMeasured => format!("{backend} (not measured)"),
-            Presence::WithheldOnly(withheld) => {
-                if withheld
-                    .iter()
-                    .all(|w| matches!(w.kind, WithheldKind::Failed | WithheldKind::DrainFailed))
-                {
-                    format!("{backend} (failed)")
-                } else if withheld
-                    .iter()
-                    .filter(|w| w.kind != WithheldKind::Gap)
-                    .all(|w| w.kind == WithheldKind::Drainless)
-                {
-                    format!("{backend} (no drain)")
-                } else {
-                    format!("{backend} (withheld)")
-                }
-            }
+            Presence::Absolute(_) => backend.clone(),
+            Presence::ShapeOnly(_) => doc
+                .runs
+                .iter()
+                .find(|r| &r.backend == backend)
+                .map_or_else(|| format!("{backend} (shape only)"), shape_only_label),
         };
         legend.push((label, colour_of(backend)?));
     }
     let (legend_slots, legend_rows) = legend_layout(&legend)?;
-    let (area, layout) = frame(root, doc, mode, title, subtitle, &notes, legend_rows)?;
+    let (area, _) = frame(root, doc, mode, title, subtitle, legend_rows)?;
 
     // Absolute magnitudes come only from representative runs. A shape-only
     // series is drawn against the same box but its values are fractions, so it
@@ -3728,14 +2983,14 @@ fn line_chart(
     let mut specs: Vec<LineSpec> = Vec::new();
     for (backend, presence) in presences {
         match presence {
-            Presence::Absolute { points, .. } => specs.push(LineSpec {
+            Presence::Absolute(points) => specs.push(LineSpec {
                 backend: backend.clone(),
                 colour: colour_of(backend)?,
                 gutter_label: ends_at_final(points),
                 points: points.clone(),
                 shape_only: false,
             }),
-            Presence::ShapeOnly { points, .. } => {
+            Presence::ShapeOnly(points) => {
                 // Fractions mapped onto the lower part of the box: the
                 // curve's shape is preserved, the magnitude is not
                 // recoverable — and a normalised peak drawn at the very top
@@ -3760,7 +3015,6 @@ fn line_chart(
                     shape_only: true,
                 });
             }
-            Presence::Unsupported(_) | Presence::NotMeasured | Presence::WithheldOnly(_) => {}
         }
     }
 
@@ -3810,7 +3064,7 @@ fn line_chart(
             line_chart_body(root, &mut chart, mode, &specs, x_labels, x_desc)?;
         }
     }
-    draw_legend(root, mode, &legend, &legend_slots, layout.subtitle_extra)?;
+    draw_legend(root, mode, &legend, &legend_slots)?;
     Ok(())
 }
 
@@ -4078,7 +3332,8 @@ where
 ///
 /// `lower_bound` marks a setup-bound consume window: the recorded throughput
 /// can only under-state the drain rate (the window is only ever too long), so
-/// the bar is drawn at its value but muted, and the caption states the `≥`.
+/// the bar is drawn at its value but muted, and its value label carries the
+/// `≥`.
 /// That keeps the one mode that *cannot* separate setup (sequenced consume
 /// holds no readiness barrier in any version — its window contains the publish
 /// of its own corpus) on the chart as a bounded claim instead of either a
@@ -4099,8 +3354,8 @@ impl Bar {
 }
 
 /// One x-axis group. `bars` is positional against the chart's series list;
-/// `None` means "this backend cannot do this at all" and is drawn as an
-/// explicit marker, never as a zero-height bar.
+/// `None` means "no published bar here" and is drawn as an explicit `n/s`
+/// marker, never as a zero-height bar.
 #[derive(Debug, Clone)]
 struct BarGroup {
     label: String,
@@ -4121,18 +3376,13 @@ fn bar_chart(
     x_desc: &str,
     series: &[(String, RGBColor)],
     groups: &[BarGroup],
-    notes: &[String],
+    shape_note: Option<(String, RGBColor)>,
 ) -> Result<(), ChartError> {
     let render = |e: DrawingAreaErrorKind<std::io::Error>| ChartError::Render(e.to_string());
     let theme = mode.theme();
-    if groups.is_empty() {
-        return Err(ChartError::NoDataForChart {
-            family: "bar-chart",
-            slice: title.to_string(),
-        });
-    }
-    let (legend_slots, legend_rows) = legend_layout(series)?;
-    let (area, layout) = frame(root, doc, mode, title, subtitle, notes, legend_rows)?;
+    let legend: Vec<(String, RGBColor)> = series.iter().cloned().chain(shape_note).collect();
+    let (legend_slots, legend_rows) = legend_layout(&legend)?;
+    let (area, _) = frame(root, doc, mode, title, subtitle, legend_rows)?;
 
     // Only representative groups set the scale, so a non-representative
     // magnitude can never be read off the axis. Lower-bound bars do
@@ -4167,7 +3417,9 @@ fn bar_chart(
         1.0
     };
 
-    let n = groups.len();
+    // A slice with no publishable bar still renders its empty axes rather
+    // than refusing every other family with it.
+    let n = groups.len().max(1);
     let mut chart = ChartBuilder::on(&area)
         .margin_top(26)
         .margin_bottom(26)
@@ -4202,7 +3454,7 @@ fn bar_chart(
     let width = slot / series.len().max(1) as f64;
 
     // The rule-3 marker is a read-out, not furniture: it is the explicit
-    // "this backend cannot do this" claim.
+    // "no published bar here" claim.
     let marker: TextStyle<'_> = (FONT, LABEL_PX)
         .into_font()
         .color(&theme.secondary)
@@ -4261,7 +3513,7 @@ fn bar_chart(
                     };
                     // Muted fill for anything the axis numbers do not fully
                     // describe: a normalised group, or a lower-bound bar
-                    // whose caption carries the ≥. Pre-blended to an opaque
+                    // whose label carries the ≥. Pre-blended to an opaque
                     // hex — the rounded cap below is a same-color shape
                     // union, and a translucent fill would compound to
                     // visible seams where its shapes overlap.
@@ -4303,7 +3555,7 @@ fn bar_chart(
     let labels: Vec<String> = groups.iter().map(|g| g.label.clone()).collect();
     draw_categories(root, &chart, mode, &labels)?;
     draw_x_desc(root, &chart, mode, x_desc)?;
-    draw_legend(root, mode, series, &legend_slots, layout.subtitle_extra)?;
+    draw_legend(root, mode, &legend, &legend_slots)?;
     Ok(())
 }
 
@@ -4351,7 +3603,7 @@ where
     let (top, bottom) = (top_y.min(base_y), base_y);
     if bottom <= top {
         // A zero-height bar draws nothing; the value label (or the shape-only
-        // caption) is the witness, exactly as before.
+        // category label) is the witness.
         return Ok(());
     }
     let style = ShapeStyle {
@@ -4404,15 +3656,14 @@ where
 /// and its throughput must not silently stand in for plain consume — in a
 /// zero-handler run it often wins the best-of fold, so the "parallel" bar
 /// would quietly be a consumer-group number. Which *bar* a row lands in is
-/// still decided by its `mode` field; this list only bounds the slice, the
-/// same way it bounds the `unsupported[]` lookup.
+/// still decided by its `mode` field; this list only bounds the slice.
 const CONSUME_FLOWS: &[&str] = &["consume_parallel", "consume_fifo", "consume_batch"];
 
-/// `(mode, the flow whose unsupported[] entry explains a missing bar, label)`.
-const MODES: &[(&str, &str, &str)] = &[
-    ("parallel", "consume_parallel", "parallel"),
-    ("fifo", "consume_fifo", "sequenced (fifo)"),
-    ("batch", "consume_batch", "batch"),
+/// `(mode, legend label)`.
+const MODES: &[(&str, &str)] = &[
+    ("parallel", "parallel"),
+    ("fifo", "sequenced (fifo)"),
+    ("batch", "batch"),
 ];
 
 fn render_parallel_vs_sequenced(
@@ -4424,20 +3675,11 @@ fn render_parallel_vs_sequenced(
     let series: Vec<(String, RGBColor)> = MODES
         .iter()
         .enumerate()
-        .map(|(i, (_, _, label))| ((*label).to_string(), palette_colour(render_mode, i)))
+        .map(|(i, (_, label))| ((*label).to_string(), palette_colour(render_mode, i)))
         .collect();
 
     let mut groups = Vec::new();
-    let mut notes = Vec::new();
-    let mut batch_knobs: BTreeSet<(String, u64, u64)> = BTreeSet::new();
-    // Aggregated caption lines, keyed by (mode index, text) so identical
-    // explanations across backends collapse to one line naming them all —
-    // six single-backend repeats of "run_batch is Kafka-only" would crowd
-    // out the caption block the notes exist to fill.
-    // `text → mode → backends`, rendered through `mode_notes` so identical
-    // explanations collapse across backends *and* modes.
-    let mut qualifiers: BTreeMap<String, BTreeMap<usize, Vec<String>>> = BTreeMap::new();
-
+    let mut charted: Vec<&BackendRun> = Vec::new();
     for run in &doc.runs {
         // Per mode: an absolute bar from the framework rows if any exist,
         // else a lower-bound bar from the setup-bound rows. Sequenced consume
@@ -4452,11 +3694,10 @@ fn render_parallel_vs_sequenced(
         // an 8-worker fifo bar inverted the ordering-cost story on four of
         // five committed backends. The least-parallel count every measured
         // mode shares is the honest common ground; when no shared count
-        // exists, each mode falls back to its own minimum and the caption
-        // names the counts.
+        // exists, each mode falls back to its own minimum.
         let mode_counts: Vec<BTreeSet<u32>> = MODES
             .iter()
-            .map(|(mode, _, _)| {
+            .map(|(mode, _)| {
                 run.results
                     .iter()
                     .filter(|r| {
@@ -4481,15 +3722,12 @@ fn render_parallel_vs_sequenced(
         let bars: Vec<Option<Bar>> = MODES
             .iter()
             .enumerate()
-            .map(|(mi, (mode, flow, _))| {
+            .map(|(mi, (mode, _))| {
                 // Rungs are not candidates for either arm: their window
-                // contains the harness's own producer.
-                // A cell the host rather than the backend bounded is out of
-                // this slice for free — it is in `withheld[]`, not in
-                // `results[]`, and both arms read `results[]`. Were it a
-                // marked row here instead, drawing it as a lower bound would
-                // still make it this backend's bar for the mode, and it would
-                // set the shared worker count the other modes are read at.
+                // contains the harness's own producer. A cell the host rather
+                // than the backend bounded is out of this slice for free — it
+                // is in `withheld[]`, not in `results[]`, and both arms read
+                // `results[]`.
                 let in_mode = |r: &&ScenarioResult| {
                     r.mode == *mode
                         && CONSUME_FLOWS.contains(&canonical_flow(&r.flow))
@@ -4500,7 +3738,7 @@ fn render_parallel_vs_sequenced(
                 // the window floor: a lower bound read off a 0.18 s window is
                 // noise with a `≥` in front of it, and drawn at its value it
                 // scales the axis every real bar is read against.
-                let arm = |lower_bound: bool| -> Option<(Bar, &ScenarioResult)> {
+                let arm = |lower_bound: bool| -> Option<Bar> {
                     let is_arm = |r: &&ScenarioResult| {
                         r.window_ok()
                             && if lower_bound {
@@ -4510,7 +3748,7 @@ fn render_parallel_vs_sequenced(
                             }
                     };
                     let at = match common_count {
-                        Some(c) if mode_counts[mi].contains(&c) => c,
+                        Some(c) if mode_counts.get(mi).is_some_and(|m| m.contains(&c)) => c,
                         _ => run
                             .results
                             .iter()
@@ -4526,221 +3764,26 @@ fn render_parallel_vs_sequenced(
                             .filter(is_arm)
                             .filter(|r| r.consumers == at),
                     )
-                    .map(|r| {
-                        (
-                            Bar {
-                                value: r.throughput_msg_per_sec,
-                                lower_bound,
-                            },
-                            r,
-                        )
+                    .map(|r| Bar {
+                        value: r.throughput_msg_per_sec,
+                        lower_bound,
                     })
                 };
-                let won = arm(false).or_else(|| arm(true));
-                if let Some((bar, row)) = won {
-                    if row.consumers != BASE_CONSUMERS {
-                        // Only claim a shared count when one exists; with
-                        // disjoint counts each mode is at its own minimum
-                        // and the bars are not a like-for-like comparison.
-                        let text = match common_count {
-                            Some(_) => format!(
-                                "measured at {} workers (the least-parallel count the \
-                                 measured modes share)",
-                                row.consumers
-                            ),
-                            None => format!(
-                                "measured at {} workers (no worker count is shared by the \
-                                 measured modes, so the bars are not directly comparable)",
-                                row.consumers
-                            ),
-                        };
-                        qualifiers
-                            .entry(text)
-                            .or_default()
-                            .entry(mi)
-                            .or_default()
-                            .push(run.backend.clone());
-                    }
-                    // Disclosed whether or not the run is representative: a
-                    // shape-only fifo bar's shape still comes from a window
-                    // that can only under-state the rate.
-                    if bar.lower_bound {
-                        // A shape-only bar's height is normalised, so "at
-                        // least the bar shown" would hand the reader an
-                        // absolute bound off a height that is not one.
-                        let text = if run.representative {
-                            "lower bound (muted bar) — this window cannot separate setup \
-                             from drain, so the true rate is at least the bar shown"
-                        } else {
-                            "lower bound from a window mixing setup and drain; shape only, \
-                             so its height is not the bound"
-                        };
-                        qualifiers
-                            .entry(text.to_string())
-                            .or_default()
-                            .entry(mi)
-                            .or_default()
-                            .push(run.backend.clone());
-                    }
-                    // A published batch bar states its knobs: since v3 they
-                    // are what distinguishes a 50-message-batch row from a
-                    // 500-message-batch one, so a bar without them would be a
-                    // number with no stated batch size.
-                    if let (Some(size), Some(age)) = (row.max_batch_size, row.max_batch_age_ms) {
-                        batch_knobs.insert((run.backend.clone(), size, age));
-                    }
-                } else {
-                    // Explain the n/s marker: rows that exist but whose every
-                    // window is under the floor; else the declared capability
-                    // hole when the document names one; else a
-                    // supported-but-absent gap — never "not supported" for a
-                    // mere gap. Verbatim reason, no prefix — see notes_for.
-                    let measured_short = run
-                        .results
-                        .iter()
-                        .filter(in_mode)
-                        .any(|r| r.is_framework() || r.is_setup_bound());
-                    let measured_sleeping = run.results.iter().any(|r| in_mode(&r));
-                    let drainless_rungs = is_drainless(run)
-                        && run.results.iter().any(|r| {
-                            r.mode == *mode
-                                && CONSUME_FLOWS.contains(&canonical_flow(&r.flow))
-                                && r.payload_bytes == payload
-                                && r.load.is_some()
-                        });
-                    // `results[]` does not hold these at all, so without their
-                    // own arm a mode measured only in the affected cells
-                    // would be captioned as a gap — the omission this file's
-                    // rule 3 exists to prevent, on cells that were measured.
-                    let withheld_by_host = run.withheld.iter().any(|r| {
-                        r.mode == *mode
-                            && CONSUME_FLOWS.contains(&canonical_flow(&r.flow))
-                            && r.payload_bytes == payload
-                            && r.is_charted_method()
-                    });
-                    // A failed cell in this mode is an absence with a
-                    // recorded cause — not a gap, and not unsupported.
-                    let failed = run.failures.iter().any(|f| {
-                        f.payload_bytes == payload
-                            && CONSUME_FLOWS.contains(&canonical_flow(&f.flow))
-                            && FLOW_MODES
-                                .iter()
-                                .any(|(fl, m)| *fl == f.flow && *m == *mode)
-                    });
-                    let text = if measured_short {
-                        short_window_text()
-                    } else if drainless_rungs {
-                        drainless_text().to_string()
-                    } else if withheld_by_host {
-                        withheld_by_host_text().to_string()
-                    } else if measured_sleeping {
-                        sleeping_handler_text().to_string()
-                    } else if failed {
-                        failed_text().to_string()
-                    } else {
-                        unsupported_reason(run, flow).unwrap_or_else(|| gap_text().to_string())
-                    };
-                    qualifiers
-                        .entry(text)
-                        .or_default()
-                        .entry(mi)
-                        .or_default()
-                        .push(run.backend.clone());
-                }
-                won.map(|(bar, _)| bar)
+                arm(false).or_else(|| arm(true))
             })
             .collect();
 
-        // The shape-only caveat only means something when a bar exists to
-        // misread; an all-n/s backend gets its per-mode explanations instead.
-        if !run.representative && bars.iter().any(Option::is_some) {
-            notes.push(shape_only_note(run));
-        }
-        // Every backend in the document gets a group — an all-n/s group is
-        // still on the axis, which is the point: absence must be legible as
-        // "explained", never as "forgot".
-        groups.push(BarGroup {
-            label: run.backend.clone(),
-            bars,
-            shape_only: !run.representative,
-        });
-    }
-
-    notes.extend(mode_notes(&qualifiers));
-
-    // One note when every backend's batch bar ran the same knobs (the usual
-    // case), attributed notes when they differ — never silence, because the
-    // knobs are what the bar's number means.
-    //
-    // Attributed does not mean one line per backend. A backend differs from
-    // the rest only rarely — SQS clamps to `ReceiveMessage`'s 10 while the
-    // matrix pins 500 for everyone else — so a line per backend spends six
-    // lines saying two things. The caption block has a fixed budget before
-    // the chart body has no room left, and the same slice also carries a
-    // drain note, the mode notes and the provenance; six backends is over
-    // it. Backends that ran the same knobs share one line, named in document
-    // order; the lines themselves run smallest batch first.
-    let configs: BTreeSet<(u64, u64)> = batch_knobs.iter().map(|(_, s, a)| (*s, *a)).collect();
-    match configs.len() {
-        0 => {}
-        1 => {
-            let (size, age) = configs.first().copied().unwrap_or((0, 0));
-            notes.push(format!(
-                "batch bars: up to {size} messages or {age} ms per batch"
-            ));
-        }
-        _ => {
-            for (size, age) in &configs {
-                let sharing: Vec<&str> = batch_knobs
-                    .iter()
-                    .filter(|(_, s, a)| (s, a) == (size, age))
-                    .map(|(backend, _, _)| backend.as_str())
-                    .collect();
-                notes.push(format!(
-                    "{} / batch: up to {size} messages or {age} ms per batch",
-                    sharing.join(", "),
-                ));
-            }
+        // A backend with no bar in any mode has nothing to draw; the docs
+        // page beside the chart says why it is absent.
+        if bars.iter().any(Option::is_some) {
+            groups.push(BarGroup {
+                label: group_label(run),
+                bars,
+                shape_only: !run.representative,
+            });
+            charted.push(run);
         }
     }
-
-    // A mode outside MODES would otherwise fall out of every filter above
-    // and vanish without a bar or a word — the same silent omission an
-    // unknown handler_cost is refused for. New modes are additive (no schema
-    // bump), so they are named rather than refused.
-    let mut uncharted: BTreeSet<&str> = BTreeSet::new();
-    for r in doc.runs.iter().flat_map(|run| run.results.iter()) {
-        if r.payload_bytes != payload {
-            continue;
-        }
-        let known_mode = MODES.iter().any(|(mode, _, _)| r.mode == *mode);
-        if CONSUME_FLOWS.contains(&canonical_flow(&r.flow)) && !known_mode {
-            uncharted.insert(r.mode.as_str());
-        }
-        // A consume-mode row of a flow outside both this chart's slice and
-        // the schema's known set is a future additive flow: name it rather
-        // than let it vanish. Known flows outside CONSUME_FLOWS (the publish
-        // pair, consumer_group, …) are scoped to other charts on purpose.
-        if known_mode && !KNOWN_FLOWS.contains(&r.flow.as_str()) {
-            uncharted.insert(r.flow.as_str());
-        }
-    }
-    if !uncharted.is_empty() {
-        notes.push(format!(
-            "measured but not charted here (unknown to this chart): {}",
-            uncharted.into_iter().collect::<Vec<_>>().join(", ")
-        ));
-    }
-
-    notes.extend(drain_notes(&doc.runs, |r| {
-        CONSUME_FLOWS.contains(&canonical_flow(&r.flow)) && r.payload_bytes == payload
-    }));
-    notes.extend(alias_notes(doc, |r| {
-        r.payload_bytes == payload && CONSUME_FLOWS.contains(&canonical_flow(&r.flow))
-    }));
-    notes.extend(failure_notes(&doc.runs, |f| {
-        f.payload_bytes == payload && CONSUME_FLOWS.contains(&canonical_flow(&f.flow))
-    }));
 
     bar_chart(
         doc,
@@ -4748,15 +3791,14 @@ fn render_parallel_vs_sequenced(
         render_mode,
         Family::ParallelVsSequenced.title(),
         &format!(
-            "{} payload — least-parallel measurement per mode — what ordering \
-             costs — higher is better",
+            "consume modes · {} · higher is better",
             fmt_payload(payload)
         ),
         "messages / second",
         "backend",
         &series,
         &groups,
-        &notes,
+        shape_only_legend(render_mode, &charted),
     )
 }
 
@@ -4797,7 +3839,7 @@ fn render_dispatch_latency(
             && r.window_ok()
     };
     let mut groups = Vec::new();
-    let mut at: Vec<String> = Vec::new();
+    let mut charted: Vec<&BackendRun> = Vec::new();
     let mut without: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for run in &doc.runs {
         let candidates: Vec<&ScenarioResult> = run.results.iter().filter(|r| in_slice(r)).collect();
@@ -4836,19 +3878,8 @@ fn render_dispatch_latency(
         else {
             continue;
         };
-        at.push(format!(
-            "{} at {} msg/s, {} {}",
-            run.backend,
-            fmt_count(row.load.map_or(0, |l| l.offered_msg_per_sec) as f64),
-            row.consumers,
-            if row.consumers == 1 {
-                "consumer"
-            } else {
-                "consumers"
-            }
-        ));
         groups.push(BarGroup {
-            label: run.backend.clone(),
+            label: group_label(run),
             bars: vec![
                 Some(Bar::absolute(row.dispatch_p50_ms)),
                 Some(Bar::absolute(row.dispatch_p95_ms)),
@@ -4856,10 +3887,11 @@ fn render_dispatch_latency(
             ],
             shape_only: !run.representative,
         });
+        charted.push(run);
     }
 
     if groups.is_empty() {
-        return render_latency_refusal(doc, root, mode, &without);
+        return render_latency_refusal(doc, root, mode, payload, &without);
     }
 
     let series: Vec<(String, RGBColor)> = ["p50", "p95", "p99"]
@@ -4867,67 +3899,48 @@ fn render_dispatch_latency(
         .enumerate()
         .map(|(i, label)| ((*label).to_string(), palette_colour(mode, i)))
         .collect();
-    let mut notes = vec![
-        "dispatch = publish → handler entry, measured while a paced producer held the offered \
-         rate and the consumers kept up (a sustained offered-load rung); the backlog a \
-         corpus-mode row would add is absent by construction"
-            .to_string(),
-        format!("highest sustained rung per backend: {}", at.join("; ")),
-    ];
-    for (reason, backends) in &without {
-        notes.push(format!("no bar for {}: {reason}", backends.join(", ")));
-    }
-    for run in doc.runs.iter().filter(|r| !r.representative) {
-        if groups.iter().any(|g| g.label == run.backend) {
-            notes.push(shape_only_note(run));
-        }
-    }
     bar_chart(
         doc,
         root,
         mode,
         Family::DispatchLatency.title(),
-        &format!(
-            "{} — {} payload — sustained offered load — lower is better",
-            HEADLINE_FLOW,
-            fmt_payload(payload)
-        ),
+        &latency_subtitle(payload),
         "milliseconds",
         "backend",
         &series,
         &groups,
-        &notes,
+        shape_only_legend(mode, &charted),
+    )
+}
+
+fn latency_subtitle(payload: u64) -> String {
+    format!(
+        "{HEADLINE_FLOW} · {} · lower is better",
+        fmt_payload(payload)
     )
 }
 
 /// The latency family when the document holds no sustained offered-load
 /// rung to publish: a provenanced refusal panel that says why, per backend,
 /// rather than bars drawn from a field that is not latency.
+/// The air under the refusal panel's headline, to its first accounting line.
+const PANEL_HEAD_ADVANCE: i32 = 25;
+
 fn render_latency_refusal(
     doc: &Document,
     root: &DrawingArea<SVGBackend<'_>, Shift>,
     mode: Mode,
+    payload: u64,
     without: &BTreeMap<&str, Vec<&str>>,
 ) -> Result<(), ChartError> {
     let render = |e: DrawingAreaErrorKind<std::io::Error>| ChartError::Render(e.to_string());
     let theme = mode.theme();
-    let notes = vec![
-        "a corpus-mode row's dispatch percentiles time publish → handler entry while the \
-         whole corpus is published concurrently with the drain: under a saturated backlog that \
-         is queue residency (median ≈ half the drain window), not a per-message dispatch cost, \
-         and not comparable across backends"
-            .to_string(),
-        "bars are published only off a sustained offered-load rung (`--load-rates`), where \
-         the consumers kept pace with the producer and no backlog formed"
-            .to_string(),
-    ];
     let (_, layout) = frame(
         root,
         doc,
         mode,
         Family::DispatchLatency.title(),
-        "no sustained offered-load rung in this document — see caption",
-        &notes,
+        &latency_subtitle(payload),
         0,
     )?;
     // The panel body: the refusal sentence plus the per-backend accounting,
@@ -4947,7 +3960,7 @@ fn render_latency_refusal(
     // One spelling of the block's vertical rhythm: the guard measures the
     // sum of exactly the advances the drawing loop takes, so retuning the
     // air cannot desynchronise the guard from the ink.
-    let advance = |i: usize| -> i32 { if i == 0 { SUBTITLE_LINE + 6 } else { LINE } };
+    let advance = |i: usize| -> i32 { if i == 0 { PANEL_HEAD_ADVANCE } else { LINE } };
     let block_h = (0..body.len()).fold(0i32, |h, i| h.saturating_add(advance(i)));
     if block_h > layout.band_bottom.saturating_sub(layout.band_top) {
         return Err(ChartError::Render(format!(
@@ -4983,40 +3996,34 @@ fn render_framework_overhead(
         .ok_or(ChartError::MissingInProcessRun)?;
 
     let series: Vec<(String, RGBColor)> = vec![(
-        format!("{IN_PROCESS_BACKEND} — nanoseconds per message"),
+        if run.representative {
+            run.backend.clone()
+        } else {
+            shape_only_label(run)
+        },
         palette_colour(mode, 0),
     )];
 
-    // Every flow the schema knows about gets a column: the ones measured carry
-    // a bar, the ones declared unsupported carry the `n/s` marker. A flow that
-    // is neither is not invented.
+    // Every flow the schema knows about gets a column when it carries a
+    // publishable bar, or the `n/s` marker when it is declared unsupported.
+    // A flow that is neither is not invented.
     let mut groups = Vec::new();
-    let mut notes = Vec::new();
-    let mut unmeasured: Vec<&str> = Vec::new();
-    let mut setup_bound: Vec<&str> = Vec::new();
-    let mut short_window: Vec<String> = Vec::new();
-    let mut sleeping: Vec<&str> = Vec::new();
-    let mut rungs_only: Vec<&str> = Vec::new();
-    let mut failed: Vec<&str> = Vec::new();
-    let mut aliased: Vec<String> = Vec::new();
-    let mut pinned_workers: Vec<String> = Vec::new();
     for flow in KNOWN_FLOWS {
         // Each flow is charted at its own least-parallel measurement, the
         // same policy as family 3: fifo pins its workers to the shard count,
-        // so requiring the global BASE_CONSUMERS here mislabelled a flow
-        // measured in every run as "not measured". Non-1 counts are named.
+        // so requiring the global BASE_CONSUMERS here would drop a flow
+        // measured in every run.
         let in_flow = |r: &&ScenarioResult| r.flow == *flow && r.payload_bytes == OVERHEAD_PAYLOAD;
         // "What shove itself costs" is only what the marker certifies as
         // shove: a drain-windowed framework row, or a publish row (no handler
         // exists to contaminate it). A setup-bound row would *over-state* the
-        // cost — ns/msg is the reciprocal of an under-stated rate — so those
-        // flows are named in the caption instead of charted too high. A
-        // publish row is additionally held to the window floor the harness
-        // applies to framework rows: the in-process publisher clears 5,000
-        // messages in milliseconds, and the reciprocal of that is not a cost.
-        let is_publish = |r: &&ScenarioResult| r.handler_cost == COST_NO_HANDLER;
-        let publishable =
-            |r: &&ScenarioResult| r.is_publishable() || (is_publish(r) && r.window_ok());
+        // cost — ns/msg is the reciprocal of an under-stated rate. A publish
+        // row is additionally held to the window floor the harness applies to
+        // framework rows: the in-process publisher clears 5,000 messages in
+        // milliseconds, and the reciprocal of that is not a cost.
+        let publishable = |r: &&ScenarioResult| {
+            r.is_publishable() || (r.handler_cost == COST_NO_HANDLER && r.window_ok())
+        };
         let min_workers = run
             .results
             .iter()
@@ -5036,205 +4043,17 @@ fn render_framework_overhead(
                     .filter(|r| r.consumers == min),
             )
         });
-
-        match measured {
-            Some(row) => {
-                if row.consumers != BASE_CONSUMERS {
-                    pinned_workers.push(format!("{flow} at {} workers", row.consumers));
-                }
-                // A published batch number states its knobs (non-ignorable
-                // since v3): without them the bar has no stated batch size.
-                if let (Some(size), Some(age)) = (row.max_batch_size, row.max_batch_age_ms) {
-                    notes.push(format!(
-                        "{flow}: up to {size} messages or {age} ms per batch"
-                    ));
-                }
-                groups.push(BarGroup {
-                    label: (*flow).to_string(),
-                    bars: vec![Some(Bar::absolute(1e9 / row.throughput_msg_per_sec))],
-                    shape_only: !run.representative,
-                });
-            }
-            None if run.results.iter().filter(in_flow).any(|r| is_publish(&r)) => {
-                // Measured, honestly marked, and still not a rate: name the
-                // longest window the flow managed so the reader sees how far
-                // under the floor it fell.
-                let longest = run
-                    .results
-                    .iter()
-                    .filter(in_flow)
-                    .filter(is_publish)
-                    .map(|r| r.window_secs())
-                    .fold(0.0f64, f64::max);
-                short_window.push(format!("{flow} ({longest:.3} s)"));
-            }
-            None if run
-                .results
-                .iter()
-                .filter(in_flow)
-                .any(|r| r.is_setup_bound()) =>
-            {
-                // Setup-bound *and* every window under the floor is two
-                // reasons; the shorter one is the one a reader can act on.
-                let windows: Vec<f64> = run
-                    .results
-                    .iter()
-                    .filter(in_flow)
-                    .filter(|r| r.is_setup_bound())
-                    .map(|r| r.window_secs())
-                    .collect();
-                let longest = windows.iter().copied().fold(0.0f64, f64::max);
-                if windows.iter().all(|w| *w < MIN_PUBLISHABLE_WINDOW_SECS) {
-                    short_window.push(format!("{flow} ({longest:.3} s)"));
-                } else {
-                    setup_bound.push(flow);
-                }
-            }
-            // A consume flow whose drain failed is a failed cell whatever its
-            // rungs did, and one with rungs alone has no chartable row: a
-            // rung's window contains the harness's own producer. Both come
-            // before the sleeping-handler arm, which a rung row would
-            // otherwise satisfy.
-            None if run.failures.iter().any(|f| {
-                f.flow == *flow
-                    && f.payload_bytes == OVERHEAD_PAYLOAD
-                    && f.method() == Some(Method::Drain)
-            }) =>
-            {
-                failed.push(*flow);
-            }
-            None if run.results.iter().any(|r| in_flow(&r))
-                && !run
-                    .results
-                    .iter()
-                    .filter(in_flow)
-                    .any(|r| r.is_charted_method()) =>
-            {
-                rungs_only.push(*flow);
-            }
-            None if run.results.iter().any(|r| in_flow(&r)) => sleeping.push(*flow),
-            None if run.failures.iter().any(|f| {
-                f.flow == *flow
-                    && f.payload_bytes == OVERHEAD_PAYLOAD
-                    && (!LOAD_FLOWS.contains(&f.flow.as_str()) || f.method() == Some(Method::Drain))
-            }) =>
-            {
-                failed.push(*flow);
-            }
-            None => match unsupported_reason(run, flow) {
-                Some(reason) => {
-                    groups.push(BarGroup {
-                        label: (*flow).to_string(),
-                        bars: vec![None],
-                        shape_only: false,
-                    });
-                    notes.push(format!("{flow}: {reason}"));
-                }
-                None => {
-                    // A flow that is another flow's name on one backend is
-                    // not a gap when the run measured the flow it spells.
-                    let spells = ALIASED_FLOWS
-                        .iter()
-                        .find(|(alias, _)| alias == flow)
-                        .map(|(_, target)| *target)
-                        .filter(|target| run.results.iter().any(|r| r.flow == *target));
-                    match spells {
-                        Some(target) => aliased.push(format!(
-                            "{flow}: not a separate measurement — the SQS spelling of {target} \
-                             (the same run primitive); see that column"
-                        )),
-                        // Neither measured nor declared. Inventing a column
-                        // would imply a capability hole that does not exist,
-                        // but dropping it in silence is the omission the
-                        // marker rule exists to prevent — so it is named in
-                        // the caption instead.
-                        None => unmeasured.push(*flow),
-                    }
-                }
-            },
-        }
+        let bar = match measured {
+            Some(row) => Some(Bar::absolute(1e9 / row.throughput_msg_per_sec)),
+            None if is_unsupported(run, flow) => None,
+            None => continue,
+        };
+        groups.push(BarGroup {
+            label: (*flow).to_string(),
+            bars: vec![bar],
+            shape_only: bar.is_some() && !run.representative,
+        });
     }
-
-    if !short_window.is_empty() {
-        notes.push(format!(
-            "window under {MIN_PUBLISHABLE_WINDOW_SECS} s — too short for the throughput to be \
-             a rate, so no cost is published: {}",
-            short_window.join(", ")
-        ));
-    }
-
-    if !setup_bound.is_empty() {
-        notes.push(format!(
-            "setup-bound in this run (window includes coordination cost; \
-             no framework number published): {}",
-            setup_bound.join(", ")
-        ));
-    }
-    if !sleeping.is_empty() {
-        notes.push(format!(
-            "{}: {}",
-            sleeping_handler_text(),
-            sleeping.join(", ")
-        ));
-    }
-    if !rungs_only.is_empty() {
-        notes.push(format!(
-            "offered-load rungs only (a rung's window contains the harness's own producer, so \
-             no cost is published): {}",
-            rungs_only.join(", ")
-        ));
-    }
-    if !failed.is_empty() {
-        notes.push(format!("{}: {}", failed_text(), failed.join(", ")));
-    }
-    if !unmeasured.is_empty() {
-        // The one slice-scoped gap wording, with the flows appended.
-        notes.push(format!("{}: {}", gap_text(), unmeasured.join(", ")));
-    }
-    if !pinned_workers.is_empty() {
-        notes.push(format!(
-            "measured at a pinned worker count: {}",
-            pinned_workers.join(", ")
-        ));
-    }
-    notes.extend(aliased);
-    // A flow outside KNOWN_FLOWS would fall out of the column loop above and
-    // vanish without a bar or a word — name it instead, the same additive
-    // tolerance family 3 applies to unknown modes.
-    let unknown_flows: BTreeSet<&str> = run
-        .results
-        .iter()
-        .filter(|r| r.payload_bytes == OVERHEAD_PAYLOAD && !KNOWN_FLOWS.contains(&r.flow.as_str()))
-        .map(|r| r.flow.as_str())
-        .collect();
-    if !unknown_flows.is_empty() {
-        notes.push(format!(
-            "measured but not charted here (flow unknown to this chart): {}",
-            unknown_flows.into_iter().collect::<Vec<_>>().join(", ")
-        ));
-    }
-    // A declaration for a flow this chart has no column for would otherwise
-    // vanish with the column: name it, reason verbatim.
-    for u in run
-        .unsupported
-        .iter()
-        .filter(|u| !KNOWN_FLOWS.contains(&u.flow.as_str()))
-    {
-        notes.push(format!(
-            "{}: declared unsupported (flow unknown to this chart) — {}",
-            u.flow, u.reason
-        ));
-    }
-
-    // Any worker count: the bars are taken at each flow's least-parallel
-    // measurement, so pinning this to one count would publish a failed cell
-    // as a benign gap.
-    notes.extend(drain_notes(std::slice::from_ref(run), |r| {
-        r.payload_bytes == OVERHEAD_PAYLOAD
-    }));
-    notes.extend(failure_notes(std::slice::from_ref(run), |f| {
-        KNOWN_FLOWS.contains(&f.flow.as_str()) && f.payload_bytes == OVERHEAD_PAYLOAD
-    }));
 
     if groups.is_empty() {
         return Err(ChartError::NoDataForChart {
@@ -5245,12 +4064,6 @@ fn render_framework_overhead(
             ),
         });
     }
-    if !run.representative {
-        notes.push(format!(
-            "{IN_PROCESS_BACKEND}: shape only — not representative; \
-             magnitudes are not published"
-        ));
-    }
 
     bar_chart(
         doc,
@@ -5258,15 +4071,14 @@ fn render_framework_overhead(
         mode,
         Family::FrameworkOverhead.title(),
         &format!(
-            "in-process — {} payload — least-parallel per flow — what shove \
-             itself costs, broker removed — lower is better",
+            "{IN_PROCESS_BACKEND} · {} · lower is better",
             fmt_payload(OVERHEAD_PAYLOAD)
         ),
         "nanoseconds / message",
         "flow",
         &series,
         &groups,
-        &notes,
+        None,
     )
 }
 
@@ -5309,20 +4121,9 @@ pub fn render_chart_to_string(
 /// already validated — [`generate`] validates once for every variant rather
 /// than re-walking every row per chart.
 fn render_validated(doc: &Document, chart: Chart, mode: Mode) -> Result<String, ChartError> {
-    match render_at(doc, chart, mode, HEIGHT) {
-        Err(ChartError::CaptionOverflow { extra_lines }) => {
-            let grown =
-                HEIGHT.saturating_add(u32::try_from(extra_lines.saturating_mul(LINE)).unwrap_or(0));
-            render_at(doc, chart, mode, grown)
-        }
-        other => other,
-    }
-}
-
-fn render_at(doc: &Document, chart: Chart, mode: Mode, height: u32) -> Result<String, ChartError> {
     let mut buf = String::new();
     {
-        let root = SVGBackend::with_string(&mut buf, (WIDTH, height)).into_drawing_area();
+        let root = SVGBackend::with_string(&mut buf, (WIDTH, HEIGHT)).into_drawing_area();
         render_into(doc, chart, mode, &root)?;
         root.present()
             .map_err(|e: DrawingAreaErrorKind<std::io::Error>| ChartError::Render(e.to_string()))?;
@@ -5334,7 +4135,7 @@ fn render_at(doc: &Document, chart: Chart, mode: Mode, height: u32) -> Result<St
 ///
 /// Every family renders to memory before any file is written: render-stage
 /// refusals (a missing in-process run, unusable percentiles, an oversized
-/// caption block) can fire after `validate` passes, and a failure midway
+/// legend) can fire after `validate` passes, and a failure midway
 /// through the loop would otherwise leave the directory a mix of regenerated
 /// and stale charts — worse than none.
 pub fn generate(doc: &Document, out_dir: &Path) -> Result<Vec<String>, ChartError> {

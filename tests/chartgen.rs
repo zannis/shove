@@ -33,6 +33,10 @@ const Y_TICK_BAND_X: f64 = 90.0;
 /// is the second line of defence, not the first).
 const PLOT_BAND_MIN_Y: f64 = 100.0;
 
+/// The left gutter every line of chrome (title, subtitle, footer) starts at —
+/// chartgen's `GUTTER`, hand-synced like the two above.
+const GUTTER_X: f64 = 24.0;
+
 /// A minimal document that satisfies every rule, used as the base for the
 /// mutations below. Written as JSON rather than built through the structs so
 /// the tests exercise the real deserialisation path.
@@ -617,19 +621,9 @@ fn a_setup_bound_row_never_plots_an_absolute_drain_rate() {
                 "{family:?} published the setup-bound magnitude {magnitude}"
             );
         }
-        let caption = texts(&svg)
-            .into_iter()
-            .map(|(_, _, _, t)| t)
-            .collect::<Vec<_>>()
-            .join(" ");
         assert!(
-            caption.contains("kafka: measured, but no drain rate")
-                && caption.contains("coordination cost"),
-            "{family:?} must name the backend whose slice is setup-bound only: {caption}"
-        );
-        assert!(
-            svg.contains("no drain rate is published"),
-            "{family:?} must say why no value is plotted"
+            !joined_text(&svg).contains("kafka"),
+            "{family:?} must leave a backend with no line out of the legend"
         );
     }
 }
@@ -639,8 +633,8 @@ fn the_sequenced_bar_is_a_labelled_lower_bound() {
     // Sequenced consume holds no readiness barrier in any version — its
     // window contains the publish of its own corpus — so its rows are always
     // setup-bound. The ordering-cost chart keeps the bar — losing it would
-    // gut the one chart that shows what ordering costs — but as a muted,
-    // caption-qualified lower bound rather than a false absolute.
+    // gut the one chart that shows what ordering costs — but as a muted bar
+    // whose value label carries the `≥`, rather than a false absolute.
     let svg = chartgen::render_to_string(
         &parse(&document(&inmemory_run(true))),
         Family::ParallelVsSequenced,
@@ -649,86 +643,8 @@ fn the_sequenced_bar_is_a_labelled_lower_bound() {
     .expect("chart should render");
 
     assert!(
-        svg.contains("lower bound"),
-        "the sequenced bar must be labelled a lower bound"
-    );
-    assert!(
-        svg.contains("at least the bar shown"),
-        "the caption must say which direction the bound points"
-    );
-}
-
-#[test]
-fn a_published_batch_bar_names_its_knobs() {
-    // Since v3 the batch knobs are what distinguish two otherwise
-    // byte-identical `consume_batch` rows, so a chart that publishes a batch
-    // number without them is a bar with no stated batch size.
-    let run = format!(
-        r#"{{
-          "backend": "kafka", "representative": true,
-          "results": [{}], "failures": [], "unsupported": []
-        }}"#,
-        scenario("consume_batch", "batch", 64, 1, 80_000.0)
-    );
-    let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
-
-    let svg = chartgen::render_to_string(&doc, Family::ParallelVsSequenced, Mode::Light)
-        .expect("chart should render");
-    assert!(
-        svg.contains("up to 500 messages or 200 ms per batch"),
-        "the batch bar must state the knobs it ran with"
-    );
-}
-
-#[test]
-fn batch_knob_captions_group_the_backends_that_share_them() {
-    // The knobs are per backend only because one backend can differ. Once
-    // any two disagree the caption used to degenerate to a line per backend,
-    // so a six-backend document spent six lines saying two things — and the
-    // caption block has a fixed budget before the chart body has no room
-    // left. Backends that ran the same knobs share a line.
-    let batch = |backend: &str, size: u64| {
-        format!(
-            r#"{{
-              "backend": "{backend}", "representative": true,
-              "results": [{}], "failures": [], "unsupported": []
-            }}"#,
-            scenario("consume_batch", "batch", 64, 1, 80_000.0).replace(
-                r#""max_batch_size": 500"#,
-                &format!(r#""max_batch_size": {size}"#)
-            )
-        )
-    };
-    // Five backends on the pinned size, one clamped — the shape the published
-    // matrix produces, SQS capping `ReceiveMessage` at 10.
-    let runs = [
-        inmemory_run(true),
-        batch("kafka", 500),
-        batch("nats", 500),
-        batch("rabbitmq", 500),
-        batch("redis", 500),
-        batch("sqs", 10),
-    ]
-    .join(",");
-    let doc = parse(&document(&runs));
-
-    let svg = chartgen::render_to_string(&doc, Family::ParallelVsSequenced, Mode::Light)
-        .expect("a six-backend document must still leave room for the chart body");
-
-    assert!(
-        svg.contains(
-            "kafka, nats, rabbitmq, redis / batch: up to 500 messages or 200 ms per batch"
-        ),
-        "backends sharing the knobs must share one caption line"
-    );
-    assert!(
-        svg.contains("sqs / batch: up to 10 messages or 200 ms per batch"),
-        "the backend that differs must still be named with its own knobs"
-    );
-    assert_eq!(
-        svg.matches("ms per batch").count(),
-        2,
-        "one line per distinct knob pair, not one per backend"
+        texts(&svg).iter().any(|(_, _, _, c)| c == "≥4.0k"),
+        "the sequenced bar's value must read as a lower bound"
     );
 }
 
@@ -820,7 +736,7 @@ fn non_representative_backend_never_plots_an_absolute_value() {
             // It does not silently drop the other backends so much as never
             // claim to cover them, so it must say so on its face.
             assert!(
-                svg.contains("in-process") && svg.contains("broker removed"),
+                svg.contains("inmemory · 64 B · lower is better"),
                 "the framework-overhead chart must state its in-process-only scope"
             );
             continue;
@@ -836,12 +752,8 @@ fn non_representative_backend_never_plots_an_absolute_value() {
         }
 
         assert!(
-            svg.contains("shape only") && svg.contains("not representative"),
-            "{family:?} must label the non-representative run"
-        );
-        assert!(
-            svg.contains("LocalStack, not AWS"),
-            "{family:?} must say why the run is not representative"
+            labels_shape_only(&svg, "sqs (LocalStack"),
+            "{family:?} must label the non-representative run with its deployment"
         );
     }
 }
@@ -904,54 +816,19 @@ fn unsupported_flow_is_marked_not_zeroed_and_not_dropped() {
     .expect("chart should render");
 
     // The flow is on the axis (not silently dropped, which reads as "we
-    // forgot"), carries the not-supported marker, and its reason is stated.
+    // forgot") and carries the not-supported marker.
     assert!(
         svg.contains("consume_batch"),
         "unsupported flow left the axis"
     );
     assert!(svg.contains("n/s"), "no not-supported marker drawn");
-    assert!(
-        svg.contains("run_batch is Kafka-only"),
-        "the reason from unsupported[] is not rendered"
-    );
-    // The caption is the document's own reason, verbatim: a declared entry
-    // whose reason says "not measured" must not be promoted into a
-    // "not supported" library claim by caption prose.
-    assert!(
-        !svg.contains("not supported —"),
-        "chartgen must not prefix its own capability claim onto the reason"
-    );
 }
 
 #[test]
-fn a_supported_but_unmeasured_flow_is_named_not_dropped() {
-    // `supervisor` is supported on every backend and is not in the fixture's
-    // `unsupported[]`. Drawing an "n/s" column would claim a capability hole
-    // that does not exist; dropping it without a word is the omission the
-    // marker rule exists to prevent. It must be named in the caption.
-    let svg = chartgen::render_to_string(
-        &parse(&document(&inmemory_run(true))),
-        Family::FrameworkOverhead,
-        Mode::Light,
-    )
-    .expect("chart should render");
-
-    // Slice-scoped on purpose: "not measured in this run" was a false claim
-    // for a flow measured at coordinates outside the chart's slice.
-    assert!(
-        svg.contains("no measurement for this slice in this run"),
-        "supported-but-unmeasured flows are dropped without a word"
-    );
-    assert!(
-        svg.contains("supervisor"),
-        "the unmeasured flow is not named"
-    );
-}
-
-#[test]
-fn a_backend_absent_from_a_slice_is_named_rather_than_omitted() {
-    // A backend measured for one flow but not the chart's slice must still be
-    // accounted for in words. Omission is the failure mode rule 3 exists for.
+fn a_backend_absent_from_a_slice_is_never_drawn_as_a_zero_or_a_capability_hole() {
+    // A backend measured for one flow but not the chart's slice has no line,
+    // so it has no legend entry either: no zero, and no `n/s` claiming a
+    // capability hole that does not exist.
     let sparse = format!(
         r#"{{
           "backend": "kafka", "representative": true,
@@ -964,44 +841,65 @@ fn a_backend_absent_from_a_slice_is_named_rather_than_omitted() {
 
     let svg = chartgen::render_to_string(&doc, Family::ThroughputVsConsumers, Mode::Light)
         .expect("should render");
-    // The wording matters as much as the mention: this is a gap in the run,
-    // and captioning it "not supported" would publish a false capability
-    // claim about the library on the chart's face.
-    assert!(
-        svg.contains("kafka: no measurement for this slice"),
-        "a backend outside the slice was dropped without a word"
-    );
-    assert!(
-        svg.contains("not a capability hole"),
-        "the caption must say the absence is a gap, not a missing capability"
-    );
-    assert!(
-        !svg.contains("kafka: not supported"),
-        "a mere gap must never be published as a capability hole"
-    );
+    let text = joined_text(&svg);
+    assert!(!text.contains("kafka"), "{text}");
+    assert!(!text.contains("n/s"), "{text}");
 }
 
 // ── Rule 4: provenance in every caption ─────────────────────────────────────
 
 #[test]
-fn every_chart_renders_the_provenance_block() {
+fn every_chart_carries_one_footer_line_of_provenance() {
     let doc = parse(&document(&inmemory_run(true)));
     for (family, svg) in render_all(&doc) {
-        for token in [
-            "2026-08-31T22:10:30Z",
-            "0.14.0",
-            "aarch64 (6c / 15 GB)",
-            "rustc 1.91.1",
-            // The handler profile the dataset ran under is provenance too: a
-            // no-op-handler dataset is a deliberate choice, stated on the
-            // artifact rather than in a PR thread.
-            "handler: zero (no-op)",
-        ] {
-            assert!(
-                svg.contains(token),
-                "{family:?} caption is missing provenance token {token}"
-            );
-        }
+        let footer: Vec<String> = texts(&svg)
+            .into_iter()
+            .filter(|(x, _, _, _)| *x == GUTTER_X)
+            .map(|(_, _, _, c)| c)
+            .skip(2)
+            .collect();
+        assert_eq!(
+            footer,
+            ["shove 0.14.0 · aarch64 · 2026-08-31 · method: shove.rs/ops/performance"],
+            "{family:?}: the footer must be exactly one provenance line"
+        );
+    }
+}
+
+#[test]
+fn every_chart_carries_only_a_title_a_subtitle_and_a_footer_in_its_margin() {
+    // Everything start-anchored at the left gutter is chrome: the title, one
+    // subtitle line and one footer line. A caption block of methodology,
+    // corpus sizes or failure counts is the clutter the docs page carries.
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("benches/results/bench-results.json");
+    let doc = chartgen::load(&path).expect("the committed results document should load");
+    for chart in Chart::all() {
+        let svg = chartgen::render_chart_to_string(&doc, chart, Mode::Light)
+            .unwrap_or_else(|e| panic!("{chart:?} should render: {e}"));
+        let chrome: Vec<String> = texts(&svg)
+            .into_iter()
+            .filter(|(x, _, _, _)| *x == GUTTER_X)
+            .map(|(_, _, _, c)| c)
+            .collect();
+        let [title, subtitle, footer] = chrome.as_slice() else {
+            panic!("{chart:?}: expected title, subtitle and footer, got {chrome:?}");
+        };
+        assert_eq!(title, chart.family.title(), "{chart:?}");
+        let parts: Vec<&str> = subtitle.split(" · ").collect();
+        assert_eq!(
+            parts.len(),
+            3,
+            "{chart:?}: the subtitle is `flow · payload · direction`: {subtitle}"
+        );
+        assert!(
+            parts[2] == "higher is better" || parts[2] == "lower is better",
+            "{chart:?}: {subtitle}"
+        );
+        assert_eq!(
+            footer, "shove 0.18.0 · Apple M4 Max · 2026-12-15 · method: shove.rs/ops/performance",
+            "{chart:?}"
+        );
     }
 }
 
@@ -1375,37 +1273,6 @@ fn no_text_runs_off_the_canvas() {
     }
 }
 
-#[test]
-fn long_reasons_are_wrapped_not_truncated() {
-    // Wrapping must preserve the whole reason: dropping the tail would hide
-    // exactly the part that explains the capability hole.
-    let reason = "run_batch is implemented only for the Kafka backend; no other backend \
-                  exposes a batch consume primitive";
-    let run = format!(
-        r#"{{
-          "backend": "nats", "representative": true,
-          "results": [{}], "failures": [],
-          "unsupported": [{{ "flow": "consume_parallel", "reason": "{reason}" }}]
-        }}"#,
-        scenario("publish_single", "parallel", 64, 1, 10.0)
-    );
-    let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
-    let svg = chartgen::render_to_string(&doc, Family::ThroughputVsConsumers, Mode::Light)
-        .expect("renders");
-
-    let joined: String = texts(&svg)
-        .into_iter()
-        .map(|(_, _, _, c)| c)
-        .collect::<Vec<_>>()
-        .join(" ");
-    for fragment in ["run_batch is implemented only", "batch consume primitive"] {
-        assert!(
-            joined.contains(fragment),
-            "the reason lost {fragment:?} — wrapped text must keep every word"
-        );
-    }
-}
-
 // ── The version gate fires before typed deserialisation ─────────────────────
 
 #[test]
@@ -1506,178 +1373,6 @@ fn batch_knobs_must_match_the_row_flow_in_both_directions() {
 
 // ── Failed cells are named, never silently absent ────────────────────────────
 
-#[test]
-fn a_failed_cell_in_a_slice_is_named_in_the_caption() {
-    // A failed cell is absent from results[]; without the note the line just
-    // looks like a smaller sweep.
-    let run = format!(
-        r#"{{
-          "backend": "kafka", "representative": true,
-          "results": [{}],
-          "failures": [{{
-            "flow": "consume_parallel", "mode": "parallel", "payload_bytes": 64,
-            "tier": "moderate", "messages": 150000, "consumers": 4,
-            "handler": "zero (no-op)", "method": "drain", "error": "timeout after 60s"
-          }}],
-          "unsupported": []
-        }}"#,
-        scenario("consume_parallel", "parallel", 64, 1, 9_000.0)
-    );
-    let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
-    let svg = chartgen::render_to_string(&doc, Family::ThroughputVsConsumers, Mode::Light)
-        .expect("chart should render");
-    assert!(
-        svg.contains("kafka: 1 cell in this slice failed to run"),
-        "a failed cell must be named in the caption"
-    );
-    assert!(
-        svg.contains("absent, not zero"),
-        "the caption must say how to read the absence"
-    );
-}
-
-#[test]
-fn failure_captions_group_the_backends_that_lost_the_same_count() {
-    // The note names a backend and a count, and says the same sentence about
-    // both. A line per backend spends the caption budget restating it: the
-    // slice a failure is most likely to land in already carries the mode
-    // notes, the batch knobs, the drain account and the provenance, so on a
-    // six-backend document two failed backends are the difference between a
-    // chart and a refusal. Backends that lost the same number of cells share
-    // a line, named in document order.
-    let failing = |backend: &str, consumers: u32| {
-        format!(
-            r#"{{
-              "backend": "{backend}", "representative": true,
-              "results": [{}],
-              "failures": [{{
-                "flow": "consume_parallel", "mode": "parallel", "payload_bytes": 64,
-                "tier": "moderate", "messages": 150000, "consumers": {consumers},
-                "handler": "zero (no-op)", "method": "drain", "error": "timeout after 60s"
-              }}],
-              "unsupported": []
-            }}"#,
-            scenario("consume_parallel", "parallel", 64, 1, 9_000.0)
-        )
-    };
-    let runs = [inmemory_run(true), failing("kafka", 4), failing("nats", 8)].join(",");
-    let doc = parse(&document(&runs));
-
-    let svg = chartgen::render_to_string(&doc, Family::ThroughputVsConsumers, Mode::Light)
-        .expect("chart should render");
-
-    assert!(
-        svg.contains("kafka, nats: 1 cell in this slice failed to run"),
-        "backends that lost the same count share one caption line"
-    );
-    assert_eq!(
-        svg.matches("in this slice failed to run").count(),
-        1,
-        "the two backends share one line rather than taking one each"
-    );
-    assert!(
-        svg.contains("absent, not zero"),
-        "the grouped line must still say how to read the absence"
-    );
-}
-
-#[test]
-fn failure_captions_keep_backends_with_different_counts_apart() {
-    // Grouping is by what the line says. Two backends that lost different
-    // numbers of cells do not say the same thing, so they keep their own
-    // lines — ordered by count, so the ordering does not depend on which
-    // backend the harness happened to measure first.
-    let failed_cell = |consumers: u32| {
-        format!(
-            r#"{{
-              "flow": "consume_parallel", "mode": "parallel", "payload_bytes": 64,
-              "tier": "moderate", "messages": 150000, "consumers": {consumers},
-              "handler": "zero (no-op)", "method": "drain", "error": "timeout after 60s"
-            }}"#
-        )
-    };
-    let run = |backend: &str, failures: &str| {
-        format!(
-            r#"{{
-              "backend": "{backend}", "representative": true,
-              "results": [{}], "failures": [{failures}], "unsupported": []
-            }}"#,
-            scenario("consume_parallel", "parallel", 64, 1, 9_000.0)
-        )
-    };
-    let runs = [
-        inmemory_run(true),
-        run("kafka", &format!("{},{}", failed_cell(4), failed_cell(8))),
-        run("nats", &failed_cell(4)),
-    ]
-    .join(",");
-    let doc = parse(&document(&runs));
-
-    let svg = chartgen::render_to_string(&doc, Family::ThroughputVsConsumers, Mode::Light)
-        .expect("chart should render");
-
-    assert!(
-        svg.contains("nats: 1 cell in this slice failed to run"),
-        "a backend that lost one cell says one"
-    );
-    assert!(
-        svg.contains("kafka: 2 cells in this slice failed to run"),
-        "a backend that lost two says two"
-    );
-}
-
-#[test]
-fn the_grouped_failure_note_fits_one_caption_line_with_every_backend_named() {
-    // Grouping backends onto one line only saves that line if the grouped
-    // sentence itself fits: a caption line is NOTE_WRAP characters, and the
-    // wording wrapped onto a second line as soon as three backends were
-    // named. The worst case is the whole sealed backend set losing the same
-    // cell — which is the expected shape here, since the cell the published
-    // document already fails on ("consumed before assembly" at 64 KiB) fails
-    // harder the faster the backend, so a faster host loses it on more of
-    // them. That lands in `parallel-vs-sequenced`, the family with the least
-    // caption headroom, so a wrap here is the difference between a chart and
-    // a refusal.
-    let failing = |backend: &str| {
-        format!(
-            r#"{{
-              "backend": "{backend}", "representative": true,
-              "results": [{}],
-              "failures": [{{
-                "flow": "consume_parallel", "mode": "parallel", "payload_bytes": 64,
-                "tier": "moderate", "messages": 150000, "consumers": 8,
-                "handler": "zero (no-op)", "method": "drain", "error": "timeout after 60s"
-              }}],
-              "unsupported": []
-            }}"#,
-            scenario("consume_parallel", "parallel", 64, 1, 9_000.0)
-        )
-    };
-    let runs = [
-        "inmemory",
-        "kafka",
-        "nats",
-        "nats-core",
-        "rabbitmq",
-        "redis",
-        "sqs",
-    ]
-    .map(failing)
-    .join(",");
-    let doc = parse(&document(&runs));
-
-    let svg = chartgen::render_to_string(&doc, Family::ThroughputVsConsumers, Mode::Light)
-        .expect("chart should render");
-
-    assert!(
-        svg.contains(
-            "inmemory, kafka, nats, nats-core, rabbitmq, redis, sqs: 1 cell in this slice \
-             failed — absent, not zero; see failures[]"
-        ),
-        "the grouped note must stay on one line with every backend named"
-    );
-}
-
 // ── Family 3 slices plain consume flows at their own worker counts ──────────
 
 #[test]
@@ -1715,73 +1410,18 @@ fn the_fifo_bar_uses_the_mode_pinned_worker_count() {
           "results": [{},{}], "failures": [], "unsupported": []
         }}"#,
         scenario("consume_parallel", "parallel", 64, 1, 30_000.0),
-        scenario("consume_fifo", "fifo", 64, 8, 4_000.0)
+        scenario("consume_fifo", "fifo", 64, 8, 4_400.0)
     );
     let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
     let svg = chartgen::render_to_string(&doc, Family::ParallelVsSequenced, Mode::Light)
         .expect("chart should render");
     assert!(
-        svg.contains("measured at 8 workers"),
-        "a non-1 worker count must be stated on the chart"
-    );
-    assert!(
-        !svg.contains("kafka / sequenced (fifo): no measurement"),
+        texts(&svg).iter().any(|(_, _, _, c)| c == "≥4.4k"),
         "the fifo bar was dropped despite being measured"
     );
 }
 
 // ── The caption block cannot swallow the chart ──────────────────────────────
-
-#[test]
-fn a_pathological_caption_block_is_a_loud_error_not_a_garbage_chart() {
-    // Enough long notes would push the footer over the title band and leave
-    // the plot a negative-height region rendered as garbage.
-    let filler = "x".repeat(400);
-    let runs: Vec<String> = (0..8)
-        .map(|i| {
-            format!(
-                r#"{{
-                  "backend": "backend{i}", "representative": true,
-                  "results": [], "failures": [],
-                  "unsupported": [
-                    {{ "flow": "publish_single", "reason": "{filler}-a{i}" }},
-                    {{ "flow": "publish_batch", "reason": "{filler}-b{i}" }},
-                    {{ "flow": "consume_parallel", "reason": "{filler}-c{i}" }},
-                    {{ "flow": "consume_fifo", "reason": "{filler}-d{i}" }},
-                    {{ "flow": "consume_batch", "reason": "{filler}-e{i}" }},
-                    {{ "flow": "consumer_group", "reason": "{filler}-f{i}" }},
-                    {{ "flow": "supervisor", "reason": "{filler}-g{i}" }},
-                    {{ "flow": "broadcast", "reason": "{filler}-h{i}" }},
-                    {{ "flow": "dlq_drain", "reason": "{filler}-i{i}" }}
-                  ]
-                }}"#
-            )
-        })
-        .collect();
-    let doc = parse(&document(&format!(
-        "{},{}",
-        inmemory_run(true),
-        runs.join(",")
-    )));
-    match chartgen::render_to_string(&doc, Family::ParallelVsSequenced, Mode::Light) {
-        Err(ChartError::Render(msg)) => {
-            assert!(msg.contains("leaves no room"), "wrong error: {msg}");
-            // The chart step runs after the whole measurement sequence, so the
-            // refusal has to say which of eleven charts refused and what it had
-            // to spend — otherwise trimming the caption starts with a search.
-            assert!(
-                msg.contains("Parallel vs sequenced consume"),
-                "the refusal must name the chart: {msg}"
-            );
-            assert!(
-                msg.contains("budget is") && msg.contains("lines"),
-                "the refusal must name the budget it went over: {msg}"
-            );
-        }
-        Ok(_) => panic!("a caption block taller than the canvas rendered a chart"),
-        other => panic!("expected a Render refusal, got {other:?}"),
-    }
-}
 
 // ── One palette, enough colours ──────────────────────────────────────────────
 
@@ -1846,8 +1486,8 @@ fn an_empty_run_with_recorded_failures_is_not_silent() {
     let svg = chartgen::render_to_string(&doc, Family::ThroughputVsConsumers, Mode::Light)
         .expect("chart should render");
     assert!(
-        svg.contains("kafka: 1 cell in this slice failed to run"),
-        "the failed cell must surface in the caption"
+        !joined_text(&svg).contains("kafka"),
+        "a backend whose every cell failed has no line, so no legend entry"
     );
 }
 
@@ -1881,10 +1521,6 @@ fn the_latency_family_publishes_a_refusal_panel_not_bars() {
     assert!(
         svg.contains("no publishable dispatch-latency measurement"),
         "the panel must state the refusal on its face"
-    );
-    assert!(
-        svg.contains("queue"),
-        "the caption must say what the field actually measures"
     );
     // The only rects a refusal panel may carry are the painted surface and
     // the border ring — both canvas-sized. Any other rect is a bar drawn
@@ -2032,56 +1668,7 @@ fn the_legend_never_leaves_the_canvas() {
     }
 }
 
-#[test]
-fn an_unbreakable_token_in_a_reason_is_split_not_overflowed() {
-    let url = format!("https://example.com/{}", "a".repeat(200));
-    let run = format!(
-        r#"{{
-          "backend": "kafka", "representative": true,
-          "results": [{}], "failures": [],
-          "unsupported": [{{ "flow": "consume_fifo", "reason": "tracked at {url}" }}]
-        }}"#,
-        scenario("consume_parallel", "parallel", 64, 1, 5_000.0)
-    );
-    let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
-    let svg = chartgen::render_to_string(&doc, Family::ParallelVsSequenced, Mode::Light)
-        .expect("chart should render");
-    for (_, _, _, content) in texts(&svg) {
-        assert!(
-            content.chars().count() <= 120,
-            "a caption line was not wrapped ({} chars): {content}",
-            content.chars().count()
-        );
-    }
-}
-
 // ── Round-5 guards ───────────────────────────────────────────────────────────
-
-#[test]
-fn the_document_level_failure_count_reaches_every_caption() {
-    // Failures in flows no family charts (the committed broadcast timeouts)
-    // must not be invisible on every published artifact.
-    let run = format!(
-        r#"{{
-          "backend": "kafka", "representative": true,
-          "results": [{}],
-          "failures": [{{
-            "flow": "broadcast", "mode": "parallel", "payload_bytes": 65536,
-            "tier": "moderate", "messages": 5000, "consumers": 8,
-            "handler": "zero (no-op)", "error": "timeout after 60s"
-          }}],
-          "unsupported": []
-        }}"#,
-        scenario("consume_parallel", "parallel", 64, 1, 9_000.0)
-    );
-    let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
-    for (family, svg) in render_all(&doc) {
-        assert!(
-            svg.contains("1 recorded failure(s) in the dataset"),
-            "{family:?} hides the document-level failure count"
-        );
-    }
-}
 
 #[test]
 fn an_unsupported_entry_without_a_reason_is_rejected() {
@@ -2174,10 +1761,6 @@ fn a_line_never_bridges_a_category_with_no_publishable_value() {
             );
         }
     }
-    assert!(
-        svg.contains("kafka: partial") && svg.contains("window under 1 s") && svg.contains("1 KiB"),
-        "the withheld cell must still be named in the caption"
-    );
 }
 
 #[test]
@@ -2287,8 +1870,8 @@ fn family3_compares_modes_at_a_shared_worker_count() {
         "the 1-worker parallel magnitude must not be charted when 8 is the shared count"
     );
     assert!(
-        svg.contains("measured at 8 workers"),
-        "the shared non-1 worker count must be stated"
+        texts(&svg).iter().any(|(_, _, _, c)| c == "89k"),
+        "the parallel bar must come from the shared 8-worker cell"
     );
 }
 
@@ -2376,28 +1959,15 @@ fn a_host_bounded_row_is_withheld_from_the_ordering_chart_and_said_to_be() {
         chartgen::render_to_string(&withheld, Family::ParallelVsSequenced, Mode::Light)
             .expect("a marked row is a valid row, so the chart still renders");
 
-    // The knob caption is stated by a *published* batch bar and by nothing
-    // else, so it is the one string that tracks the bar itself.
+    // The batch bar's value label is the one string that tracks the bar.
+    let has_bar = |svg: &str| texts(svg).iter().any(|(_, _, _, c)| c == "80k");
     assert!(
-        svg_published.contains("up to 500 messages or 200 ms per batch"),
+        has_bar(&svg_published),
         "the control's batch bar must publish"
     );
     assert!(
-        !svg_withheld.contains("up to 500 messages or 200 ms per batch"),
+        !has_bar(&svg_withheld),
         "a host-bounded row must not reach the ordering chart's batch bar"
-    );
-    assert!(
-        svg_withheld.contains("the host rather than the backend bounded the rate"),
-        "the withheld cell must name its cause instead of reading as a gap"
-    );
-    // Other cells of this six-cell chart are legitimately gaps, so the test
-    // is that withholding this one added *no* gap: same gap count in both
-    // arms, with the withheld cell's own explanation on top.
-    let gaps = |svg: &str| svg.matches("a gap, not a").count();
-    assert_eq!(
-        gaps(&svg_withheld),
-        gaps(&svg_published),
-        "the withheld cell was captioned as a gap — it was measured"
     );
 }
 
@@ -3224,7 +2794,7 @@ fn the_committed_results_document_renders_every_family() {
                 "{chart:?} ({mode:?}) did not produce an SVG"
             );
             assert!(
-                svg.contains(&doc.generated_at),
+                svg.contains(&doc.generated_at[..10]),
                 "{chart:?} ({mode:?}) lost the provenance date"
             );
             // The committed SVGs must be exactly what this code renders from
@@ -3289,16 +2859,16 @@ fn payload_variants_keep_the_headline_filenames_and_name_their_payload() {
         let svg = chartgen::render_chart_to_string(&doc, chart, Mode::Light)
             .unwrap_or_else(|e| panic!("{chart:?} should render: {e}"));
         let label = if chart.payload == 1024 {
-            "1 KiB payload"
+            " · 1 KiB · "
         } else {
-            "64 KiB payload"
+            " · 64 KiB · "
         };
         assert!(
             svg.contains(label),
             "{chart:?} does not state its payload in the subtitle"
         );
         assert!(
-            !svg.contains("64 B payload"),
+            !svg.contains(" · 64 B · "),
             "{chart:?} still carries the headline payload's subtitle"
         );
     }
@@ -3352,14 +2922,6 @@ fn a_publish_row_with_a_sub_second_window_never_becomes_an_overhead_bar() {
             "the overhead chart published {magnitude} ns/msg from a 0.008 s window"
         );
     }
-    assert!(
-        svg.contains("publish_single") && svg.contains("publish_batch"),
-        "the withheld flows must still be named"
-    );
-    assert!(
-        svg.contains("window under 1 s"),
-        "the caption must say the window was too short to publish a rate"
-    );
     // The withheld flows are not columns: a column with no bar and no n/s
     // marker would read as a zero.
     let columns = texts(&svg)
@@ -3400,14 +2962,6 @@ fn a_short_window_lower_bound_is_not_drawn() {
     assert!(
         svg.contains("n/s"),
         "the withheld fifo bar must leave an explicit marker, not a blank slot"
-    );
-    assert!(
-        svg.contains("sequenced (fifo)") && svg.contains("window under 1 s"),
-        "the caption must say why the fifo bar is withheld"
-    );
-    assert!(
-        !svg.contains("lower bound (muted bar)"),
-        "no lower-bound bar exists, so the lower-bound caption must not appear"
     );
 }
 
@@ -3481,197 +3035,6 @@ fn a_row_without_a_measured_window_is_refused() {
 
 // ── `supervisor` is a spelling, not a gap ───────────────────────────────────
 
-#[test]
-fn the_supervisor_column_is_captioned_as_an_alias_not_a_gap() {
-    // The harness assigns the `supervisor` name to SQS and `consume_parallel`
-    // to every other backend for the same `run` primitive, and the in-process
-    // driver never emits a supervisor row. Captioning that as a gap says a
-    // measurement was skipped when nothing was.
-    let doc = parse(&document(&inmemory_run(true)));
-    let svg = chartgen::render_to_string(&doc, Family::FrameworkOverhead, Mode::Light)
-        .expect("chart should render");
-    assert!(
-        !svg.contains("capability hole): supervisor"),
-        "supervisor must not be captioned as an unmeasured gap"
-    );
-    assert!(
-        svg.contains("supervisor") && svg.contains("spelling of consume_parallel"),
-        "the caption must explain that supervisor is the SQS spelling of consume_parallel"
-    );
-}
-
-// ── The caption block may not squash the plot ───────────────────────────────
-
-#[test]
-fn identical_explanations_across_modes_collapse_to_one_caption_line() {
-    // An SQS run declares the same reason for `consume_parallel` and
-    // `consume_fifo`; two three-line captions saying the same thing is what
-    // pushed the committed ordering chart's plot body down to ~50px.
-    let reason = "not measured in this document: SQS runs only against LocalStack and requires \
-                  a LocalStack Pro auth token, which is unavailable in the environment that \
-                  produced these results";
-    let run = format!(
-        r#"{{
-          "backend": "sqs", "representative": false,
-          "results": [], "failures": [],
-          "unsupported": [
-            {{ "flow": "publish_single", "reason": "{reason}" }},
-            {{ "flow": "publish_batch", "reason": "{reason}" }},
-            {{ "flow": "consume_parallel", "reason": "{reason}" }},
-            {{ "flow": "consume_fifo", "reason": "{reason}" }},
-            {{ "flow": "consume_batch", "reason": "{reason}" }},
-            {{ "flow": "consumer_group", "reason": "{reason}" }},
-            {{ "flow": "supervisor", "reason": "{reason}" }},
-            {{ "flow": "broadcast", "reason": "{reason}" }},
-            {{ "flow": "dlq_drain", "reason": "{reason}" }}
-          ]
-        }}"#
-    );
-    let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
-    let svg = chartgen::render_to_string(&doc, Family::ParallelVsSequenced, Mode::Light)
-        .expect("chart should render");
-    assert_eq!(
-        svg.matches("LocalStack Pro auth token").count(),
-        1,
-        "the shared reason must be captioned once, naming both modes"
-    );
-    assert!(
-        svg.contains("sqs / parallel, sequenced (fifo), batch:"),
-        "the merged caption must name every mode it covers"
-    );
-}
-
-#[test]
-fn a_caption_a_few_lines_over_budget_grows_the_canvas_instead_of_refusing() {
-    // Six backends' worth of qualifiers is a real document, not a pathology:
-    // the six-backend results document's ordering chart carried 23 caption
-    // lines against a budget of 21 and was refused. A bounded overflow grows
-    // the canvas by exactly the lines it needs and keeps the plot body at its
-    // minimum; only a runaway caption is still refused (the test below).
-    let filler = "x".repeat(120);
-    let runs: Vec<String> = (0..2)
-        .map(|i| {
-            format!(
-                r#"{{
-                  "backend": "backend{i}", "representative": true,
-                  "results": [{}], "failures": [],
-                  "unsupported": [
-                    {{ "flow": "consume_parallel", "reason": "{filler}-a{i}" }},
-                    {{ "flow": "consume_fifo", "reason": "{filler}-b{i}" }},
-                    {{ "flow": "consume_batch", "reason": "{filler}-c{i}" }}
-                  ]
-                }}"#,
-                scenario("publish_single", "parallel", 64, 1, 10_000.0)
-            )
-        })
-        .collect();
-    let doc = parse(&document(&format!(
-        "{},{}",
-        inmemory_run(true),
-        runs.join(",")
-    )));
-    let svg = chartgen::render_to_string(&doc, Family::ParallelVsSequenced, Mode::Light)
-        .expect("a caption a few lines over budget grows the canvas rather than refusing");
-    let height = canvas_height(&svg);
-    assert!(
-        height > f64::from(chartgen::HEIGHT),
-        "the canvas must grow past {} to seat the caption, got {height}",
-        chartgen::HEIGHT
-    );
-    for (_, y, _, content) in texts(&svg) {
-        assert!(
-            (0.0..=height).contains(&y),
-            "text baseline y={y} is outside the grown canvas of {height}: {content:?}"
-        );
-    }
-    // The plot's actual vertical extent is the y axis itself: plotters draws
-    // it as a two-point polyline with one x, and it is the longest such line
-    // on the canvas. Tick labels stop short of the boundaries, so a
-    // tick-based span would let an undersized plot through.
-    let axis_span = vertical_axis_span(&svg).expect("the chart draws a y axis");
-    assert!(
-        axis_span >= f64::from(chartgen::MIN_PLOT_PX),
-        "the plot body spans only {axis_span:.0}px on the grown canvas, under the \
-         {}px minimum",
-        chartgen::MIN_PLOT_PX
-    );
-}
-
-/// The vertical span of the longest two-point vertical polyline in `svg`: the
-/// y axis, which bounds the plot body exactly.
-fn vertical_axis_span(svg: &str) -> Option<f64> {
-    svg.split("<polyline")
-        .skip(1)
-        .filter_map(|chunk| svg_attr(chunk, "points"))
-        .filter_map(|points| {
-            let pts: Vec<(f64, f64)> = points
-                .split_whitespace()
-                .filter_map(|p| {
-                    let (x, y) = p.split_once(',')?;
-                    Some((x.parse().ok()?, y.parse().ok()?))
-                })
-                .collect();
-            match pts.as_slice() {
-                [(x1, y1), (x2, y2)] if x1 == x2 => Some((y1 - y2).abs()),
-                _ => None,
-            }
-        })
-        .fold(None, |best: Option<f64>, span| {
-            Some(best.map_or(span, |b| b.max(span)))
-        })
-}
-
-#[test]
-fn the_plot_body_keeps_a_minimum_height_under_a_tall_caption() {
-    // The frame refuses a caption block that leaves the plot under a
-    // readable height, rather than rendering bars a few pixels tall. The
-    // committed ordering chart carried nineteen caption lines and a ~50px
-    // plot; that is a garbage chart, not a chart with a long caption.
-    let filler = "x".repeat(120);
-    let runs: Vec<String> = (0..4)
-        .map(|i| {
-            format!(
-                r#"{{
-                  "backend": "backend{i}", "representative": true,
-                  "results": [{}], "failures": [],
-                  "unsupported": [
-                    {{ "flow": "consume_parallel", "reason": "{filler}-a{i}" }},
-                    {{ "flow": "consume_fifo", "reason": "{filler}-b{i}" }},
-                    {{ "flow": "consume_batch", "reason": "{filler}-c{i}" }}
-                  ]
-                }}"#,
-                scenario("publish_single", "parallel", 64, 1, 10_000.0)
-            )
-        })
-        .collect();
-    let doc = parse(&document(&format!(
-        "{},{}",
-        inmemory_run(true),
-        runs.join(",")
-    )));
-    match chartgen::render_to_string(&doc, Family::ParallelVsSequenced, Mode::Light) {
-        Err(ChartError::Render(msg)) => {
-            assert!(msg.contains("leaves no room"), "wrong error: {msg}")
-        }
-        Ok(svg) => {
-            // If it renders, the plot must be tall enough to read: the y-axis
-            // tick labels span the plot body.
-            let ticks: Vec<f64> = texts(&svg)
-                .into_iter()
-                .filter(|(x, _, _, t)| *x < Y_TICK_BAND_X && (t.ends_with('k') || t == "0.0"))
-                .map(|(_, y, _, _)| y)
-                .collect();
-            let span = ticks.iter().cloned().fold(0.0, f64::max)
-                - ticks.iter().cloned().fold(f64::MAX, f64::min);
-            assert!(
-                span >= chartgen::MIN_PLOT_PX as f64 * 0.8,
-                "the plot body spans only {span:.0}px under a tall caption"
-            );
-        }
-        other => panic!("expected a chart or a Render refusal, got {other:?}"),
-    }
-}
-
 // ── Review round 1: every absence in a line chart is legible ────────────────
 
 /// A declared, unmeasured backend: every flow in `unsupported[]`, no rows.
@@ -3702,10 +3065,9 @@ fn declared_only_run(backend: &str, reason: &str) -> String {
 }
 
 #[test]
-fn line_charts_mark_an_unsupported_backend_in_the_legend() {
-    // The bar families put an `n/s` marker in the backend's slot; a line
-    // chart has no slot, so the legend is where the backend must appear —
-    // caption prose alone leaves the plot looking like a four-backend sweep.
+fn line_charts_leave_an_unsupported_backend_out_of_the_legend() {
+    // A backend with no line has nothing for a legend entry to identify; the
+    // docs page beside the chart says why it is absent.
     let doc = parse(&document(&format!(
         "{},{}",
         inmemory_run(true),
@@ -3715,64 +3077,15 @@ fn line_charts_mark_an_unsupported_backend_in_the_legend() {
         let svg =
             chartgen::render_to_string(&doc, family, Mode::Light).expect("chart should render");
         assert!(
-            texts(&svg).iter().any(|(_, _, _, t)| t == "sqs (n/s)"),
-            "{family:?}: the unsupported backend has no legend marker"
+            !joined_text(&svg).contains("sqs"),
+            "{family:?}: a backend with no line reached the legend"
         );
     }
 }
 
 #[test]
-fn a_missing_category_in_a_measured_series_is_captioned_as_a_gap() {
-    // kafka measured 1 and 4 consumers; inmemory establishes 2 as a category.
-    // The kafka line correctly does not bridge 1→4, but without a caption the
-    // missing point reads as a smaller sweep — or as a cell that failed.
-    let run = format!(
-        r#"{{
-          "backend": "kafka", "representative": true,
-          "results": [{},{}], "failures": [], "unsupported": []
-        }}"#,
-        scenario("consume_parallel", "parallel", 64, 1, 20_000.0),
-        scenario("consume_parallel", "parallel", 64, 4, 60_000.0)
-    );
-    // A second backend establishes the 2-consumer category.
-    let full = format!(
-        r#"{{
-          "backend": "nats", "representative": true,
-          "results": [{},{},{}], "failures": [], "unsupported": []
-        }}"#,
-        scenario("consume_parallel", "parallel", 64, 1, 5_000.0),
-        scenario("consume_parallel", "parallel", 64, 2, 9_000.0),
-        scenario("consume_parallel", "parallel", 64, 4, 16_000.0)
-    );
-    let doc = parse(&document(&format!(
-        "{},{},{}",
-        inmemory_run(true),
-        run,
-        full
-    )));
-    let svg = chartgen::render_to_string(&doc, Family::ThroughputVsConsumers, Mode::Light)
-        .expect("chart should render");
-    // The caption wraps, so assert on the joined text runs.
-    let caption = texts(&svg)
-        .into_iter()
-        .map(|(_, _, _, t)| t)
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(
-        caption.contains("kafka: partial"),
-        "a series with a missing category must be captioned partial"
-    );
-    assert!(
-        caption.contains("a gap, not a capability hole") && caption.contains("consumers 2"),
-        "the missing category must be named as a gap: {caption}"
-    );
-}
-
-#[test]
-fn a_short_window_setup_bound_cell_is_captioned_as_too_short_in_the_line_charts() {
-    // On a barrier-holding flow, `setup_bound` with a recorded setup window
-    // means exactly one thing: the drain was under the floor. Captioning it
-    // as "window includes coordination cost" names the wrong cause.
+fn a_setup_bound_cell_is_not_plotted_in_the_line_charts() {
+    // A sub-second setup-bound cell and a long-window one: neither is a rate.
     let run = format!(
         r#"{{
           "backend": "kafka", "representative": true,
@@ -3802,19 +3115,8 @@ fn a_short_window_setup_bound_cell_is_captioned_as_too_short_in_the_line_charts(
     let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
     let svg = chartgen::render_to_string(&doc, Family::ThroughputVsPayload, Mode::Light)
         .expect("chart should render");
-    assert!(
-        svg.contains("kafka: partial"),
-        "the kafka series must be partial"
-    );
-    assert!(
-        svg.contains("window under 1 s") && svg.contains("1 KiB"),
-        "the sub-second cell must be captioned as too short, by category: {svg}"
-    );
-    assert!(
-        svg.contains("coordination cost") && svg.contains("64 KiB"),
-        "the long-window setup-bound cell keeps the coordination-cost caption"
-    );
     assert!(!svg.contains("57853") && !svg.contains("57.9k"));
+    assert!(!svg.contains("2521") && !svg.contains("2.5k"));
 }
 
 #[test]
@@ -3830,7 +3132,7 @@ fn the_latency_panel_accounts_for_every_backend() {
     let svg = chartgen::render_to_string(&doc, Family::DispatchLatency, Mode::Light)
         .expect("panel should render");
     assert!(
-        svg.contains("inmemory") && svg.contains("corpus-mode"),
+        svg.contains("inmemory") && svg.contains("no offered-load rows"),
         "the panel must name the backends whose corpus-mode percentiles are withheld"
     );
     assert!(
@@ -3918,10 +3220,9 @@ fn a_marker_that_contradicts_its_flow_is_refused() {
 }
 
 #[test]
-fn a_category_no_backend_can_publish_still_reaches_the_axis_and_caption() {
+fn a_category_no_backend_can_publish_still_reaches_the_axis() {
     // Every backend's 64 KiB cell is setup-bound. The category must still be
-    // on the axis and every backend's caption must name it; dropping the
-    // column reads as a two-payload sweep.
+    // on the axis; dropping the column reads as a two-payload sweep.
     let rows = format!(
         "{},{},{}",
         scenario("consume_parallel", "parallel", 64, 1, 60_000.0),
@@ -3950,54 +3251,12 @@ fn a_category_no_backend_can_publish_still_reaches_the_axis_and_caption() {
         labels.iter().any(|t| t == "64 KiB"),
         "the unpublishable category left the axis"
     );
-    let caption = labels.join(" ");
-    assert!(
-        caption.contains("kafka: partial") && caption.contains("nats: partial"),
-        "every backend must account for the withheld category: {caption}"
-    );
 }
 
 #[test]
-fn a_partial_shape_only_series_keeps_its_withheld_accounting() {
-    // A non-representative series that measured two of three categories:
-    // the shape-only caveat must not swallow the reason the third is absent.
-    let run = format!(
-        r#"{{
-          "backend": "sqs", "representative": false,
-          "broker": {{ "name": "LocalStack", "version": "x", "deployment": "localstack" }},
-          "results": [{},{},{}], "failures": [], "unsupported": []
-        }}"#,
-        scenario("consume_parallel", "parallel", 64, 1, 900.0),
-        scenario("consume_parallel", "parallel", 1024, 1, 800.0),
-        scenario_with_window(
-            "consume_parallel",
-            "parallel",
-            65536,
-            1,
-            700.0,
-            "setup_bound",
-            0.4
-        )
-    );
-    let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
-    let svg = chartgen::render_to_string(&doc, Family::ThroughputVsPayload, Mode::Light)
-        .expect("chart should render");
-    let caption = texts(&svg)
-        .into_iter()
-        .map(|(_, _, _, t)| t)
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(caption.contains("sqs: shape only"), "{caption}");
-    assert!(
-        caption.contains("window under 1 s") && caption.contains("64 KiB"),
-        "the shape-only series lost its withheld cell: {caption}"
-    );
-}
-
-#[test]
-fn a_sleeping_handler_cell_is_captioned_as_measured_not_as_a_gap() {
+fn a_sleeping_handler_only_cell_leaves_the_bar_families_rendering_without_it() {
     // A handler_bound row is a real measurement that the charts refuse on
-    // purpose; "no measurement" is the wrong word for it in both bar families.
+    // purpose; a slice holding nothing else still renders, without it.
     let mut rows = vec![scenario_with_cost(
         "consume_parallel",
         "parallel",
@@ -4019,19 +3278,9 @@ fn a_sleeping_handler_cell_is_captioned_as_measured_not_as_a_gap() {
     for family in [Family::ParallelVsSequenced, Family::FrameworkOverhead] {
         let svg =
             chartgen::render_to_string(&doc, family, Mode::Light).expect("chart should render");
-        let caption = texts(&svg)
-            .into_iter()
-            .map(|(_, _, _, t)| t)
-            .collect::<Vec<_>>()
-            .join(" ");
         assert!(
-            caption.contains("simulated sleep"),
-            "{family:?}: the sleeping-handler cell must be captioned as measured but withheld: {caption}"
-        );
-        assert!(
-            !caption.contains("a gap, not a capability hole): consume_parallel")
-                && !caption.contains("inmemory / parallel: no measurement"),
-            "{family:?}: a measured cell was captioned as a gap: {caption}"
+            !texts(&svg).iter().any(|(_, _, _, c)| c == "470"),
+            "{family:?}: the simulated sleep reached the chart"
         );
     }
 }
@@ -4129,59 +3378,7 @@ fn a_flow_with_the_wrong_mode_is_refused() {
 }
 
 #[test]
-fn a_failed_bar_cell_is_captioned_as_failed_not_as_a_gap() {
-    // A cell in failures[] is an absence with a recorded cause; the bar
-    // families must not also call it a gap.
-    let failure = |flow: &str| {
-        let method = if flow == "consume_parallel" {
-            r#""method": "drain","#
-        } else {
-            ""
-        };
-        format!(
-            r#"{{ "flow": "{flow}", "payload_bytes": 64, "consumers": 1, "tier": "moderate",
-                 "handler": "zero (no-op)", {method} "error": "timeout after 60s" }}"#
-        )
-    };
-    let kafka = format!(
-        r#"{{
-          "backend": "kafka", "representative": true,
-          "results": [{}], "failures": [{},{}], "unsupported": []
-        }}"#,
-        scenario("publish_single", "parallel", 64, 1, 50_000.0),
-        failure("consume_parallel"),
-        failure("consume_fifo")
-    );
-    let inmemory = format!(
-        r#"{{
-          "backend": "inmemory", "representative": true,
-          "broker": {{ "name": "in-process", "version": "n/a", "deployment": "in-process" }},
-          "results": [{}], "failures": [{}], "unsupported": []
-        }}"#,
-        scenario("consumer_group", "parallel", 64, 1, 50_000.0),
-        failure("consume_parallel")
-    );
-    let doc = parse(&document(&format!("{inmemory},{kafka}")));
-    for family in [Family::ParallelVsSequenced, Family::FrameworkOverhead] {
-        let svg =
-            chartgen::render_to_string(&doc, family, Mode::Light).expect("chart should render");
-        let caption = texts(&svg)
-            .into_iter()
-            .map(|(_, _, _, t)| t)
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert!(caption.contains("failed"), "{family:?}: {caption}");
-        assert!(
-            !caption.contains("kafka / parallel: no measurement")
-                && !caption.contains("kafka / parallel, sequenced (fifo): no measurement")
-                && !caption.contains("capability hole): consume_parallel"),
-            "{family:?}: a failed cell was captioned as a gap: {caption}"
-        );
-    }
-}
-
-#[test]
-fn a_sleeping_handler_only_line_slice_is_not_labelled_setup_bound() {
+fn a_sleeping_handler_only_line_slice_is_left_out() {
     let row = scenario_with_cost(
         "consume_parallel",
         "parallel",
@@ -4203,16 +3400,10 @@ fn a_sleeping_handler_only_line_slice_is_not_labelled_setup_bound() {
     let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
     let svg = chartgen::render_to_string(&doc, Family::ThroughputVsConsumers, Mode::Light)
         .expect("chart should render");
-    let caption = texts(&svg)
-        .into_iter()
-        .map(|(_, _, _, t)| t)
-        .collect::<Vec<_>>()
-        .join(" ");
     assert!(
-        !caption.contains("kafka: setup-bound"),
-        "a sleeping-handler slice was labelled setup-bound: {caption}"
+        !joined_text(&svg).contains("kafka"),
+        "a sleeping-handler slice has no line, so no legend entry"
     );
-    assert!(caption.contains("simulated sleep"), "{caption}");
 }
 
 // ── Review round 4 ──────────────────────────────────────────────────────────
@@ -4246,9 +3437,9 @@ fn a_barrier_less_flow_cannot_carry_the_framework_marker() {
 }
 
 #[test]
-fn the_overhead_chart_discloses_short_windows_behind_setup_bound_flows() {
-    // The committed in-process fifo row is setup-bound *and* 0.18 s long;
-    // "coordination cost" alone hides the second reason it cannot be a rate.
+fn the_overhead_chart_opens_no_column_for_a_short_setup_bound_flow() {
+    // The committed in-process fifo row is setup-bound *and* 0.18 s long:
+    // neither makes it a rate, so it has no column.
     let mut run = inmemory_run(true);
     run = run.replace(
         &scenario("consume_fifo", "fifo", 64, 1, 4_000.0),
@@ -4265,18 +3456,9 @@ fn the_overhead_chart_discloses_short_windows_behind_setup_bound_flows() {
     let doc = parse(&document(&run));
     let svg = chartgen::render_to_string(&doc, Family::FrameworkOverhead, Mode::Light)
         .expect("chart should render");
-    let caption = texts(&svg)
-        .into_iter()
-        .map(|(_, _, _, t)| t)
-        .collect::<Vec<_>>()
-        .join(" ");
     assert!(
-        caption.contains("consume_fifo (0.180 s)"),
-        "the short fifo window must be disclosed with its length: {caption}"
-    );
-    assert!(
-        !caption.contains("no framework number published): consume_fifo"),
-        "a sub-second fifo row must not be filed under coordination cost alone: {caption}"
+        !texts(&svg).iter().any(|(_, _, _, c)| c == "consume_fifo"),
+        "a setup-bound flow opened an overhead column"
     );
 }
 
@@ -4303,29 +3485,9 @@ fn an_sqs_supervisor_row_is_charted_as_the_parallel_consume_it_spells() {
     for family in [Family::ThroughputVsConsumers, Family::ParallelVsSequenced] {
         let svg =
             chartgen::render_to_string(&doc, family, Mode::Light).expect("chart should render");
-        let caption = texts(&svg)
-            .into_iter()
-            .map(|(_, _, _, t)| t)
-            .collect::<Vec<_>>()
-            .join(" ");
         assert!(
-            caption.contains("sqs") && caption.contains("shape only"),
-            "{family:?}: the sqs supervisor rows must be charted shape-only: {caption}"
-        );
-        assert!(
-            caption.contains("measured as supervisor"),
-            "{family:?}: the alias must be captioned: {caption}"
-        );
-        assert!(
-            !caption.contains("sqs / parallel: spelled supervisor")
-                && !caption.contains("sqs: spelled supervisor"),
-            "{family:?}: a measured alias was captioned as absent: {caption}"
-        );
-        // The document's own declaration for the canonical flow is the
-        // explanation of the alias; it is carried verbatim, not dropped.
-        assert!(
-            caption.contains("measured as supervisor — spelled supervisor on this backend"),
-            "{family:?}: the declared reason for the alias was dropped: {caption}"
+            labels_shape_only(&svg, "sqs (LocalStack"),
+            "{family:?}: the sqs supervisor rows must be charted, labelled with their deployment"
         );
     }
 }
@@ -4411,156 +3573,9 @@ fn an_unknown_handler_label_is_refused() {
     }
 }
 
-#[test]
-fn a_shape_only_lower_bound_bar_still_says_lower_bound() {
-    // A non-representative fifo bar contributes shape from a setup-bound
-    // window; "shape only" does not tell the reader the shape's fifo bar is
-    // itself only a lower bound.
-    let run = format!(
-        r#"{{
-          "backend": "sqs", "representative": false,
-          "broker": {{ "name": "LocalStack", "version": "x", "deployment": "localstack" }},
-          "results": [{},{}], "failures": [],
-          "unsupported": [{{ "flow": "consume_batch", "reason": "no batch on sqs" }}]
-        }}"#,
-        scenario("consume_parallel", "parallel", 64, 1, 900.0),
-        scenario("consume_fifo", "fifo", 64, 1, 400.0)
-    );
-    let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
-    let svg = chartgen::render_to_string(&doc, Family::ParallelVsSequenced, Mode::Light)
-        .expect("chart should render");
-    let caption = texts(&svg)
-        .into_iter()
-        .map(|(_, _, _, t)| t)
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(
-        caption.contains("sqs / sequenced (fifo): lower bound")
-            || caption.contains("sqs / sequenced (fifo): lower bound (muted bar)"),
-        "the shape-only fifo bar lost its lower-bound disclosure: {caption}"
-    );
-}
-
 // ── Review round 6 ──────────────────────────────────────────────────────────
 
-#[test]
-fn a_failure_only_line_slice_is_captioned_as_failed_not_as_a_gap() {
-    // kafka's only presence in the slice is a recorded failure; the caption
-    // must say failed, and must not also call the backend a gap.
-    let run = r#"{
-          "backend": "kafka", "representative": true,
-          "results": [],
-          "failures": [{ "flow": "consume_parallel", "payload_bytes": 64, "consumers": 1,
-                         "handler": "zero (no-op)", "method": "drain",
-                         "error": "timeout after 60s" }],
-          "unsupported": []
-        }"#;
-    let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
-    let svg = chartgen::render_to_string(&doc, Family::ThroughputVsConsumers, Mode::Light)
-        .expect("chart should render");
-    let caption = texts(&svg)
-        .into_iter()
-        .map(|(_, _, _, t)| t)
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(caption.contains("kafka: failed to run"), "{caption}");
-    assert!(
-        !caption.contains("kafka: no measurement"),
-        "a failed cell was captioned as a gap: {caption}"
-    );
-    assert!(
-        texts(&svg).iter().any(|(_, _, _, t)| t == "kafka (failed)"),
-        "the legend must mark the failed backend"
-    );
-}
-
-#[test]
-fn disjoint_worker_counts_are_not_captioned_as_shared() {
-    // parallel measured only at 1 worker, fifo only at 8: there is no shared
-    // count, and the caption must say so instead of claiming one.
-    let run = format!(
-        r#"{{
-          "backend": "kafka", "representative": true,
-          "results": [{},{}], "failures": [],
-          "unsupported": [{{ "flow": "consume_batch", "reason": "n/a" }}]
-        }}"#,
-        scenario("consume_parallel", "parallel", 64, 1, 60_000.0),
-        scenario("consume_fifo", "fifo", 64, 8, 20_000.0)
-    );
-    let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
-    let svg = chartgen::render_to_string(&doc, Family::ParallelVsSequenced, Mode::Light)
-        .expect("chart should render");
-    let caption = texts(&svg)
-        .into_iter()
-        .map(|(_, _, _, t)| t)
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(
-        caption
-            .contains("kafka / sequenced (fifo): measured at 8 workers (no worker count is shared"),
-        "{caption}"
-    );
-    assert!(
-        !caption.contains("kafka / sequenced (fifo): measured at 8 workers (the least-parallel count the measured modes share)"),
-        "a disjoint count was captioned as shared: {caption}"
-    );
-}
-
 // ── Review round 7 ──────────────────────────────────────────────────────────
-
-#[test]
-fn a_handler_profile_whose_cells_all_failed_still_reaches_the_provenance() {
-    // The provenance line states which handler profiles the dataset was
-    // measured under; a profile whose every cell failed was still run.
-    let run = r#"{
-          "backend": "kafka", "representative": true,
-          "results": [],
-          "failures": [{ "flow": "consume_parallel", "payload_bytes": 64, "consumers": 1,
-                         "handler": "heavy (1-5s)", "method": "drain",
-                         "error": "timeout after 600s" }],
-          "unsupported": []
-        }"#;
-    let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
-    for (family, svg) in render_all(&doc) {
-        let caption = texts(&svg)
-            .into_iter()
-            .map(|(_, _, _, t)| t)
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert!(
-            caption.contains("heavy (1-5s)"),
-            "{family:?}: the failed cells' handler profile is missing from the provenance: {caption}"
-        );
-    }
-}
-
-#[test]
-fn an_unsupported_entry_for_a_flow_unknown_to_the_chart_is_named() {
-    // Unknown flows are tolerated as additive, but a declared entry for one
-    // must not vanish just because no column exists for it.
-    let run = format!(
-        r#"{{
-          "backend": "inmemory", "representative": true,
-          "broker": {{ "name": "in-process", "version": "n/a", "deployment": "in-process" }},
-          "results": [{}],
-          "failures": [],
-          "unsupported": [{{ "flow": "consume_streaming", "reason": "no streaming primitive yet" }}]
-        }}"#,
-        scenario("consume_parallel", "parallel", 64, 1, 50_000.0)
-    );
-    let doc = parse(&document(&run));
-    let svg = chartgen::render_to_string(&doc, Family::FrameworkOverhead, Mode::Light)
-        .expect("chart should render");
-    let caption = texts(&svg)
-        .into_iter()
-        .map(|(_, _, _, t)| t)
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(
-        caption.contains("consume_streaming") && caption.contains("no streaming primitive yet"),
-        "the unknown-flow declaration vanished: {caption}"
-    );
-}
 
 // ── Review round 8 ──────────────────────────────────────────────────────────
 
@@ -4722,46 +3737,16 @@ fn a_shape_only_bar_carries_no_value_and_no_absolute_bound() {
         !labels.iter().any(|t| t == "777" || t == "≥333"),
         "a shape-only bar was labelled with its magnitude: {labels:?}"
     );
-    let caption = labels.join(" ");
-    assert!(
-        caption.contains("sqs / sequenced (fifo): lower bound from a window")
-            && caption.contains("its height is not the bound"),
-        "{caption}"
-    );
-    assert!(
-        !caption.contains("sqs / sequenced (fifo): lower bound (muted bar)"),
-        "a shape-only bar was captioned with an absolute bound: {caption}"
-    );
 }
 
 // ── Review round 11 ─────────────────────────────────────────────────────────
 
-#[test]
-fn a_document_that_ran_no_cell_states_so_in_the_provenance() {
-    let doc = parse(&document(&declared_only_run(
-        "sqs",
-        "not measured in this document",
-    )));
-    // Only the latency panel renders without an in-process run or any data.
-    let svg = chartgen::render_to_string(&doc, Family::DispatchLatency, Mode::Light)
-        .expect("panel should render");
-    let caption = texts(&svg)
-        .into_iter()
-        .map(|(_, _, _, t)| t)
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(
-        caption.contains("handler: none — no cells were run"),
-        "an empty document must state its missing handler profile: {caption}"
-    );
-}
-
 // ── Review round 13 ─────────────────────────────────────────────────────────
 
 #[test]
-fn a_slice_with_no_publishable_point_renders_its_account_instead_of_refusing() {
+fn a_slice_with_no_publishable_point_still_renders_instead_of_refusing() {
     // A faster host can leave every 64 B cell under the window floor. That
-    // is a chart full of explanations, not a reason to refuse every family.
+    // is an empty chart, not a reason to refuse every family.
     let rows: Vec<String> = [1u32, 2, 4]
         .iter()
         .map(|c| {
@@ -4787,18 +3772,7 @@ fn a_slice_with_no_publishable_point_renders_its_account_instead_of_refusing() {
     );
     let doc = parse(&document(&run));
     let svg = chartgen::render_to_string(&doc, Family::ThroughputVsConsumers, Mode::Light)
-        .expect("a wholly withheld slice must still render its account");
-    let caption = texts(&svg)
-        .into_iter()
-        .map(|(_, _, _, t)| t)
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(
-        caption.contains("inmemory: measured, but no drain rate")
-            && caption.contains("window under 1 s")
-            && caption.contains("consumers 1, 2, 4"),
-        "{caption}"
-    );
+        .expect("a wholly withheld slice must still render");
     assert!(!svg.contains("500000") && !svg.contains("500k"));
 }
 
@@ -5692,16 +4666,14 @@ fn the_latency_family_publishes_bars_off_a_sustained_rung_only() {
     let svg = chartgen::render_to_string(&doc, Family::DispatchLatency, Mode::Light)
         .expect("chart should render");
     assert!(
-        svg.contains("kafka at 25k msg/s, 1 consumer"),
-        "the caption names the rung the bars come from: {svg}"
-    );
-    assert!(
         !svg.contains("900"),
         "the unsustained rung's backlog residency is not a bar"
     );
+    let labels: Vec<String> = texts(&svg).into_iter().map(|(_, _, _, t)| t).collect();
+    assert!(labels.iter().any(|t| t == "kafka"), "{labels:?}");
     assert!(
-        svg.contains("no bar for inmemory") && svg.contains("corpus-mode"),
-        "a backend with only corpus rows is accounted for"
+        !labels.iter().any(|t| t == "inmemory"),
+        "a backend with only corpus rows has no group: {labels:?}"
     );
     let (full_size, total) = full_size_rects(&svg);
     assert!(total > full_size, "bars must actually be drawn");
@@ -5817,27 +4789,6 @@ fn a_drain_document_publishes_drain_rows_and_withholds_rungs() {
         !svg.contains("100k"),
         "the sustained rung must not supply a point in a drain document"
     );
-    // The caption wraps at NOTE_WRAP, so the rule is asserted against the
-    // text nodes joined rather than the raw SVG: where the line happens to
-    // break is not part of the claim.
-    let caption = joined_text(&svg);
-    assert!(
-        caption.contains("drain (inmemory, kafka)")
-            && caption.contains("no producer ran in the window"),
-        "the caption must state the drain rule: {caption}"
-    );
-    assert!(
-        svg.contains("consume_parallel point"),
-        "the caption names the series the rule covers: {svg}"
-    );
-    assert!(
-        !svg.contains("offered-load ladder"),
-        "the ladder rule is not the one this chart publishes"
-    );
-    assert!(
-        svg.contains("offered-load rungs only") && svg.contains("consumers 2"),
-        "the rung-only cell is withheld by name: {svg}"
-    );
 }
 
 #[test]
@@ -5867,144 +4818,27 @@ fn a_failed_drain_is_not_masked_by_its_sustained_rung() {
         !svg.contains("25k"),
         "the sustained rung must not stand in for the failed drain"
     );
-    assert!(
-        svg.contains("a failed drain"),
-        "the cell is captioned as a failed drain: {svg}"
-    );
-}
-
-#[test]
-fn the_drain_caption_covers_the_consume_bars_and_leaves_the_fifo_bar_its_own() {
-    // Parallel vs sequenced puts a FIFO bar beside the consume bars. FIFO
-    // has one method and keeps its lower-bound label; the drain caption names
-    // the consume series it covers and nothing else.
-    let run = kafka_ladder_run(&[
-        drain_scenario("consume_parallel", 64, 1, 60_000.0, 10.0, 12),
-        scenario("consume_fifo", "fifo", 64, 1, 4_000.0),
-    ]);
-    let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
-    let svg = chartgen::render_to_string(&doc, Family::ParallelVsSequenced, Mode::Light)
-        .expect("chart should render");
-    assert!(svg.contains("drain (inmemory, kafka)"), "{svg}");
-    assert!(svg.contains("consume_parallel point"), "{svg}");
-    assert!(
-        !svg.contains("consume_fifo point"),
-        "the FIFO bar is not a drain and must not be described as one: {svg}"
-    );
-    assert!(
-        svg.contains("kafka saw 12 redeliveries"),
-        "redeliveries are disclosed: {svg}"
-    );
 }
 
 /// Every text node of a chart in reading order. A caption sentence wraps
 /// across nodes at [`chartgen::NOTE_WRAP`], so a phrase is asserted against
 /// this rather than the raw SVG, which would make the assertion a claim
 /// about where the line happened to break.
+/// Whether a chart names a series by `label_prefix` and says it is drawn
+/// as a shape only — in the line legend's own label, or in a bar chart's
+/// trailing legend entry.
+fn labels_shape_only(svg: &str, label_prefix: &str) -> bool {
+    let labels: Vec<String> = texts(svg).into_iter().map(|(_, _, _, t)| t).collect();
+    labels.iter().any(|t| t.starts_with(label_prefix))
+        && labels.iter().any(|t| t.contains("shape only"))
+}
+
 fn joined_text(svg: &str) -> String {
     texts(svg)
         .into_iter()
         .map(|(_, _, _, t)| t)
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-/// Consumer-axis drain rows for the second backend, all at one rate so the
-/// run has a single corpus: `rate` picks whether it matches the in-process
-/// run's cell on that axis (10k msg/s over the fixture's 2 s window) or
-/// deviates from it.
-fn consumer_axis_drains(rate: f64) -> Vec<String> {
-    [1u32, 2, 4]
-        .into_iter()
-        .map(|consumers| drain_scenario("consume_parallel", 64, consumers, rate, 2.0, 0))
-        .collect()
-}
-
-#[test]
-fn one_shared_corpus_is_stated_once_and_never_attributed() {
-    // Both backends drained the same corpus — what every published chart
-    // renders today, since one matrix pins one corpus. The caption names it
-    // once; per-backend attribution here would be noise.
-    let run = kafka_ladder_run(&consumer_axis_drains(10_000.0));
-    let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
-    let svg = chartgen::render_to_string(&doc, Family::ThroughputVsConsumers, Mode::Light)
-        .expect("chart should render");
-    let caption = joined_text(&svg);
-    assert!(
-        caption.contains("a corpus of 22k messages"),
-        "a shared corpus is stated in the drain sentence: {caption}"
-    );
-    assert!(
-        !caption.contains("corpus differs by backend"),
-        "backends that agree are not attributed: {caption}"
-    );
-}
-
-#[test]
-fn a_backend_that_drained_a_smaller_corpus_is_named_in_the_caption() {
-    // The deviation this exists for: a backend too slow to drain the pinned
-    // corpus in a sane wall clock runs a smaller one. A bare set
-    // ("22k / 2.2k") names both sizes and attributes neither, so the reader
-    // cannot tell which series had the shorter window — which is the whole
-    // difference between a documented deviation and a footnote nobody can
-    // apply.
-    let run = kafka_ladder_run(&consumer_axis_drains(1_000.0));
-    let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
-    let svg = chartgen::render_to_string(&doc, Family::ThroughputVsConsumers, Mode::Light)
-        .expect("chart should render");
-    let caption = joined_text(&svg);
-    assert!(
-        caption.contains("corpus differs by backend: inmemory 22k; kafka 2.2k"),
-        "each backend's corpus is named: {caption}"
-    );
-    assert!(
-        !caption.contains("a corpus of"),
-        "the flat sentence must not claim one corpus the backends did not share: {caption}"
-    );
-    assert!(
-        caption.contains("no producer ran in the window"),
-        "the drain rule itself still stands: {caption}"
-    );
-}
-
-#[test]
-fn backends_sharing_a_corpus_are_grouped_into_one_caption_entry() {
-    // The shape the six-backend rerun actually produces: one matrix pins a
-    // corpus for everyone and a single backend deviates because it is too
-    // slow to drain the pinned one in a sane wall clock. An entry per backend
-    // would restate the pinned size once per backend to say one thing, and
-    // the parallel-vs-sequenced slice this note shares a caption block with
-    // sits one line under its budget at six backends.
-    let shared = ["kafka", "nats", "rabbitmq", "redis"].map(|backend| {
-        format!(
-            r#"{{ "backend": "{backend}", "representative": true,
-                  "results": [{}], "failures": [], "unsupported": [] }}"#,
-            consumer_axis_drains(10_000.0).join(",")
-        )
-    });
-    let deviating = format!(
-        r#"{{ "backend": "sqs", "representative": true,
-              "results": [{}], "failures": [], "unsupported": [] }}"#,
-        consumer_axis_drains(1_000.0).join(",")
-    );
-    let runs = format!("{},{},{}", inmemory_run(true), shared.join(","), deviating);
-    let doc = parse(&document(&runs));
-    let svg = chartgen::render_to_string(&doc, Family::ThroughputVsConsumers, Mode::Light)
-        .expect("chart should render");
-    let caption = joined_text(&svg);
-    assert!(
-        caption.contains(
-            "corpus differs by backend: inmemory, kafka, nats, rabbitmq, redis 22k; sqs 2.2k"
-        ),
-        "backends on one corpus share an entry, the deviation keeps its own: {caption}"
-    );
-    // The point of grouping is the line it buys back, so the sizes must be
-    // stated once each rather than once per backend.
-    assert_eq!(
-        caption.matches("22k").count(),
-        1,
-        "the shared corpus is stated once, not once per backend: {caption}"
-    );
 }
 
 #[test]
@@ -6047,11 +4881,9 @@ fn a_drain_account_the_numbers_refute_is_rejected() {
 }
 
 #[test]
-fn the_overhead_chart_names_a_failed_drain_and_a_rung_only_flow_for_what_they_are() {
+fn the_overhead_chart_opens_no_column_for_a_failed_drain_or_a_rung_only_flow() {
     // Both cells have rung rows; neither has a chartable row. The first's
-    // drain failed, the second never ran one. Neither is a sleeping-handler
-    // cell, whatever a zero-handler rung row might look like to the generic
-    // arm.
+    // drain failed, the second never ran one.
     let rung = |flow: &str| load_scenario(flow, 64, 1, 25_000, 24_950.0, 249_500, 24_950.0, 0.3);
     let batch_rung = load_scenario(
         "consume_batch",
@@ -6085,23 +4917,14 @@ fn the_overhead_chart_names_a_failed_drain_and_a_rung_only_flow_for_what_they_ar
     let doc = parse(&document(&run));
     let svg = chartgen::render_to_string(&doc, Family::FrameworkOverhead, Mode::Light)
         .expect("chart should render");
-    let caption = texts(&svg)
-        .into_iter()
-        .map(|(_, _, _, t)| t)
-        .collect::<Vec<_>>()
-        .join(" ");
+    let labels: Vec<String> = texts(&svg).into_iter().map(|(_, _, _, t)| t).collect();
     assert!(
-        caption.contains("failed to run") && caption.contains("consume_parallel"),
-        "the failed drain is a failed cell: {caption}"
+        !labels
+            .iter()
+            .any(|t| t == "consume_parallel" || t == "consume_batch"),
+        "a cell with no chartable row opened a column: {labels:?}"
     );
-    assert!(
-        caption.contains("offered-load rungs only") && caption.contains("consume_batch"),
-        "the rung-only cell is named as such: {caption}"
-    );
-    assert!(
-        !caption.contains("sleeping-handler"),
-        "a zero-handler rung is not a sleeping-handler row: {caption}"
-    );
+    assert!(labels.iter().any(|t| t == "publish_single"), "{labels:?}");
 }
 
 #[test]
@@ -6218,7 +5041,7 @@ fn a_method_that_disagrees_with_its_account_is_rejected() {
 #[test]
 fn a_cell_with_rungs_only_is_withheld_and_never_plotted() {
     // Sustained or producer-bound, a rung's window contains the harness's own
-    // producer, so it never supplies an absolute point; the cell says so.
+    // producer, so it never supplies an absolute point.
     let run = kafka_ladder_run(&[
         load_scenario(
             "consume_parallel",
@@ -6247,343 +5070,6 @@ fn a_cell_with_rungs_only_is_withheld_and_never_plotted() {
     assert!(
         !svg.contains("25k") && !svg.contains("40k"),
         "a rung is never a point: {svg}"
-    );
-    assert!(
-        svg.contains("offered-load rungs only") && svg.contains("consumers 1"),
-        "the cell is withheld by name: {svg}"
-    );
-    assert!(!svg.contains("offered-load ladder"), "{svg}");
-}
-
-// ── Caption line budget: notes that must not wrap ───────────────────────────
-
-#[test]
-fn the_shape_only_fifo_lower_bound_note_fits_one_caption_line() {
-    // `parallel-vs-sequenced` is the family with the least caption headroom,
-    // and on a six-backend document its 64 KiB slice ran at 20 of a 21-line
-    // budget — one redelivery anywhere in the slice adds `drain_notes`'
-    // "redeliveries counted once" line and takes it to 21/21, after which any
-    // further note makes `frame()` refuse and write *no* charts at all.
-    //
-    // This note and its representative twin state one concept in two entries
-    // because a shape-only bar's height is normalised, so it cannot carry the
-    // "at least the bar shown" bound. They stay separate on purpose — see
-    // `a_shape_only_bar_carries_no_value_and_no_absolute_bound`, which guards
-    // sqs against the absolute claim — so the line is bought by wording, not
-    // by merging them and walking the bound back in a trailing clause.
-    let run = format!(
-        r#"{{
-          "backend": "sqs", "representative": false,
-          "broker": {{ "name": "LocalStack", "version": "x", "deployment": "localstack" }},
-          "results": [{},{}], "failures": [],
-          "unsupported": [{{ "flow": "consume_batch", "reason": "no batch on sqs" }}]
-        }}"#,
-        scenario("consume_parallel", "parallel", 64, 1, 900.0),
-        scenario("consume_fifo", "fifo", 64, 1, 400.0)
-    );
-    let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
-    let svg = chartgen::render_to_string(&doc, Family::ParallelVsSequenced, Mode::Light)
-        .expect("chart should render");
-
-    assert!(
-        svg.contains(
-            "sqs / sequenced (fifo): lower bound from a window mixing setup and drain; \
-             shape only, so its height is not the bound"
-        ),
-        "the shape-only lower-bound note must stay on one caption line: {svg}"
-    );
-}
-
-#[test]
-fn the_short_window_note_fits_one_caption_line() {
-    // Same budget, same family. A backend whose every window in the slice is
-    // under the publishable floor is captioned rather than dropped, and that
-    // caption sits in the block that has the least room to spare.
-    let run = format!(
-        r#"{{
-          "backend": "kafka", "representative": true,
-          "results": [{},{},{}], "failures": [], "unsupported": []
-        }}"#,
-        scenario_with_window(
-            "consume_parallel",
-            "parallel",
-            64,
-            1,
-            9_000.0,
-            "setup_bound",
-            0.4
-        ),
-        scenario_with_window("consume_batch", "batch", 64, 1, 9_500.0, "setup_bound", 0.4),
-        scenario("consume_fifo", "fifo", 64, 1, 4_000.0)
-    );
-    let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
-    let svg = chartgen::render_to_string(&doc, Family::ParallelVsSequenced, Mode::Light)
-        .expect("chart should render");
-
-    assert!(
-        svg.contains(
-            "measured, but every window under 1 s — too short to publish as a rate, \
-             even a lower bound"
-        ),
-        "the short-window note must stay on one caption line: {svg}"
-    );
-}
-
-// ── Caption line budget: the headroom itself ────────────────────────────────
-
-/// The x every caption line is drawn at (`GUTTER`) and the ceiling that
-/// separates the caption's font size from the title's and the subtitle's.
-///
-/// A hand-synced copy like [`Y_TICK_BAND_X`]: chartgen draws the caption at
-/// `GUTTER` in `FOOT_PX` and scales a declared px by 1/1.24 on the way into
-/// the SVG, so the caption lands at ~12.1 px against the subtitle's ~14.5 and
-/// the title's ~21. The title and subtitle share the gutter x, so the size is
-/// what separates them; no other text in the frame is drawn at this x.
-const CAPTION_X: f64 = 24.0;
-const CAPTION_PX_CEILING: f64 = 13.0;
-
-/// The number of lines `frame()` drew into the caption block.
-fn caption_lines(svg: &str) -> usize {
-    texts(svg)
-        .into_iter()
-        .filter(|(x, _, size, _)| *x == CAPTION_X && *size < CAPTION_PX_CEILING)
-        .count()
-}
-
-/// The canvas height `frame()` settled on, as the SVG root declares it.
-///
-/// Since `52e27b1` a caption up to [`chartgen::MAX_CAPTION_GROWTH_LINES`] over
-/// budget is not refused — the canvas grows by exactly the lines it needs. So
-/// a render returning `Ok` no longer says the caption fit the budget, and this
-/// is what distinguishes the two: a height past `HEIGHT` means the budget was
-/// already gone and the growth allowance paid for it.
-fn canvas_height(svg: &str) -> f64 {
-    let root = svg.split('>').next().unwrap_or_default();
-    svg_attr(root, "height")
-        .and_then(|v| v.parse().ok())
-        .expect("the svg root declares its height")
-}
-
-/// One row of the `parallel-vs-sequenced` 64 KiB slice.
-///
-/// Method-measured flows get a drain account deriving exactly `throughput`
-/// (`duplicates` redeliveries folded in); the barrier-less `consume_fifo`
-/// carries no method, as the harness emits it.
-#[allow(clippy::too_many_arguments)]
-fn slice_row(
-    flow: &str,
-    mode: &str,
-    throughput: f64,
-    duration_secs: f64,
-    duplicates: u64,
-    batch: Option<(u64, u64)>,
-    cost: &str,
-) -> String {
-    let batch_knobs = match batch {
-        Some((size, age)) => format!(r#""max_batch_size": {size}, "max_batch_age_ms": {age},"#),
-        None => String::new(),
-    };
-    let (messages, method_and_drain, duration_secs, setup_secs) = if METHOD_FLOWS.contains(&flow) {
-        let (corpus, account, secs) = drain_account_json(throughput, duration_secs, duplicates);
-        (corpus, account, secs, "0.4")
-    } else {
-        (5000, String::new(), duration_secs, "null")
-    };
-    format!(
-        r#"{{
-          "flow": "{flow}", "mode": "{mode}", "payload_bytes": 65536,
-          "tier": "moderate", "messages": {messages}, "consumers": 1,
-          "handler": "zero (no-op)", "handler_cost": "{cost}", "setup_secs": {setup_secs},
-          {batch_knobs}
-          {method_and_drain}
-          "throughput_msg_per_sec": {throughput},
-          "dispatch_p50_ms": 1.5, "dispatch_p95_ms": 4.0, "dispatch_p99_ms": 9.0,
-          "e2e_p50_ms": 1.5, "e2e_p95_ms": 4.0, "e2e_p99_ms": 9.0,
-          "scaling_efficiency": 1.0, "peak_rss_mb": 1.0, "cpu_pct": 100.0,
-          "duration_secs": {duration_secs:?}
-        }}"#
-    )
-}
-
-/// The six-backend shape CAF-889's rerun produces, at the payload the
-/// `parallel-vs-sequenced` family's tightest slice reads.
-///
-/// Every caption entry that slice carries in the real document is present:
-/// the grouped fifo lower bound and sqs's shape-only variant of it, the mode
-/// note, in-memory's unpublishable window, its declared batch hole, the two
-/// batch-knob groups (sqs clamps to `ReceiveMessage`'s 10), the drain rule,
-/// the per-backend corpus deviation, the supervisor alias, a recorded
-/// failure and the three provenance lines.
-///
-/// `duplicates` redeliveries on one backend add `drain_notes`' "redeliveries
-/// counted once" line — the ordinary outcome (RabbitMQ redelivering on an
-/// unacked channel, SQS re-driving past a visibility timeout) that this
-/// slice had no room for before `df0d954`.
-///
-/// `extra_note_rows` rows carry a flow this chart does not know. Such a row
-/// contributes no bar, no series and no legend row — it moves the caption's
-/// height and nothing else the budget is computed from — so it is how this
-/// test adds "two further notes" without perturbing the layout it is
-/// measuring.
-fn six_backend_slice(duplicates: u64, extra_note_rows: usize) -> String {
-    let mut runs = vec![format!(
-        r#"{{ "backend": "inmemory",
-              "broker": {{ "name": "in-process", "version": "n/a", "deployment": "in-process" }},
-              "representative": true, "results": [{},{}], "failures": [],
-              "unsupported": [{{ "flow": "consume_batch", "reason": "run_batch is Kafka-only" }}] }}"#,
-        slice_row(
-            "consume_parallel",
-            "parallel",
-            9_000.0,
-            0.4,
-            0,
-            None,
-            "setup_bound"
-        ),
-        slice_row("consume_fifo", "fifo", 4_000.0, 2.0, 0, None, "setup_bound"),
-    )];
-    for (i, backend) in ["kafka", "nats", "rabbitmq", "redis"].iter().enumerate() {
-        // One backend records the redeliveries; the drain note names it.
-        let duplicates = if i == 0 { duplicates } else { 0 };
-        runs.push(format!(
-            r#"{{ "backend": "{backend}", "representative": true,
-                  "results": [{},{},{}], "failures": [], "unsupported": [] }}"#,
-            slice_row(
-                "consume_parallel",
-                "parallel",
-                9_000.0,
-                2.0,
-                duplicates,
-                None,
-                "framework"
-            ),
-            slice_row(
-                "consume_batch",
-                "batch",
-                9_500.0,
-                2.0,
-                0,
-                Some((500, 200)),
-                "framework"
-            ),
-            slice_row("consume_fifo", "fifo", 4_000.0, 2.0, 0, None, "setup_bound"),
-        ));
-    }
-    let mut sqs_rows = vec![
-        slice_row("supervisor", "parallel", 900.0, 2.0, 0, None, "framework"),
-        slice_row(
-            "consume_batch",
-            "batch",
-            950.0,
-            2.0,
-            0,
-            Some((10, 200)),
-            "framework",
-        ),
-        slice_row("consume_fifo", "fifo", 400.0, 2.0, 0, None, "setup_bound"),
-    ];
-    for k in 0..extra_note_rows {
-        // Long enough that the note naming it wraps: one such row is the two
-        // further caption lines the acceptance criterion asks for, and the
-        // test asserts that growth rather than trusting this length.
-        let flow = format!("unknown_flow_{k}_{}", "x".repeat(96));
-        sqs_rows.push(slice_row(
-            &flow,
-            "parallel",
-            100.0,
-            2.0,
-            0,
-            None,
-            "setup_bound",
-        ));
-    }
-    runs.push(format!(
-        r#"{{ "backend": "sqs", "representative": false,
-              "broker": {{ "name": "LocalStack", "version": "x", "deployment": "localstack" }},
-              "results": [{}],
-              "failures": [{{ "flow": "consume_parallel", "mode": "parallel",
-                              "payload_bytes": 65536, "tier": "moderate", "messages": 1000,
-                              "consumers": 1, "handler": "zero (no-op)", "method": "drain",
-                              "error": "timeout after 60s" }}],
-              "unsupported": [] }}"#,
-        sqs_rows.join(",")
-    ));
-    document(&runs.join(","))
-}
-
-/// Renders the tightest slice, turning a refusal into a failure that names
-/// the arithmetic — `frame()`'s message carries both the lines used and the
-/// budget, which is the whole diagnosis.
-fn render_tightest_slice(doc: &Document) -> String {
-    let chart = chartgen::Chart {
-        family: Family::ParallelVsSequenced,
-        payload: 65536,
-    };
-    chartgen::render_chart_to_string(doc, chart, Mode::Light)
-        .unwrap_or_else(|e| panic!("the tightest slice must render: {e}"))
-}
-
-#[test]
-fn the_tightest_slice_keeps_two_caption_lines_spare_at_six_backends() {
-    // The budget itself, not a wording. `0e5f930`'s refusal arrives at the
-    // chart step — hours after the measurement run that caused it, at the end
-    // of a six-backend evening, with nothing published — so the margin has to
-    // be asserted while it still exists rather than discovered by a run that
-    // writes no charts.
-    //
-    // Asserting the margin rather than a sentence is deliberate: the two
-    // notes `df0d954` reworded onto one line each are guarded above by their
-    // text, which fails when someone rewords them. This fails when the budget
-    // is next *approached*, whatever spends it — a seventh backend, a new
-    // note, a wider corpus deviation — which is the failure the wording tests
-    // cannot see coming.
-    let doc = parse(&six_backend_slice(12, 0));
-    let svg = render_tightest_slice(&doc);
-    let used = caption_lines(&svg);
-
-    // The slice must fit the budget on the base canvas. `52e27b1` landed the
-    // growth allowance between this test's branch point and its merge, which
-    // silently dissolved the property the test was written to hold: with a
-    // caption up to `MAX_CAPTION_GROWTH_LINES` over budget absorbed by a
-    // taller canvas, "it still rendered" became true whether the headroom
-    // existed or not. Spending the allowance is the budget being gone, not
-    // headroom, so the height is asserted rather than the `Ok`.
-    assert_eq!(
-        canvas_height(&svg),
-        f64::from(chartgen::HEIGHT),
-        "the tightest slice must seat its caption within the budget, not by growing the canvas"
-    );
-
-    // The fixture is the tight case, not the comfortable one: a document
-    // whose backends all drained cleanly is a line shorter and would prove
-    // less than it appears to.
-    assert!(
-        joined_text(&svg).contains("redeliveries counted once"),
-        "the fixture must be the redelivery case this margin is measured against: {svg}"
-    );
-
-    // Two further notes still render. `render_tightest_slice` panics with
-    // `frame()`'s own "(N lines) … budget is B lines" if they do not.
-    let padded = parse(&six_backend_slice(12, 1));
-    let padded_svg = render_tightest_slice(&padded);
-
-    // The two lines of headroom the criterion asks for: the further notes seat
-    // inside the budget too, on the same base canvas. This is the assertion
-    // that fails when the budget is next approached — whatever spends it — and
-    // it fails while the margin still exists, which is the whole point of
-    // asserting the margin rather than a sentence.
-    assert_eq!(
-        canvas_height(&padded_svg),
-        f64::from(chartgen::HEIGHT),
-        "two further caption lines must fit the budget, leaving the growth allowance unspent"
-    );
-
-    // Without this the test would pass vacuously if the padding ever stopped
-    // adding lines — it would prove the same document renders twice.
-    assert_eq!(
-        caption_lines(&padded_svg),
-        used + 2,
-        "the padding must add exactly two caption lines for this to prove two lines of headroom"
     );
 }
 
@@ -6617,43 +5103,23 @@ fn nats_core_ladder_run() -> String {
 }
 
 #[test]
-fn a_drainless_backends_ladder_cells_are_captioned_as_by_design() {
+fn a_drainless_backend_is_left_out_of_the_drain_charts() {
+    // No drain runs on a drainless backend by design, so it has no line and
+    // no bar on the throughput charts; the docs page says why.
     let doc = parse(&document(&format!(
         "{},{}",
         inmemory_run(true),
         nats_core_ladder_run()
     )));
-    let svg = chartgen::render_to_string(&doc, Family::ThroughputVsConsumers, Mode::Light)
-        .expect("chart should render");
-    assert!(!svg.contains("25k"), "a rung is never a point: {svg}");
-    assert!(
-        svg.contains("nats-core (no drain)"),
-        "the legend names why there is no line: {svg}"
-    );
-    assert!(
-        svg.contains("by design") && svg.contains("dispatch-latency chart"),
-        "the caption says the missing drain is the design: {svg}"
-    );
-    assert!(
-        !svg.contains("no drain row)"),
-        "the generic rungs-only wording reads as a lost drain: {svg}"
-    );
-}
-
-#[test]
-fn a_drainless_backends_parallel_bar_is_captioned_not_called_a_gap() {
-    let doc = parse(&document(&format!(
-        "{},{}",
-        inmemory_run(true),
-        nats_core_ladder_run()
-    )));
-    let svg = chartgen::render_to_string(&doc, Family::ParallelVsSequenced, Mode::Light)
-        .expect("chart should render");
-    assert!(svg.contains("by design"), "{svg}");
-    assert!(
-        svg.contains("sequenced consumption is not supported on NatsCore"),
-        "the fifo hole keeps its declared reason: {svg}"
-    );
+    for family in [Family::ThroughputVsConsumers, Family::ParallelVsSequenced] {
+        let svg =
+            chartgen::render_to_string(&doc, family, Mode::Light).expect("chart should render");
+        assert!(!svg.contains("25k"), "{family:?}: a rung is never a point");
+        assert!(
+            !joined_text(&svg).contains("nats-core"),
+            "{family:?}: a backend with no drain reached the chart"
+        );
+    }
 }
 
 #[test]
@@ -6666,29 +5132,90 @@ fn a_drainless_backends_sustained_rung_is_a_latency_bar() {
     let svg = chartgen::render_to_string(&doc, Family::DispatchLatency, Mode::Light)
         .expect("chart should render");
     assert!(
-        svg.contains("nats-core at 25k msg/s, 1 consumer"),
-        "the rung the bars come from is named: {svg}"
+        texts(&svg).iter().any(|(_, _, _, t)| t == "nats-core"),
+        "the drainless backend's sustained rung is a bar group"
     );
 }
 
+// ── The caveats the charts no longer carry live on the docs page ────────────
+
+/// The committed results document and the performance page that embeds the
+/// charts rendered from it.
+fn committed_doc_and_page() -> (Document, String) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let doc = chartgen::load(&root.join("benches/results/bench-results.json"))
+        .expect("the committed results document should load");
+    let page = std::fs::read_to_string(root.join("docs/pages/ops/performance.mdx"))
+        .expect("the performance page should read");
+    (doc, page)
+}
+
 #[test]
-fn a_draining_backends_rungs_only_cell_keeps_the_generic_caption() {
-    // The by-design wording is the drainless backends' alone: anywhere else
-    // a cell with rungs and no drain row lost its drain.
-    let run = kafka_ladder_run(&[load_scenario(
-        "consume_parallel",
-        64,
-        1,
-        25_000,
-        24_950.0,
-        249_500,
-        24_950.0,
-        0.3,
-    )]);
-    let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
-    let svg = chartgen::render_to_string(&doc, Family::ThroughputVsConsumers, Mode::Light)
-        .expect("chart should render");
-    assert!(svg.contains("no drain row)"), "{svg}");
-    assert!(!svg.contains("by design"), "{svg}");
-    assert!(svg.contains("kafka (withheld)"), "{svg}");
+fn the_docs_page_names_every_caveat_the_committed_charts_leave_out() {
+    // A chart carries a title, a subtitle, its axes and legend, and one
+    // provenance line. Every other fact a reader needs to read it lives on
+    // the page beside it, so each deviation the document carries must be
+    // named there.
+    let (doc, page) = committed_doc_and_page();
+    let lower = page.to_lowercase();
+    for run in &doc.runs {
+        let backend = run.backend.as_str();
+        if !run.representative {
+            assert!(
+                lower.contains(&format!("{backend} (localstack, shape only)"))
+                    && lower.contains(&format!("{backend}: shape only")),
+                "the page must say {backend} is drawn as a shape only, and on what"
+            );
+        }
+        if chartgen::DRAINLESS_BACKENDS.contains(&backend) {
+            assert!(
+                page.contains(&format!("`{backend}`")) && lower.contains("no drain"),
+                "the page must say why {backend} has no line on the drain charts"
+            );
+        }
+        for failure in &run.failures {
+            assert!(
+                page.contains(&format!("`{}`", failure.flow)),
+                "the page must name {backend}'s failed `{}` cell",
+                failure.flow
+            );
+        }
+        for row in &run.withheld {
+            assert!(
+                lower.contains(backend) && page.contains(&format!("`{}`", row.flow)),
+                "the page must name {backend}'s withheld `{}` cell",
+                row.flow
+            );
+        }
+        for row in &run.results {
+            if let Some((alias, target)) = chartgen::ALIASED_FLOWS
+                .iter()
+                .find(|(alias, _)| *alias == row.flow)
+            {
+                assert!(
+                    page.contains(&format!("`{alias}`")) && page.contains(&format!("`{target}`")),
+                    "the page must say {backend} measures `{target}` as `{alias}`"
+                );
+            }
+            assert!(
+                page.contains(&row.handler),
+                "the page must name the `{}` handler profile",
+                row.handler
+            );
+        }
+    }
+    for needle in [
+        "n/s",
+        "≥",
+        "under 1 s",
+        "least-parallel",
+        "max_batch_size",
+        "no producer",
+    ] {
+        assert!(page.contains(needle), "the page lost its `{needle}` caveat");
+    }
+    assert!(
+        page.contains(&doc.rust_version),
+        "the page must state the toolchain the charts no longer print"
+    );
 }
