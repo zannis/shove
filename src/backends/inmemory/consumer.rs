@@ -534,6 +534,9 @@ async fn drain_pending(
     survivors: &mut Vec<(Envelope, metrics::FailReason)>,
     redeliveries: &TaskTracker,
 ) {
+    // Released once for the whole run: a per-message decrement is a write to
+    // a line every consumer of the queue shares.
+    let mut released: u64 = 0;
     while let Some((env, (outcome, pre_handler_reason))) = pending.remove(next_route) {
         match route_outcome(
             broker,
@@ -551,11 +554,12 @@ async fn drain_pending(
         .await
         {
             Some(survivor) => survivors.push(survivor),
-            None => {
-                queue.in_flight.fetch_sub(1, Ordering::Release);
-            }
+            None => released = released.saturating_add(1),
         }
-        *next_route += 1;
+        *next_route = next_route.wrapping_add(1);
+    }
+    if released > 0 {
+        queue.in_flight.fetch_sub(released, Ordering::Release);
     }
 }
 
