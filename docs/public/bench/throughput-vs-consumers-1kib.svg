@@ -33,7 +33,6 @@ messages / second — log scale
 <polyline fill="none" opacity="1" stroke="#1BAF7A" stroke-width="2" points="162,379 370,365 578,354 786,346 "/>
 <polyline fill="none" opacity="1" stroke="#EDA100" stroke-width="2" points="162,510 370,513 578,492 786,471 "/>
 <polyline fill="none" opacity="1" stroke="#E87BA4" stroke-width="2" points="162,303 370,266 578,242 786,232 "/>
-<polyline fill="none" opacity="1" stroke="#008300" stroke-width="1" points="162,393 370,377 578,357 786,366 "/>
 <circle cx="162" cy="232" r="6" opacity="1" fill="#FCFCFB" stroke="none" stroke-width="0"/>
 <circle cx="162" cy="232" r="4" opacity="1" fill="#2A78D6" stroke="none" stroke-width="0"/>
 <circle cx="370" cy="196" r="6" opacity="1" fill="#FCFCFB" stroke="none" stroke-width="0"/>
@@ -66,10 +65,6 @@ messages / second — log scale
 <circle cx="578" cy="242" r="4" opacity="1" fill="#E87BA4" stroke="none" stroke-width="0"/>
 <circle cx="786" cy="232" r="6" opacity="1" fill="#FCFCFB" stroke="none" stroke-width="0"/>
 <circle cx="786" cy="232" r="4" opacity="1" fill="#E87BA4" stroke="none" stroke-width="0"/>
-<circle cx="162" cy="393" r="3" opacity="1" fill="#008300" stroke="none" stroke-width="0"/>
-<circle cx="370" cy="377" r="3" opacity="1" fill="#008300" stroke="none" stroke-width="0"/>
-<circle cx="578" cy="357" r="3" opacity="1" fill="#008300" stroke="none" stroke-width="0"/>
-<circle cx="786" cy="366" r="3" opacity="1" fill="#008300" stroke="none" stroke-width="0"/>
 <polyline fill="none" opacity="1" stroke="#898781" stroke-width="1" points="792,106 867,106 "/>
 <text x="870" y="106" dy="0.5ex" text-anchor="start" font-family="sans-serif" font-size="12.096774193548388" opacity="1" fill="#52514E">
 inmemory
@@ -81,10 +76,6 @@ redis
 <polyline fill="none" opacity="1" stroke="#898781" stroke-width="1" points="792,346 867,346 "/>
 <text x="870" y="346" dy="0.5ex" text-anchor="start" font-family="sans-serif" font-size="12.096774193548388" opacity="1" fill="#52514E">
 nats
-</text>
-<polyline fill="none" opacity="1" stroke="#898781" stroke-width="1" points="792,366 867,366 "/>
-<text x="870" y="366" dy="0.5ex" text-anchor="start" font-family="sans-serif" font-size="12.096774193548388" opacity="1" fill="#52514E">
-sqs
 </text>
 <polyline fill="none" opacity="1" stroke="#898781" stroke-width="1" points="792,471 867,471 "/>
 <text x="870" y="471" dy="0.5ex" text-anchor="start" font-family="sans-serif" font-size="12.096774193548388" opacity="1" fill="#52514E">
@@ -120,9 +111,5 @@ rabbitmq
 <rect x="406" y="77" width="14" height="8" opacity="1" fill="#E87BA4" stroke="none"/>
 <text x="426" y="74" dy="0.76em" text-anchor="start" font-family="sans-serif" font-size="14.516129032258064" opacity="1" fill="#52514E">
 redis
-</text>
-<rect x="495" y="77" width="14" height="8" opacity="1" fill="#008300" stroke="none"/>
-<text x="515" y="74" dy="0.76em" text-anchor="start" font-family="sans-serif" font-size="14.516129032258064" opacity="1" fill="#52514E">
-sqs (LocalStack, shape only)
 </text>
 </svg>

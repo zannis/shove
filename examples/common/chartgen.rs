@@ -500,8 +500,6 @@ pub struct Hardware {
 #[derive(Debug, Clone, Deserialize)]
 pub struct BackendRun {
     pub backend: String,
-    #[serde(default)]
-    pub broker: Option<Broker>,
     pub representative: bool,
     #[serde(default)]
     pub results: Vec<ScenarioResult>,
@@ -519,15 +517,6 @@ pub struct BackendRun {
     /// only: a withheld cell is never a point.
     #[serde(default)]
     pub withheld: Vec<ScenarioResult>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct Broker {
-    /// The only broker field the charts read: it names the deployment in the
-    /// shape-only caveat. The writer's version/deployment fields stay in the
-    /// document for provenance but are not consumed here.
-    #[serde(default)]
-    pub name: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1916,19 +1905,10 @@ impl Mode {
         (t.surface, [t.primary, t.secondary, t.muted])
     }
 
-    /// The pre-blended muted fills, one per series slot (what shape-only and
-    /// lower-bound bars actually wear) — public for the same reason as
-    /// [`Mode::inks`]: they are the lowest-contrast marks in the system and
-    /// need their own visibility floor.
-    pub fn muted_fills(self) -> [RGBColor; 8] {
-        let t = self.theme();
-        t.series.map(|c| t.blend_muted(c))
-    }
-
-    /// Every hex this mode is allowed to emit: the chrome roles, the series
-    /// slots, and the pre-blended muted fills. The whitelist test renders a
-    /// variant and refuses any color outside this set. Seeded from
-    /// [`Mode::inks`], [`Mode::series`] and [`Mode::muted_fills`] so the
+    /// Every hex this mode is allowed to emit: the chrome roles and the
+    /// series slots. The whitelist test renders a variant and refuses any
+    /// color outside this set. Seeded from [`Mode::inks`] and
+    /// [`Mode::series`] so the
     /// role inventory is enumerated once — a colour this set knows about is
     /// a colour the contrast floors also see.
     pub fn allowed_hexes(self) -> BTreeSet<String> {
@@ -1939,7 +1919,7 @@ impl Mode {
             .chain(inks.iter())
             .map(hex)
             .collect();
-        for colour in self.series().iter().chain(self.muted_fills().iter()) {
+        for colour in self.series().iter() {
             set.insert(hex(colour));
         }
         set
@@ -1976,26 +1956,6 @@ struct Theme {
     /// Categorical slots 1–8, in the palette's fixed order. Assignment is by
     /// entity (backend), never by iteration index — see [`backend_slots`].
     series: [RGBColor; 8],
-}
-
-impl Theme {
-    /// A muted series fill (shape-only and lower-bound bars), pre-blended to
-    /// an opaque hex: 55% series over the surface. Opaque on purpose — the
-    /// rounded bar caps are same-color shape unions, and translucent fills
-    /// would compound to visible seams where the shapes overlap.
-    fn blend_muted(&self, colour: RGBColor) -> RGBColor {
-        let blend = |c: u8, s: u8| -> u8 {
-            let v = (u16::from(c) * 55 + u16::from(s) * 45 + 50) / 100;
-            // 0..=255 by construction (a convex blend of two u8), but the
-            // clamp keeps the cast checked rather than trusted.
-            u8::try_from(v).unwrap_or(u8::MAX)
-        };
-        RGBColor(
-            blend(colour.0, self.surface.0),
-            blend(colour.1, self.surface.1),
-            blend(colour.2, self.surface.2),
-        )
-    }
 }
 
 const LIGHT: Theme = Theme {
@@ -2117,108 +2077,100 @@ fn muted(mode: Mode, px: i32) -> TextStyle<'static> {
     (FONT, px).into_font().color(&mode.theme().muted)
 }
 
-// ── How each backend is accounted for in a chart ────────────────────────────
+// ── What a chart draws ──────────────────────────────────────────────────────
 
-/// What a chart draws for one backend. A backend with no publishable point
-/// is left out of the chart entirely; the docs page beside the chart says
-/// why, so the chart itself carries no caption prose.
-#[derive(Debug, Clone)]
-enum Presence {
-    /// Real numbers, safe to publish as absolute values.
-    Absolute(Vec<(f64, f64)>),
-    /// `representative: false` — the shape is real, the magnitude is not.
-    /// Values are normalised to their own maximum and the axis numbers never
-    /// describe them. Carries its legend label (see [`shape_only_label`]).
-    ShapeOnly(Vec<(f64, f64)>, String),
-}
-
-/// Normalise to the series' own maximum, so the curve's shape survives but no
-/// absolute magnitude is ever recoverable from the chart.
-fn shape_only(points: Vec<(f64, f64)>, label: String) -> Presence {
-    // The peak is always positive here: every point is a
-    // `throughput_msg_per_sec` that `validate` already required to be finite
-    // and greater than zero.
-    let peak = points
-        .iter()
-        .fold(0.0f64, |a, (_, y)| a.max(*y))
-        .max(f64::MIN_POSITIVE);
-    Presence::ShapeOnly(
-        points.into_iter().map(|(x, y)| (x, y / peak)).collect(),
-        label,
-    )
-}
-
-/// One `Presence` per backend with a publishable point in the slice.
-/// `extract` returns the slice's publishable points for a run.
-fn presences<F>(doc: &Document, extract: F) -> BTreeMap<String, Presence>
-where
-    F: Fn(&BackendRun) -> Vec<(f64, f64)>,
-{
-    doc.runs
-        .iter()
-        .filter_map(|run| {
-            let points = extract(run);
-            if points.is_empty() {
-                None
-            } else if run.representative {
-                Some((run.backend.clone(), Presence::Absolute(points)))
-            } else {
-                Some((
-                    run.backend.clone(),
-                    shape_only(points, shape_only_label(run)),
-                ))
-            }
-        })
-        .collect()
-}
-
-/// The deployment a non-representative run was measured on, as its labels
-/// name it.
-fn deployment(run: &BackendRun) -> Option<&str> {
-    match &run.broker {
-        Some(b) if b.name.to_ascii_lowercase().contains("localstack") => Some("LocalStack"),
-        Some(b) if !b.name.is_empty() => Some(b.name.as_str()),
-        _ => None,
-    }
-}
-
-/// A bar group's category label: a non-representative backend names the
-/// deployment it was measured on.
-fn group_label(run: &BackendRun) -> String {
-    match (run.representative, deployment(run)) {
-        (false, Some(d)) => format!("{} ({d})", run.backend),
-        _ => run.backend.clone(),
-    }
-}
-
-/// A non-representative series' legend label. "shape only" is load-bearing:
-/// the series sits on an absolute axis, normalised, so without it the
-/// position reads as a magnitude.
-fn shape_only_label(run: &BackendRun) -> String {
-    match deployment(run) {
-        Some(d) => format!("{} ({d}, shape only)", run.backend),
-        None => format!("{} (shape only)", run.backend),
-    }
-}
-
-/// The trailing legend entry of a multi-series bar chart holding
-/// shape-only groups: their bars are normalised, so the entry says so.
-fn shape_only_legend(mode: Mode, runs: &[&BackendRun]) -> Option<(String, RGBColor)> {
-    let names: Vec<&str> = runs
-        .iter()
-        .filter(|r| !r.representative)
-        .map(|r| r.backend.as_str())
-        .collect();
-    (!names.is_empty()).then(|| {
-        (
-            format!("{}: shape only", names.join(", ")),
-            mode.theme().muted,
-        )
-    })
+/// The runs a chart may draw. A non-representative run (LocalStack standing
+/// in for SQS) is on no chart: its numbers describe the emulator, and the
+/// docs page states them in prose with that caveat. A backend with no
+/// publishable value in a slice is left out too; the docs page says why.
+fn charted_runs(doc: &Document) -> impl Iterator<Item = &BackendRun> {
+    doc.runs.iter().filter(|run| run.representative)
 }
 
 fn is_unsupported(run: &BackendRun, flow: &str) -> bool {
     run.unsupported.iter().any(|u| u.flow == flow)
+}
+
+/// One line a line chart draws: the backend whose hue it wears, the name its
+/// end label prints, its points as `(category index, value)` sorted by
+/// index, and whether it is dashed.
+struct Series {
+    backend: String,
+    label: String,
+    points: Vec<(f64, f64)>,
+    dashed: bool,
+}
+
+/// How a legend entry marks what it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mark {
+    /// A filled swatch: a backend's hue, or a bar series'.
+    Swatch,
+    /// A line sample, solid or dashed: a line style's meaning.
+    Line { dashed: bool },
+    /// No mark: a short qualifier such as a withheld cell.
+    Text,
+}
+
+#[derive(Debug, Clone)]
+struct LegendEntry {
+    label: String,
+    colour: RGBColor,
+    mark: Mark,
+}
+
+impl LegendEntry {
+    fn swatch(label: String, colour: RGBColor) -> Self {
+        Self {
+            label,
+            colour,
+            mark: Mark::Swatch,
+        }
+    }
+}
+
+/// Every consumer count any charted run attempted for `flows` at `payload`
+/// — measured, withheld or failed. A count only publishable rows opened
+/// would drop a cell every backend measured but none could publish, and the
+/// sweep would read as one step narrower than it was.
+fn consumer_keys(doc: &Document, flows: &[&str], payload: u64) -> Vec<u32> {
+    let in_flows = |flow: &str| flows.contains(&canonical_flow(flow));
+    let mut keys: BTreeSet<u32> = BTreeSet::new();
+    for run in charted_runs(doc) {
+        keys.extend(
+            run.results
+                .iter()
+                .filter(|r| in_flows(&r.flow) && r.payload_bytes == payload)
+                .map(|r| r.consumers),
+        );
+        keys.extend(
+            run.failures
+                .iter()
+                .filter(|f| in_flows(&f.flow) && f.payload_bytes == payload)
+                .map(|f| f.consumers),
+        );
+    }
+    keys.into_iter().collect()
+}
+
+/// A run's drain points for `flow` at `payload`, one per consumer count in
+/// `keys`: the **best publishable row per count** — a valid document can
+/// carry two rows at one count (two tiers, two corpus sizes), and a line
+/// needs one value per x, not a zigzag whose value is document order.
+/// Positions come from the sorted key list, so the points are sorted.
+fn drain_points(run: &BackendRun, keys: &[u32], flow: &str, payload: u64) -> Vec<(f64, f64)> {
+    keys.iter()
+        .enumerate()
+        .filter_map(|(i, k)| {
+            best_by_throughput(run.results.iter().filter(|r| {
+                canonical_flow(&r.flow) == flow
+                    && r.payload_bytes == payload
+                    && r.consumers == *k
+                    && r.is_publishable()
+            }))
+            .map(|r| (i as f64, r.throughput_msg_per_sec))
+        })
+        .collect()
 }
 
 // ── Rendering ───────────────────────────────────────────────────────────────
@@ -2419,27 +2371,20 @@ fn contiguous_runs(points: &[(f64, f64)]) -> Vec<&[(f64, f64)]> {
     runs
 }
 
-/// The absolute y-range, taken only from series that are safe to publish.
-/// `ShapeOnly` series never widen it — that is what keeps a non-representative
-/// magnitude out of the axis numbers.
-fn absolute_range(
-    presences: &BTreeMap<String, Presence>,
-) -> Result<Option<(f64, f64)>, ChartError> {
+/// The log y-range of every plotted series, or `None` when nothing is
+/// plotted.
+fn absolute_range(series: &[Series]) -> Result<Option<(f64, f64)>, ChartError> {
     let mut peak = f64::MIN;
     let mut floor = f64::MAX;
     let mut seen = false;
-    for presence in presences.values() {
-        if let Presence::Absolute(points) = presence {
-            for (_, y) in points {
-                if *y > peak {
-                    peak = *y;
-                }
-                if *y < floor {
-                    floor = *y;
-                }
-                seen = true;
-            }
+    for (_, y) in series.iter().flat_map(|s| s.points.iter()) {
+        if *y > peak {
+            peak = *y;
         }
+        if *y < floor {
+            floor = *y;
+        }
+        seen = true;
     }
     if seen && peak > 0.0 && floor > 0.0 {
         // The log axis's floor: the decade at or below the smallest plotted
@@ -2458,8 +2403,8 @@ fn absolute_range(
         }
         let y_hi = headroom(peak, 1.12)?;
         // The decade span must stay representable: past ~308 decades the
-        // ratio `y_hi / y_lo` overflows to +inf, the shape-only geometric
-        // mapping multiplies by it, and the i32 pixel cast saturates —
+        // ratio `y_hi / y_lo` overflows to +inf, the log mapping divides by
+        // its logarithm, and the i32 pixel cast saturates —
         // a clean-looking SVG full of garbage coordinates (and plotters
         // grinds through hundreds of decades of ticks on the way there).
         if !(y_hi / y_lo).is_finite() {
@@ -2584,12 +2529,12 @@ fn legend_entry_width(label: &str) -> i32 {
 /// Lay the legend out into rows: `(row index, x)` per entry, and the row
 /// count. An entry that does not fit a row by itself has no legible place on
 /// this canvas and is refused rather than drawn off the edge.
-fn legend_layout(entries: &[(String, RGBColor)]) -> Result<(Vec<(i32, i32)>, i32), ChartError> {
+fn legend_layout(entries: &[LegendEntry]) -> Result<(Vec<(i32, i32)>, i32), ChartError> {
     let right_edge = WIDTH as i32 - FRAME_MARGIN;
     let mut x = LEGEND_ORIGIN.0;
     let mut row = 0i32;
     let mut slots = Vec::with_capacity(entries.len());
-    for (label, _) in entries {
+    for LegendEntry { label, .. } in entries {
         let width = legend_entry_width(label);
         if LEGEND_ORIGIN.0.saturating_add(width) > right_edge {
             return Err(ChartError::Render(format!(
@@ -2612,26 +2557,44 @@ fn legend_layout(entries: &[(String, RGBColor)]) -> Result<(Vec<(i32, i32)>, i32
 fn draw_legend(
     root: &DrawingArea<SVGBackend<'_>, Shift>,
     mode: Mode,
-    entries: &[(String, RGBColor)],
+    entries: &[LegendEntry],
     slots: &[(i32, i32)],
 ) -> Result<(), ChartError> {
     let render = |e: DrawingAreaErrorKind<std::io::Error>| ChartError::Render(e.to_string());
-    for ((label, colour), (row, x)) in entries.iter().zip(slots.iter().copied()) {
+    for (entry, (row, x)) in entries.iter().zip(slots.iter().copied()) {
         let y = LEGEND_ORIGIN
             .1
             .saturating_add(LEGEND_ROW.saturating_mul(row));
-        // The swatch carries the series color; the label wears text ink —
-        // identity comes from the mark beside the text, never the text.
-        root.draw(&Rectangle::new(
-            [(x, y + 3), (x + 14, y + 11)],
-            ShapeStyle {
-                color: colour.to_rgba(),
-                filled: true,
-                stroke_width: 0,
-            },
-        ))
-        .map_err(render)?;
-        root.draw_text(label, &secondary(mode, LABEL_PX), (x + 20, y))
+        // The mark carries the colour or line style; the label wears text
+        // ink — identity comes from the mark beside the text, never the text.
+        match entry.mark {
+            Mark::Swatch => root
+                .draw(&Rectangle::new(
+                    [(x, y + 3), (x + 14, y + 11)],
+                    ShapeStyle {
+                        color: entry.colour.to_rgba(),
+                        filled: true,
+                        stroke_width: 0,
+                    },
+                ))
+                .map_err(render)?,
+            Mark::Line { dashed } => {
+                let segments: &[(i32, i32)] = if dashed {
+                    &[(0, 5), (9, 14)]
+                } else {
+                    &[(0, 14)]
+                };
+                for (from, to) in segments {
+                    root.draw(&PathElement::new(
+                        vec![(x + from, y + 7), (x + to, y + 7)],
+                        stroke(entry.colour, 2),
+                    ))
+                    .map_err(render)?;
+                }
+            }
+            Mark::Text => {}
+        }
+        root.draw_text(&entry.label, &secondary(mode, LABEL_PX), (x + 20, y))
             .map_err(render)?;
     }
     Ok(())
@@ -2647,40 +2610,14 @@ const HEADLINE_FLOW: &str = "consume_parallel";
 /// face.
 pub const HEADLINE_PAYLOAD: u64 = 64;
 const OVERHEAD_PAYLOAD: u64 = 64;
-const BASE_CONSUMERS: u32 = 1;
 
-/// Fold each backend to its **best publishable row per consumer count** — a
-/// valid document can carry two rows at one count (two tiers, two corpus
-/// sizes), and a line needs one value per x, not a vertical zigzag whose
-/// value is document order — then render.
 fn render_throughput_vs_consumers(
     doc: &Document,
     root: &DrawingArea<SVGBackend<'_>, Shift>,
     mode: Mode,
     payload: u64,
 ) -> Result<(), ChartError> {
-    let in_slice =
-        |r: &ScenarioResult| canonical_flow(&r.flow) == HEADLINE_FLOW && r.payload_bytes == payload;
-    // Every consumer count any backend attempted — measured, withheld or
-    // failed — is on the axis. A count only publishable rows opened would
-    // drop a cell every backend measured but none could publish, and the
-    // sweep would read as one step narrower than it was.
-    let mut keys: BTreeSet<u32> = BTreeSet::new();
-    for run in &doc.runs {
-        keys.extend(
-            run.results
-                .iter()
-                .filter(|r| in_slice(r))
-                .map(|r| r.consumers),
-        );
-        keys.extend(
-            run.failures
-                .iter()
-                .filter(|f| canonical_flow(&f.flow) == HEADLINE_FLOW && f.payload_bytes == payload)
-                .map(|f| f.consumers),
-        );
-    }
-    let keys: Vec<u32> = keys.into_iter().collect();
+    let keys = consumer_keys(doc, &[HEADLINE_FLOW], payload);
     // Nothing attempted in the slice at all is a chart with nothing to say.
     // A slice where every cell is withheld, failed or unsupported is not:
     // refusing here would take every other family down with it.
@@ -2693,23 +2630,15 @@ fn render_throughput_vs_consumers(
             ),
         });
     }
-    let presences = presences(doc, |run| {
-        // Positions come straight from the sorted key list, so the points
-        // are sorted by construction.
-        keys.iter()
-            .enumerate()
-            .filter_map(|(i, k)| {
-                best_by_throughput(
-                    run.results
-                        .iter()
-                        .filter(|r| in_slice(r) && r.is_publishable() && r.consumers == *k),
-                )
-                .map(|r| (i as f64, r.throughput_msg_per_sec))
-            })
-            .collect()
-    });
-
-    let labels: Vec<String> = keys.iter().map(u32::to_string).collect();
+    let series: Vec<Series> = charted_runs(doc)
+        .map(|run| Series {
+            backend: run.backend.clone(),
+            label: run.backend.clone(),
+            points: drain_points(run, &keys, HEADLINE_FLOW, payload),
+            dashed: false,
+        })
+        .filter(|s| !s.points.is_empty())
+        .collect();
     line_chart(
         doc,
         root,
@@ -2719,24 +2648,21 @@ fn render_throughput_vs_consumers(
             "{HEADLINE_FLOW} · {} · higher is better",
             fmt_payload(payload)
         ),
-        "messages / second",
-        &labels,
-        "consumers",
-        &presences,
+        &keys,
+        &series,
+        Vec::new(),
     )
 }
 
-/// One plotted line: its identity, ink, pre-mapped points and weight class.
-/// Points are mapped into axis coordinates *before* the axis branch, so the
-/// log and linear branches share every drawing decision. `gutter_label` is
+/// One plotted line: its end label, ink, points and stroke. `gutter_label` is
 /// decided once, from the raw points, where specs are built — gutter sizing
 /// and label placement both read it, so they cannot disagree.
 struct LineSpec {
-    backend: String,
+    label: String,
     colour: RGBColor,
     gutter_label: bool,
     points: Vec<(f64, f64)>,
-    shape_only: bool,
+    dashed: bool,
 }
 
 /// The frame's outer margin on the left and right canvas edges (the top
@@ -2797,6 +2723,9 @@ where
 /// that keeps a clamped label inside the plot band.
 const END_LABEL_SPACING: i32 = 14;
 
+/// Draw a consumer-count line chart of drain throughput: one hue per
+/// backend, its series as given, and the legend — one swatch per backend,
+/// then `legend_extra`.
 #[allow(clippy::too_many_arguments)]
 fn line_chart(
     doc: &Document,
@@ -2804,92 +2733,61 @@ fn line_chart(
     mode: Mode,
     title: &str,
     subtitle: &str,
-    y_desc: &str,
-    x_labels: &[String],
-    x_desc: &str,
-    presences: &BTreeMap<String, Presence>,
+    keys: &[u32],
+    series: &[Series],
+    legend_extra: Vec<LegendEntry>,
 ) -> Result<(), ChartError> {
     let render = |e: DrawingAreaErrorKind<std::io::Error>| ChartError::Render(e.to_string());
+    let x_labels: Vec<String> = keys.iter().map(u32::to_string).collect();
+    let x_desc = "consumers";
+    let y_desc = "messages / second";
     // Color follows the backend, through the fixed slot map — never the
     // iteration index of whatever happens to be plotted. The lookup is total
-    // by construction (`slots` is built from the same keys iterated below),
-    // and if that invariant ever breaks it must break loudly: a silent
-    // fallback hue is exactly the two-series-one-colour failure the slot map
-    // exists to refuse.
-    let slots = backend_slots(presences.keys().map(String::as_str))?;
+    // by construction (`slots` is built from the same series iterated
+    // below), and if that invariant ever breaks it must break loudly: a
+    // silent fallback hue is exactly the two-series-one-colour failure the
+    // slot map exists to refuse.
+    let backends: BTreeSet<&str> = series.iter().map(|s| s.backend.as_str()).collect();
+    let slots = backend_slots(backends.iter().copied())?;
     let colour_of = |backend: &str| -> Result<RGBColor, ChartError> {
         let slot = slots.get(backend).copied().ok_or_else(|| {
             ChartError::Render(format!(
-                "backend `{backend}` has no palette slot — colour_of only takes presence-map keys"
+                "backend `{backend}` has no palette slot — colour_of only takes series backends"
             ))
         })?;
         Ok(palette_colour(mode, slot))
     };
     // The legend is known before anything is drawn, and its row count
-    // decides where the chart body starts. Only plotted series are in it.
-    let mut legend: Vec<(String, RGBColor)> = Vec::new();
-    for (backend, presence) in presences {
-        let label = match presence {
-            Presence::Absolute(_) => backend.clone(),
-            Presence::ShapeOnly(_, label) => label.clone(),
-        };
-        legend.push((label, colour_of(backend)?));
+    // decides where the chart body starts. Only plotted backends are in it.
+    let mut legend: Vec<LegendEntry> = Vec::new();
+    for backend in &backends {
+        legend.push(LegendEntry::swatch(
+            (*backend).to_string(),
+            colour_of(backend)?,
+        ));
     }
+    legend.extend(legend_extra);
     let (legend_slots, legend_rows) = legend_layout(&legend)?;
     let area = frame(root, doc, mode, title, subtitle, legend_rows)?;
 
-    // Absolute magnitudes come only from representative runs. A shape-only
-    // series is drawn against the same box but its values are fractions, so it
-    // can never be read off the axis.
-    let range = absolute_range(presences)?;
+    let range = absolute_range(series)?;
 
-    // Map every series into axis coordinates up front, so the two axis
-    // branches below can never disagree about what is drawn — and decide
-    // HERE, once, from the raw points, whether each series' end label lives
-    // in the gutter. Gutter sizing below and label placement in the body
-    // both read `gutter_label`, so they can never disagree about membership.
+    // Decide HERE, once, from the points, whether each series' end label
+    // lives in the gutter. Gutter sizing below and label placement in the
+    // body both read `gutter_label`, so they can never disagree.
     let final_cat = x_labels.len().saturating_sub(1) as f64;
-    let ends_at_final = |points: &[(f64, f64)]| {
-        points
-            .last()
-            .is_some_and(|(x, _)| (*x - final_cat).abs() < f64::EPSILON)
-    };
     let mut specs: Vec<LineSpec> = Vec::new();
-    for (backend, presence) in presences {
-        match presence {
-            Presence::Absolute(points) => specs.push(LineSpec {
-                backend: backend.clone(),
-                colour: colour_of(backend)?,
-                gutter_label: ends_at_final(points),
-                points: points.clone(),
-                shape_only: false,
-            }),
-            Presence::ShapeOnly(points, _) => {
-                // Fractions mapped onto the lower part of the box: the
-                // curve's shape is preserved, the magnitude is not
-                // recoverable — and a normalised peak drawn at the very top
-                // would tower over every real measurement. On the log axis
-                // the interpolation is geometric, which is what keeps the
-                // fraction linear in *position*: the point sits at 45%·f of
-                // the band's height exactly. `f ∈ (0, 1]` — a fraction of
-                // the series' own positive maximum — so the f = 0
-                // floor-marker edge is unreachable.
-                let mapped: Vec<(f64, f64)> = match range {
-                    Some((y_lo, y_hi)) => points
-                        .iter()
-                        .map(|(x, f)| (*x, y_lo * (y_hi / y_lo).powf(0.45 * f)))
-                        .collect(),
-                    None => points.iter().map(|(x, f)| (*x, 0.45 * f)).collect(),
-                };
-                specs.push(LineSpec {
-                    backend: backend.clone(),
-                    colour: colour_of(backend)?,
-                    gutter_label: ends_at_final(points),
-                    points: mapped,
-                    shape_only: true,
-                });
-            }
-        }
+    for s in series {
+        specs.push(LineSpec {
+            label: s.label.clone(),
+            colour: colour_of(&s.backend)?,
+            gutter_label: s
+                .points
+                .last()
+                .is_some_and(|(x, _)| (*x - final_cat).abs() < f64::EPSILON),
+            points: s.points.clone(),
+            dashed: s.dashed,
+        });
     }
 
     // The end-label gutter: carved out of the plot body, not the canvas, so
@@ -2901,7 +2799,7 @@ fn line_chart(
         specs
             .iter()
             .filter(|s| s.gutter_label)
-            .map(|s| s.backend.as_str()),
+            .map(|s| s.label.as_str()),
     )?;
     let area = area.margin(0, 0, 0, gutter);
 
@@ -2924,18 +2822,15 @@ fn line_chart(
             // The axis names its own scale: a reader comparing line gaps
             // must know they are ratios, not differences.
             line_mesh(&mut chart, mode, format!("{y_desc} — log scale"))?;
-            line_chart_body(root, &mut chart, mode, &specs, x_labels, x_desc)?;
+            line_chart_body(root, &mut chart, mode, &specs, &x_labels, x_desc)?;
         }
         None => {
             let mut chart = builder
                 .build_cartesian_2d(x_range, 0.0f64..1.0f64)
                 .map_err(render)?;
-            line_mesh(
-                &mut chart,
-                mode,
-                format!("{y_desc} (relative — no representative run)"),
-            )?;
-            line_chart_body(root, &mut chart, mode, &specs, x_labels, x_desc)?;
+            // No series at all: empty axes, nothing to read off them.
+            line_mesh(&mut chart, mode, y_desc.to_string())?;
+            line_chart_body(root, &mut chart, mode, &specs, &x_labels, x_desc)?;
         }
     }
     draw_legend(root, mode, &legend, &legend_slots)?;
@@ -2994,18 +2889,21 @@ where
     // Lines first, then markers, so every marker's surface ring reads over
     // any line it crosses.
     for spec in specs {
-        let width = if spec.shape_only { 1 } else { 2 };
         for run_pts in contiguous_runs(&spec.points) {
-            chart
-                .draw_series(LineSeries::new(
-                    run_pts.iter().copied(),
-                    stroke(spec.colour, width),
-                ))
-                .map_err(render)?;
+            let pts = run_pts.iter().copied();
+            if spec.dashed {
+                chart
+                    .draw_series(DashedLineSeries::new(pts, 6, 4, stroke(spec.colour, 2)))
+                    .map_err(render)?;
+            } else {
+                chart
+                    .draw_series(LineSeries::new(pts, stroke(spec.colour, 2)))
+                    .map_err(render)?;
+            }
         }
     }
     for spec in specs {
-        let radius = if spec.shape_only { 3 } else { 4 };
+        let radius = 4;
         let dot = ShapeStyle {
             color: spec.colour.to_rgba(),
             filled: true,
@@ -3017,16 +2915,14 @@ where
             stroke_width: 0,
         };
         // The 2px surface ring keeps a marker legible where it crosses
-        // another line. A shape-only series stays second-class: thinner
-        // line, smaller dot, no ring. One batched call per series; the
-        // iterator keeps each ring immediately under its own dot.
+        // another line. One batched call per series; the iterator keeps each
+        // ring immediately under its own dot.
         chart
             .draw_series(spec.points.iter().flat_map(|&(x, y)| {
-                let ring_element =
-                    (!spec.shape_only).then(|| Circle::new((x, y), radius + 2, ring));
-                ring_element
-                    .into_iter()
-                    .chain(std::iter::once(Circle::new((x, y), radius, dot)))
+                [
+                    Circle::new((x, y), radius + 2, ring),
+                    Circle::new((x, y), radius, dot),
+                ]
             }))
             .map_err(render)?;
     }
@@ -3067,7 +2963,7 @@ where
             continue;
         };
         let (px, py) = chart.plotting_area().map_coordinate(&(*x, *y));
-        let w = text_px(&spec.backend);
+        let w = text_px(&spec.label);
         let (anchor_x, flip, leader) = if spec.gutter_label {
             // Always fits: the gutter was sized for every name it holds.
             (plot_right.saturating_add(GUTTER_LABEL_INSET), false, true)
@@ -3083,7 +2979,7 @@ where
             return Err(ChartError::Render(format!(
                 "backend `{}`'s end label fits on neither side of its endpoint — \
                  it cannot be labelled legibly on this canvas",
-                spec.backend
+                spec.label
             )));
         };
         let (x0, x1) = if leader {
@@ -3104,7 +3000,7 @@ where
             (anchor_x, anchor_x.saturating_add(w))
         };
         labels.push(EndLabel {
-            backend: spec.backend.clone(),
+            backend: spec.label.clone(),
             endpoint: (px, py),
             anchor_x,
             flip,
@@ -3209,9 +3105,6 @@ where
 struct BarGroup {
     label: String,
     bars: Vec<Option<f64>>,
-    /// `representative: false` — bars are normalised within the group and the
-    /// axis numbers do not describe them.
-    shape_only: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3225,27 +3118,22 @@ fn bar_chart(
     x_desc: &str,
     series: &[(String, RGBColor)],
     groups: &[BarGroup],
-    legend_extra: Vec<(String, RGBColor)>,
 ) -> Result<(), ChartError> {
     let render = |e: DrawingAreaErrorKind<std::io::Error>| ChartError::Render(e.to_string());
     let theme = mode.theme();
-    // Series first, then the text-only qualifiers (muted swatch): withheld
-    // cells and shape-only groups.
-    let legend: Vec<(String, RGBColor)> = series.iter().cloned().chain(legend_extra).collect();
+    let legend: Vec<LegendEntry> = series
+        .iter()
+        .map(|(label, colour)| LegendEntry::swatch(label.clone(), *colour))
+        .collect();
     let (legend_slots, legend_rows) = legend_layout(&legend)?;
     let area = frame(root, doc, mode, title, subtitle, legend_rows)?;
 
-    // Only representative groups set the scale, so a non-representative
-    // magnitude can never be read off the axis. Lower-bound bars do
-    // participate: they are drawn at their value, and an axis scaled by an
-    // under-statement never over-claims.
     let mut peak = 0.0f64;
     for g in groups.iter() {
         for b in g.bars.iter().flatten() {
             // A subnormal throughput turns 1e9/tp into +inf; an infinite
             // scaling peak maps coordinates to NaN and the render completes
-            // as a clean-looking corrupt SVG. Shape-only groups feed their
-            // own scaling peak, so they are guarded too.
+            // as a clean-looking corrupt SVG.
             if !b.is_finite() {
                 return Err(ChartError::Render(format!(
                     "group `{}` holds a non-finite bar value",
@@ -3254,15 +3142,14 @@ fn bar_chart(
             }
         }
     }
-    for g in groups.iter().filter(|g| !g.shape_only) {
+    for g in groups {
         for b in g.bars.iter().flatten() {
             if *b > peak {
                 peak = *b;
             }
         }
     }
-    let absolute_axis = peak > 0.0;
-    let y_hi = if absolute_axis {
+    let y_hi = if peak > 0.0 {
         headroom(peak, 1.14)?
     } else {
         1.0
@@ -3287,11 +3174,7 @@ fn bar_chart(
         .light_line_style(theme.grid.mix(0.0))
         .bold_line_style(stroke(theme.grid, 1))
         .axis_style(stroke(theme.baseline, 1))
-        .y_desc(if absolute_axis {
-            y_desc.to_string()
-        } else {
-            format!("{y_desc} (relative — no representative run)")
-        })
+        .y_desc(y_desc)
         .y_label_style(muted(mode, LABEL_PX))
         .axis_desc_style(muted(mode, LABEL_PX))
         .y_label_formatter(&|v: &f64| fmt_count(*v))
@@ -3318,24 +3201,7 @@ fn bar_chart(
         .color(&theme.secondary)
         .pos(Pos::new(HPos::Center, VPos::Bottom));
 
-    let shape_peak_across_groups = groups
-        .iter()
-        .filter(|g| g.shape_only)
-        .flat_map(|g| g.bars.iter().flatten())
-        .fold(0.0f64, |a, b| a.max(*b));
     for (gi, group) in groups.iter().enumerate() {
-        // A shape-only group is scaled so relative heights survive while the
-        // magnitudes do not. The scaling peak depends on the layout: in a
-        // multi-series chart the shape lives *within* a group, but in a
-        // single-series chart each group holds one bar — its own peak — and
-        // per-group scaling would render every bar at full height, a flat
-        // line regardless of the data. There the shape lives across groups,
-        // so the peak does too.
-        let local_peak = if series.len() == 1 {
-            shape_peak_across_groups
-        } else {
-            group.bars.iter().flatten().fold(0.0f64, |a, b| a.max(*b))
-        };
         for (si, (_, colour)) in series.iter().enumerate() {
             // Slots tile edge to edge in data space; the pixel-space
             // inter-bar gap and thickness cap live in `draw_bar`.
@@ -3344,44 +3210,15 @@ fn bar_chart(
             let centre = (left + right) / 2.0;
             match group.bars.get(si).copied().flatten() {
                 Some(bar) => {
-                    // 0.45, not ~1.0: a shape-only bar drawn to the top of
-                    // an axis scaled by the representative peak would read
-                    // as the tallest measurement in the chart. Mid-height
-                    // keeps the relative shape while staying visually
-                    // subordinate to every published absolute.
-                    let height = if group.shape_only {
-                        if local_peak > 0.0 {
-                            y_hi * 0.45 * (bar / local_peak)
-                        } else {
-                            0.0
-                        }
-                    } else {
-                        bar
-                    };
-                    // Muted fill for a normalised group, which the axis
-                    // numbers do not describe. Pre-blended to an opaque
-                    // hex — the rounded cap below is a same-color shape
-                    // union, and a translucent fill would compound to
-                    // visible seams where its shapes overlap.
-                    let fill = if group.shape_only {
-                        theme.blend_muted(*colour)
-                    } else {
-                        *colour
-                    };
-                    draw_bar(root, &chart, (left, right), height, fill)?;
+                    draw_bar(root, &chart, (left, right), bar, *colour)?;
                     // Every published bar carries its value: one backend a
                     // decade faster than the rest scales a shared linear
                     // axis so the others are a few pixels tall, and a bar
                     // that cannot be read off the axis must still be
-                    // readable off its label. Shape-only bars carry none —
-                    // their height is normalised and a number on it would
-                    // be read as the magnitude the rule withholds.
-                    if !group.shape_only {
-                        let label = fmt_count(bar);
-                        let (px, py) = chart.plotting_area().map_coordinate(&(centre, height));
-                        root.draw_text(&label, &value_label, (px, py - 3))
-                            .map_err(render)?;
-                    }
+                    // readable off its label.
+                    let (px, py) = chart.plotting_area().map_coordinate(&(centre, bar));
+                    root.draw_text(&fmt_count(bar), &value_label, (px, py - 3))
+                        .map_err(render)?;
                 }
                 None => {
                     // Rule 3: an explicit marker. Never a zero, and never a
@@ -3444,8 +3281,7 @@ where
     let bx1 = bx0.saturating_add(w);
     let (top, bottom) = (top_y.min(base_y), base_y);
     if bottom <= top {
-        // A zero-height bar draws nothing; the value label (or the shape-only
-        // category label) is the witness.
+        // A zero-height bar draws nothing; its value label is the witness.
         return Ok(());
     }
     let style = ShapeStyle {
@@ -3488,26 +3324,20 @@ where
 
 // ── Family 2: parallel vs batch ─────────────────────────────────────────────
 
-/// The two drained consume flows family 2 compares, as `(flow, legend
-/// label)`. Each group's bars are positional against this list.
+/// The two drained consume flows family 2 compares, as `(flow, series
+/// suffix, dashed)`: per backend, the plain parallel consumer as a solid
+/// line and `BatchConsumer` as a dashed one in the same hue.
 ///
 /// `consume_fifo` is absent by design: a sequenced consumer holds no
 /// readiness barrier, so its window is never a drain and its rate is not
 /// comparable with these. `consumer_group` is absent too: a coordinated
 /// group is a different subscription topology, and in a zero-handler run it
-/// often wins a best-of fold, so a "parallel" bar would quietly be a
+/// often wins a best-of fold, so a "parallel" line would quietly be a
 /// consumer-group number.
-const BATCH_COMPARISON: &[(&str, &str)] =
-    &[("consume_parallel", "parallel"), ("consume_batch", "batch")];
-
-/// Whether a row is `flow`'s one-consumer drain at `payload` — the cell
-/// family 2 compares, published or withheld.
-fn in_batch_cell(r: &ScenarioResult, flow: &str, payload: u64) -> bool {
-    canonical_flow(&r.flow) == flow
-        && r.payload_bytes == payload
-        && r.consumers == BASE_CONSUMERS
-        && r.is_charted_method()
-}
+const BATCH_COMPARISON: &[(&str, &str, bool)] = &[
+    ("consume_parallel", "parallel", false),
+    ("consume_batch", "batch", true),
+];
 
 fn render_parallel_vs_batch(
     doc: &Document,
@@ -3515,65 +3345,70 @@ fn render_parallel_vs_batch(
     mode: Mode,
     payload: u64,
 ) -> Result<(), ChartError> {
-    let series: Vec<(String, RGBColor)> = BATCH_COMPARISON
+    let flows: Vec<&str> = BATCH_COMPARISON.iter().map(|(flow, _, _)| *flow).collect();
+    let keys = consumer_keys(doc, &flows, payload);
+    if keys.is_empty() {
+        return Err(ChartError::NoDataForChart {
+            family: "parallel-vs-batch",
+            slice: format!(
+                "consume_parallel + consume_batch @ {} ({COST_FRAMEWORK} rows)",
+                fmt_payload(payload)
+            ),
+        });
+    }
+    let muted = mode.theme().muted;
+    let mut series = Vec::new();
+    let mut legend_extra: Vec<LegendEntry> = BATCH_COMPARISON
         .iter()
-        .enumerate()
-        .map(|(i, (_, label))| ((*label).to_string(), palette_colour(mode, i)))
+        .map(|(_, suffix, dashed)| LegendEntry {
+            label: (*suffix).to_string(),
+            colour: muted,
+            mark: Mark::Line { dashed: *dashed },
+        })
         .collect();
-
-    // Every backend is read at one consumer, so no bar stands for a more
-    // parallel cell than its neighbour's.
-    let mut groups = Vec::new();
-    let mut charted: Vec<&BackendRun> = Vec::new();
-    let mut legend_extra: Vec<(String, RGBColor)> = Vec::new();
-    for run in &doc.runs {
-        let bars: Vec<Option<f64>> = BATCH_COMPARISON
-            .iter()
-            .map(|(flow, _)| {
-                best_by_throughput(
-                    run.results
-                        .iter()
-                        .filter(|r| in_batch_cell(r, flow, payload) && r.is_publishable()),
-                )
-                .map(|r| r.throughput_msg_per_sec)
-            })
-            .collect();
-        // A withheld cell is never a bar; its `n/s` slot alone would read as
-        // a cell that was never measured, so the legend names it.
-        for (flow, label) in BATCH_COMPARISON {
-            if run.withheld.iter().any(|r| in_batch_cell(r, flow, payload)) {
-                legend_extra.push((
-                    format!("{} {label}: withheld", run.backend),
-                    mode.theme().muted,
-                ));
+    for run in charted_runs(doc) {
+        for (flow, suffix, dashed) in BATCH_COMPARISON {
+            let points = drain_points(run, &keys, flow, payload);
+            if !points.is_empty() {
+                series.push(Series {
+                    backend: run.backend.clone(),
+                    label: if *dashed {
+                        format!("{} {suffix}", run.backend)
+                    } else {
+                        run.backend.clone()
+                    },
+                    points,
+                    dashed: *dashed,
+                });
+            }
+            // A withheld cell is never a point; a line that simply starts
+            // later would read as a cell that was never measured, so the
+            // legend names it.
+            if run.withheld.iter().any(|r| {
+                canonical_flow(&r.flow) == *flow
+                    && r.payload_bytes == payload
+                    && r.is_charted_method()
+            }) {
+                legend_extra.push(LegendEntry {
+                    label: format!("{} {suffix}: withheld", run.backend),
+                    colour: muted,
+                    mark: Mark::Text,
+                });
             }
         }
-        // A backend with no bar in either flow has nothing to draw; the docs
-        // page beside the chart says why it is absent.
-        if bars.iter().any(Option::is_some) {
-            groups.push(BarGroup {
-                label: group_label(run),
-                bars,
-                shape_only: !run.representative,
-            });
-            charted.push(run);
-        }
     }
-    legend_extra.extend(shape_only_legend(mode, &charted));
 
-    bar_chart(
+    line_chart(
         doc,
         root,
         mode,
         Family::ParallelVsBatch.title(),
         &format!(
-            "consume_parallel vs consume_batch, {BASE_CONSUMERS} consumer · {} · higher is better",
+            "consume_parallel vs consume_batch · {} · higher is better",
             fmt_payload(payload)
         ),
-        "messages / second",
-        "backend",
+        &keys,
         &series,
-        &groups,
         legend_extra,
     )
 }
@@ -3605,8 +3440,7 @@ fn render_dispatch_latency(
             && r.window_ok()
     };
     let mut groups = Vec::new();
-    let mut charted: Vec<&BackendRun> = Vec::new();
-    for run in &doc.runs {
+    for run in charted_runs(doc) {
         let candidates: Vec<&ScenarioResult> = run.results.iter().filter(|r| in_slice(r)).collect();
         let Some(min_workers) = candidates.iter().map(|r| r.consumers).min() else {
             continue;
@@ -3619,15 +3453,13 @@ fn render_dispatch_latency(
             continue;
         };
         groups.push(BarGroup {
-            label: group_label(run),
+            label: run.backend.clone(),
             bars: vec![
                 Some(row.dispatch_p50_ms),
                 Some(row.dispatch_p95_ms),
                 Some(row.dispatch_p99_ms),
             ],
-            shape_only: !run.representative,
         });
-        charted.push(run);
     }
 
     let series: Vec<(String, RGBColor)> = ["p50", "p95", "p99"]
@@ -3648,7 +3480,6 @@ fn render_dispatch_latency(
         "backend",
         &series,
         &groups,
-        shape_only_legend(mode, &charted).into_iter().collect(),
     )
 }
 
@@ -3664,15 +3495,15 @@ fn render_framework_overhead(
         .iter()
         .find(|r| r.backend == IN_PROCESS_BACKEND)
         .ok_or(ChartError::MissingInProcessRun)?;
+    // No chart draws a non-representative run, and this one has no other.
+    if !run.representative {
+        return Err(ChartError::NoDataForChart {
+            family: "framework-overhead",
+            slice: format!("{IN_PROCESS_BACKEND} (not representative)"),
+        });
+    }
 
-    let series: Vec<(String, RGBColor)> = vec![(
-        if run.representative {
-            run.backend.clone()
-        } else {
-            shape_only_label(run)
-        },
-        palette_colour(mode, 0),
-    )];
+    let series: Vec<(String, RGBColor)> = vec![(run.backend.clone(), palette_colour(mode, 0))];
 
     // Every flow the schema knows about gets a column when it carries a
     // publishable bar, or the `n/s` marker when it is declared unsupported.
@@ -3680,9 +3511,8 @@ fn render_framework_overhead(
     let mut groups = Vec::new();
     for flow in KNOWN_FLOWS {
         // Each flow is charted at its own least-parallel measurement: fifo
-        // pins its workers to the shard count,
-        // so requiring the global BASE_CONSUMERS here would drop a flow
-        // measured in every run.
+        // pins its workers to the shard count, so requiring one consumer here
+        // would drop a flow measured in every run.
         let in_flow = |r: &&ScenarioResult| r.flow == *flow && r.payload_bytes == OVERHEAD_PAYLOAD;
         // "What shove itself costs" is only what the marker certifies as
         // shove: a drain-windowed framework row, or a publish row (no handler
@@ -3721,7 +3551,6 @@ fn render_framework_overhead(
         groups.push(BarGroup {
             label: (*flow).to_string(),
             bars: vec![bar],
-            shape_only: bar.is_some() && !run.representative,
         });
     }
 
@@ -3748,7 +3577,6 @@ fn render_framework_overhead(
         "flow",
         &series,
         &groups,
-        Vec::new(),
     )
 }
 

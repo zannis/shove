@@ -179,7 +179,9 @@ scripts/bench.sh kafka
 
 The Docker backends start their own testcontainer and tear it down at exit.
 SQS runs against LocalStack, so its numbers measure LocalStack and the harness
-marks them `representative: false`. Supply the token through dotenvx:
+marks them `representative: false`. The chart generator draws no
+non-representative run; the performance page states its numbers in prose.
+Supply the token through dotenvx:
 
 ```sh
 dotenvx run -- scripts/bench.sh sqs

@@ -629,7 +629,8 @@ fn a_setup_bound_row_never_plots_an_absolute_drain_rate() {
 #[test]
 fn no_consume_fifo_row_ever_reaches_the_parallel_vs_batch_chart() {
     // The chart compares the two drained consume flows; a sequenced row is
-    // neither, and its setup-bound window is not a drain rate.
+    // neither, and its setup-bound window is not a drain rate. Drawn, its
+    // 988k would lift the log axis past 1.0M.
     let run = format!(
         r#"{{
           "backend": "kafka", "representative": true,
@@ -644,15 +645,13 @@ fn no_consume_fifo_row_ever_reaches_the_parallel_vs_batch_chart() {
         .expect("chart should render");
     let labels: Vec<String> = texts(&svg).into_iter().map(|(_, _, _, t)| t).collect();
     assert!(
-        labels.iter().any(|t| t == "30k") && labels.iter().any(|t| t == "70k"),
+        labels.iter().any(|t| t == "kafka") && labels.iter().any(|t| t == "kafka batch"),
         "both drained flows must be plotted: {labels:?}"
     );
-    for leaked in ["988k", "≥988k", "4.0k", "≥4.0k"] {
-        assert!(
-            !labels.iter().any(|t| t == leaked),
-            "a consume_fifo value reached the chart: {leaked}"
-        );
-    }
+    assert!(
+        !labels.iter().any(|t| t == "1.0M"),
+        "a consume_fifo value scaled the axis: {labels:?}"
+    );
     assert!(
         !labels
             .iter()
@@ -705,10 +704,11 @@ fn a_sleeping_handler_row_never_reaches_a_throughput_chart() {
 // ── Rule 2: representative:false never plots an absolute value ──────────────
 
 #[test]
-fn non_representative_backend_never_plots_an_absolute_value() {
-    // A LocalStack-shaped run whose throughputs are deliberately far larger
-    // than the representative backend's, so if any of them reached the axis
-    // the axis maximum would move.
+fn no_chart_draws_a_non_representative_run() {
+    // A LocalStack-shaped run whose throughputs are far larger than the
+    // representative backend's. A non-representative run is on no chart at
+    // all — not as a datum, an axis tick, a label or a legend entry; the docs
+    // page describes its numbers in prose.
     let sqs = format!(
         r#"{{
           "backend": "sqs",
@@ -722,6 +722,7 @@ fn non_representative_backend_never_plots_an_absolute_value() {
             scenario("consume_parallel", "parallel", 1024, 1, 987_654.0),
             scenario("consume_parallel", "parallel", 1024, 2, 876_543.0),
             scenario("consume_parallel", "parallel", 64, 1, 765_432.0),
+            scenario("consume_batch", "batch", 64, 1, 543_210.0),
             scenario("consume_fifo", "fifo", 1024, 1, 654_321.0),
         ]
         .join(",")
@@ -729,37 +730,29 @@ fn non_representative_backend_never_plots_an_absolute_value() {
     let doc = parse(&document(&format!("{},{}", inmemory_run(true), sqs)));
 
     for (family, svg) in render_all(&doc) {
-        // No magnitude of the non-representative run may appear anywhere in
-        // the file — not as a datum, not as an axis tick, not as a label.
-        // This holds for every family, including the in-process-only one.
-        for magnitude in ["987654", "876543", "765432", "654321", "987.7k", "988k"] {
+        for magnitude in [
+            "987654", "876543", "765432", "654321", "543210", "987.7k", "988k", "543k",
+        ] {
             assert!(
                 !svg.contains(magnitude),
                 "{family:?} leaked the non-representative magnitude {magnitude}"
             );
         }
-
+        let text = joined_text(&svg);
+        for leaked in ["sqs", "LocalStack", "shape only"] {
+            assert!(
+                !text.contains(leaked),
+                "{family:?} drew the non-representative run: {leaked}"
+            );
+        }
         if family == Family::FrameworkOverhead {
-            // This family is the in-process backend by definition — "what does
-            // shove itself cost" is only meaningful with the broker removed.
-            // It does not silently drop the other backends so much as never
-            // claim to cover them, so it must say so on its face.
+            // The in-process backend by definition: "what does shove itself
+            // cost" is only meaningful with the broker removed.
             assert!(
                 svg.contains("inmemory · 64 B · lower is better"),
                 "the framework-overhead chart must state its in-process-only scope"
             );
-            continue;
         }
-        if family == Family::DispatchLatency {
-            // No sustained rung in this fixture, so there is no bar to
-            // label; the magnitude-leak assertions above still hold.
-            continue;
-        }
-
-        assert!(
-            labels_shape_only(&svg, "sqs (LocalStack"),
-            "{family:?} must label the non-representative run with its deployment"
-        );
     }
 }
 
@@ -1568,50 +1561,9 @@ fn generate_writes_nothing_when_a_late_family_refuses() {
 }
 
 #[test]
-fn a_single_series_shape_only_chart_still_shows_the_shape() {
-    // Family 5 has one bar per group; scaling each shape-only group to its
-    // own peak would render every bar at full height — a flat line
-    // regardless of the data. The shape must survive across groups.
-    let rows = format!(
-        "{},{}",
-        scenario("publish_single", "parallel", 64, 1, 1_000_000.0),
-        scenario("publish_batch", "batch", 64, 1, 10_000.0)
-    );
-    let run = format!(
-        r#"{{
-          "backend": "inmemory",
-          "broker": {{ "name": "in-process", "version": "n/a", "deployment": "in-process" }},
-          "representative": false,
-          "results": [{rows}], "failures": [], "unsupported": []
-        }}"#
-    );
-    let svg = chartgen::render_to_string(
-        &parse(&document(&run)),
-        Family::FrameworkOverhead,
-        Mode::Light,
-    )
-    .expect("chart should render");
-    let heights: std::collections::BTreeSet<String> = svg
-        .lines()
-        .filter(|l| l.contains("<rect") && l.contains("opacity"))
-        .filter_map(|l| {
-            l.split("height=\"")
-                .nth(1)
-                .and_then(|r| r.split('\"').next())
-                .map(str::to_string)
-        })
-        .collect();
-    assert!(
-        heights.len() >= 2,
-        "the two bars (100x apart in ns/msg) rendered at identical heights: {heights:?}"
-    );
-}
-
-#[test]
 fn the_legend_never_leaves_the_canvas() {
     // The widest legend this document shape can still produce: the six
-    // remaining fixed backends as shape-only runs (each label carries the
-    // "(shape only)" suffix) plus the overflow slot taken by a long-named
+    // remaining fixed backends plus the overflow slot taken by a long-named
     // unknown backend — a second unknown is refused, so this IS the worst
     // case. Every entry must stay inside the 960px viewBox or a plotted
     // series has no legible label.
@@ -1621,8 +1573,7 @@ fn the_legend_never_leaves_the_canvas() {
         .map(|b| {
             format!(
                 r#"{{
-                  "backend": "{b}", "representative": false,
-                  "broker": {{ "name": "LocalStack", "version": "3", "deployment": "docker" }},
+                  "backend": "{b}", "representative": true,
                   "results": [{}], "failures": [], "unsupported": []
                 }}"#,
                 scenario("consume_parallel", "parallel", 64, 1, 5_000.0)
@@ -1632,8 +1583,7 @@ fn the_legend_never_leaves_the_canvas() {
     let b = "foxtrot-backend-name";
     runs.push(format!(
         r#"{{
-          "backend": "{b}", "representative": false,
-          "broker": {{ "name": "LocalStack", "version": "3", "deployment": "docker" }},
+          "backend": "{b}", "representative": true,
           "results": [{}], "failures": [], "unsupported": []
         }}"#,
         scenario("consume_parallel", "parallel", 64, 1, 5_000.0)
@@ -1809,55 +1759,55 @@ fn a_framework_row_without_a_setup_window_is_rejected() {
 }
 
 #[test]
-fn a_shape_only_group_cannot_launder_a_non_finite_bar() {
-    // The finiteness guard must cover shape-only groups too: their values
-    // feed the scaling peak, and inf/inf renders NaN geometry.
-    let raw = document(&inmemory_run(false)).replace(
-        r#""throughput_msg_per_sec": 50000"#,
-        r#""throughput_msg_per_sec": 1e-300"#,
-    );
-    let doc = parse(&raw);
-    if chartgen::validate(&doc).is_err() {
-        return;
+fn the_parallel_vs_batch_chart_spans_every_consumer_count() {
+    // Batch scaling is the point: both flows are drawn across the consumer
+    // counts, parallel solid and batch dashed, one hue per backend.
+    let mut rows = Vec::new();
+    for consumers in [1u32, 2, 4, 8] {
+        let c = f64::from(consumers);
+        rows.push(scenario(
+            "consume_parallel",
+            "parallel",
+            64,
+            consumers,
+            30_000.0 * c,
+        ));
+        rows.push(scenario(
+            "consume_batch",
+            "batch",
+            64,
+            consumers,
+            70_000.0 * c,
+        ));
     }
-    for family in Family::ALL {
-        if let Ok(svg) = chartgen::render_to_string(&doc, family, Mode::Light) {
-            assert!(
-                !svg.contains("NaN"),
-                "{family:?} rendered NaN coordinates from a subnormal throughput"
-            );
-        }
-    }
-}
-
-#[test]
-fn the_parallel_vs_batch_bars_are_single_consumer_drains() {
-    // Every backend is compared at one consumer, so a bar never stands for a
-    // more parallel cell than its neighbour's.
-    let rows = [
-        scenario("consume_parallel", "parallel", 64, 1, 33_333.0),
-        scenario("consume_parallel", "parallel", 64, 8, 88_888.0),
-        scenario("consume_batch", "batch", 64, 1, 44_444.0),
-        scenario("consume_batch", "batch", 64, 8, 99_999.0),
-    ]
-    .join(",");
     let run = format!(
         r#"{{
           "backend": "kafka", "representative": true,
-          "results": [{rows}], "failures": [], "unsupported": []
-        }}"#
+          "results": [{}], "failures": [], "unsupported": []
+        }}"#,
+        rows.join(",")
     );
     let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
     let svg = chartgen::render_to_string(&doc, Family::ParallelVsBatch, Mode::Light)
         .expect("chart should render");
     let labels: Vec<String> = texts(&svg).into_iter().map(|(_, _, _, t)| t).collect();
+    for category in ["1", "2", "4", "8"] {
+        assert!(
+            labels.iter().any(|t| t == category),
+            "missing {category}: {labels:?}"
+        );
+    }
+    for series in ["kafka", "kafka batch", "parallel", "batch"] {
+        assert!(
+            labels.iter().any(|t| t == series),
+            "missing {series}: {labels:?}"
+        );
+    }
+    // One solid polyline per parallel run, and the dashed batch line as many
+    // short dashes: far more polylines than solid series alone would draw.
     assert!(
-        labels.iter().any(|t| t == "33k") && labels.iter().any(|t| t == "44k"),
-        "the one-consumer drains must be the bars: {labels:?}"
-    );
-    assert!(
-        !labels.iter().any(|t| t == "89k" || t == "100k"),
-        "an eight-consumer drain reached the chart: {labels:?}"
+        svg.matches("<polyline").count() > 20,
+        "the batch series is not dashed"
     );
 }
 
@@ -1944,15 +1894,15 @@ fn a_host_bounded_row_is_withheld_from_the_ordering_chart_and_said_to_be() {
     let svg_withheld = chartgen::render_to_string(&withheld, Family::ParallelVsBatch, Mode::Light)
         .expect("a marked row is a valid row, so the chart still renders");
 
-    // The batch bar's value label is the one string that tracks the bar.
-    let has_bar = |svg: &str| texts(svg).iter().any(|(_, _, _, c)| c == "80k");
+    // The batch line's end label is the one string that tracks the line.
+    let has_line = |svg: &str| texts(svg).iter().any(|(_, _, _, c)| c == "kafka batch");
     assert!(
-        has_bar(&svg_published),
-        "the control's batch bar must publish"
+        has_line(&svg_published),
+        "the control's batch line must publish"
     );
     assert!(
-        !has_bar(&svg_withheld),
-        "a host-bounded row must not reach the chart's batch bar"
+        !has_line(&svg_withheld),
+        "a host-bounded row must not reach the chart's batch line"
     );
     // The absence is marked where the reader looks for the bar's identity.
     let says_withheld = |svg: &str| {
@@ -1973,8 +1923,8 @@ fn a_host_bounded_row_is_withheld_from_the_ordering_chart_and_said_to_be() {
 #[test]
 fn the_committed_withheld_batch_drains_are_marked_not_plotted() {
     // Redis's one-consumer batch drains at 64 B and 1 KiB are in
-    // `withheld[]`: the chart draws no bar for them, marks the slot `n/s`,
-    // and names them in the legend. At 64 KiB nothing is withheld.
+    // `withheld[]`: the batch line starts at two consumers, and the legend
+    // names the withheld cell. At 64 KiB nothing is withheld.
     let path =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("benches/results/bench-results.json");
     let doc = chartgen::load(&path).expect("the committed results document should load");
@@ -1997,12 +1947,10 @@ fn the_committed_withheld_batch_drains_are_marked_not_plotted() {
             marked, withheld,
             "{chart:?}: legend marker disagrees with withheld[]"
         );
-        if withheld {
-            assert!(
-                svg.contains("n/s"),
-                "{chart:?}: the withheld slot has no marker"
-            );
-        }
+        assert!(
+            texts(&svg).iter().any(|(_, _, _, c)| c == "redis batch"),
+            "{chart:?}: redis's batch line must still be drawn from two consumers"
+        );
     }
 }
 
@@ -3455,14 +3403,13 @@ fn the_overhead_chart_opens_no_column_for_a_short_setup_bound_flow() {
 }
 
 #[test]
-fn an_sqs_supervisor_row_is_charted_as_the_parallel_consume_it_spells() {
+fn a_supervisor_row_is_charted_as_the_parallel_consume_it_spells() {
     // `supervisor` is the SQS name for the parallel-consume primitive; a
-    // measured SQS run must appear in the consume slices (shape-only, since
-    // LocalStack is not representative), not be captioned as a gap.
+    // representative run measuring it under that name must appear in the
+    // consume slices, not be dropped as a missing `consume_parallel`.
     let run = format!(
         r#"{{
-          "backend": "sqs", "representative": false,
-          "broker": {{ "name": "LocalStack", "version": "x", "deployment": "localstack" }},
+          "backend": "sqs", "representative": true,
           "results": [{},{}], "failures": [],
           "unsupported": [
             {{ "flow": "consume_parallel", "reason": "spelled supervisor on this backend" }},
@@ -3478,8 +3425,8 @@ fn an_sqs_supervisor_row_is_charted_as_the_parallel_consume_it_spells() {
         let svg =
             chartgen::render_to_string(&doc, family, Mode::Light).expect("chart should render");
         assert!(
-            labels_shape_only(&svg, "sqs (LocalStack"),
-            "{family:?}: the sqs supervisor rows must be charted, labelled with their deployment"
+            texts(&svg).iter().any(|(_, _, _, c)| c == "sqs"),
+            "{family:?}: the supervisor rows must be charted as sqs's parallel consume"
         );
     }
 }
@@ -3687,13 +3634,6 @@ fn every_published_bar_carries_a_value_label() {
     // On a shared linear axis one fast backend makes the others a few
     // pixels tall; the label is what keeps them readable.
     let doc = parse(&document(&inmemory_run(true)));
-    let svg = chartgen::render_to_string(&doc, Family::ParallelVsBatch, Mode::Light)
-        .expect("chart should render");
-    let labels: Vec<String> = texts(&svg).into_iter().map(|(_, _, _, t)| t).collect();
-    assert!(
-        labels.iter().any(|t| t == "10k"),
-        "parallel bar has no value label: {labels:?}"
-    );
     let svg = chartgen::render_to_string(&doc, Family::FrameworkOverhead, Mode::Light)
         .expect("chart should render");
     let labels: Vec<String> = texts(&svg).into_iter().map(|(_, _, _, t)| t).collect();
@@ -3701,28 +3641,6 @@ fn every_published_bar_carries_a_value_label() {
     assert!(
         labels.iter().any(|t| t == "100k"),
         "overhead bar has no value label: {labels:?}"
-    );
-}
-
-#[test]
-fn a_shape_only_bar_carries_no_value_label() {
-    let run = format!(
-        r#"{{
-          "backend": "sqs", "representative": false,
-          "broker": {{ "name": "LocalStack", "version": "x", "deployment": "localstack" }},
-          "results": [{},{}], "failures": [],
-          "unsupported": [{{ "flow": "consume_batch", "reason": "no batch on sqs" }}]
-        }}"#,
-        scenario("consume_parallel", "parallel", 64, 1, 777.0),
-        scenario("consume_fifo", "fifo", 64, 1, 333.0)
-    );
-    let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
-    let svg = chartgen::render_to_string(&doc, Family::ParallelVsBatch, Mode::Light)
-        .expect("chart should render");
-    let labels: Vec<String> = texts(&svg).into_iter().map(|(_, _, _, t)| t).collect();
-    assert!(
-        !labels.iter().any(|t| t == "777" || t == "333"),
-        "a shape-only bar was labelled with its magnitude: {labels:?}"
     );
 }
 
@@ -4153,18 +4071,6 @@ fn every_ink_role_and_series_hue_clears_its_surface() {
             assert!(
                 ratio >= 1.9,
                 "{mode:?} series slot {i} contrast {ratio:.2} is under the 1.9:1 mark floor"
-            );
-        }
-        // The pre-blended muted fills are, by construction, the lowest-
-        // contrast marks in the system (shape-only and lower-bound bars).
-        // Muted is the point — the floor is set to catch invisibility (a
-        // typo'd blend lands near 1.0), not to promise full a11y contrast.
-        for (i, fill) in mode.muted_fills().iter().enumerate() {
-            let ratio = contrast(fill, &surface);
-            assert!(
-                ratio >= 1.4,
-                "{mode:?} muted fill for slot {i} contrast {ratio:.2} is under the 1.4:1 \
-                 visibility floor"
             );
         }
     }
@@ -4777,19 +4683,6 @@ fn a_failed_drain_is_not_masked_by_its_sustained_rung() {
     );
 }
 
-/// Every text node of a chart in reading order. A caption sentence wraps
-/// across nodes at [`chartgen::NOTE_WRAP`], so a phrase is asserted against
-/// this rather than the raw SVG, which would make the assertion a claim
-/// about where the line happened to break.
-/// Whether a chart names a series by `label_prefix` and says it is drawn
-/// as a shape only — in the line legend's own label, or in a bar chart's
-/// trailing legend entry.
-fn labels_shape_only(svg: &str, label_prefix: &str) -> bool {
-    let labels: Vec<String> = texts(svg).into_iter().map(|(_, _, _, t)| t).collect();
-    labels.iter().any(|t| t.starts_with(label_prefix))
-        && labels.iter().any(|t| t.contains("shape only"))
-}
-
 fn joined_text(svg: &str) -> String {
     texts(svg)
         .into_iter()
@@ -5119,9 +5012,9 @@ fn the_docs_page_names_every_caveat_the_committed_charts_leave_out() {
         let backend = run.backend.as_str();
         if !run.representative {
             assert!(
-                lower.contains(&format!("{backend} (localstack, shape only)"))
-                    && lower.contains(&format!("{backend}: shape only")),
-                "the page must say {backend} is drawn as a shape only, and on what"
+                page.contains(&format!("`{backend}` is on no chart"))
+                    && page.contains("LocalStack"),
+                "the page must say {backend} is left off the charts, and why"
             );
         }
         if chartgen::DRAINLESS_BACKENDS.contains(&backend) {
