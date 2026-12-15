@@ -116,10 +116,9 @@ cells finished in under 1 s, too short to publish even as a bound.
 
 ### Dispatch latency
 
-Per-message dispatch percentiles (p50/p95/p99). When the results document
-cannot support the claim, the chart refuses on its face instead of plotting a
-misleading number — the accounting for each backend is rendered in the chart
-itself.
+Per-message dispatch percentiles (p50/p95/p99). Only a sustained offered-load
+rung supplies them: a backend without one has no bars, and a payload where no
+backend has one renders empty axes rather than a misleading number.
 
 ![Dispatch latency percentiles, per backend](/bench/dispatch-latency-dark.svg)
 

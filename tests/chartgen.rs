@@ -751,12 +751,8 @@ fn non_representative_backend_never_plots_an_absolute_value() {
             continue;
         }
         if family == Family::DispatchLatency {
-            // The refusal panel publishes no run at all, so there is no bar
-            // to label; the magnitude-leak assertions above still hold.
-            assert!(
-                svg.contains("no publishable dispatch-latency measurement"),
-                "the latency panel must state its refusal"
-            );
+            // No sustained rung in this fixture, so there is no bar to
+            // label; the magnitude-leak assertions above still hold.
             continue;
         }
 
@@ -1493,28 +1489,30 @@ fn empty_provenance_fields_are_rejected() {
 }
 
 #[test]
-fn the_latency_family_publishes_a_refusal_panel_not_bars() {
-    // The v4 dispatch percentiles are queue residency under a saturated
-    // drain (and not even that on every backend); publishing them as
-    // comparable per-backend latency bars would be a false chart. The family
-    // renders a provenanced refusal panel instead until the harness measures
-    // under matched load.
+fn the_latency_family_draws_no_bar_without_a_sustained_rung() {
+    // A drain row's dispatch percentiles are queue residency under a
+    // saturated backlog; publishing them as comparable per-backend latency
+    // bars would be a false chart. Without a sustained rung the chart is
+    // its frame and empty axes, and carries no prose.
     let svg = chartgen::render_to_string(
         &parse(&document(&inmemory_run(true))),
         Family::DispatchLatency,
         Mode::Light,
     )
-    .expect("the panel should render");
+    .expect("the empty chart should render");
     assert!(
-        svg.contains("no publishable dispatch-latency measurement"),
-        "the panel must state the refusal on its face"
+        !texts(&svg)
+            .iter()
+            .any(|(_, _, _, c)| c.contains("inmemory") || c.contains("offered-load")),
+        "an empty latency chart names no backend and explains nothing on its face"
     );
-    // The only rects a refusal panel may carry are the painted surface and
-    // the border ring — both canvas-sized. Any other rect is a bar drawn
-    // from the unpublishable field.
+    // The only rects it may carry are the two canvas-sized ones (surface and
+    // border ring) and the three legend swatches (p50, p95, p99). Any other
+    // rect is a bar drawn from the unpublishable field.
     let (full_size, total) = full_size_rects(&svg);
     assert_eq!(
-        full_size, total,
+        (full_size, total),
+        (2, 5),
         "no bars may be drawn from the unpublishable field"
     );
 }
@@ -3120,28 +3118,6 @@ fn a_setup_bound_cell_is_not_plotted_in_the_line_charts() {
 }
 
 #[test]
-fn the_latency_panel_accounts_for_every_backend() {
-    // The refusal panel withholds every percentile for one shared reason,
-    // but a chart that names no backend cannot show that sqs was never
-    // measured while the other five were.
-    let doc = parse(&document(&format!(
-        "{},{}",
-        inmemory_run(true),
-        declared_only_run("sqs", "not measured in this document")
-    )));
-    let svg = chartgen::render_to_string(&doc, Family::DispatchLatency, Mode::Light)
-        .expect("panel should render");
-    assert!(
-        svg.contains("inmemory") && svg.contains("no offered-load rows"),
-        "the panel must name the backends whose corpus-mode percentiles are withheld"
-    );
-    assert!(
-        svg.contains("sqs") && svg.contains("no measured rows"),
-        "the panel must distinguish a backend with no rows at all"
-    );
-}
-
-#[test]
 fn empty_provenance_fields_are_refused() {
     // The provenance block is the artifact's reason to exist; a v4 document
     // that omits the toolchain or the host cannot render a complete one.
@@ -3983,36 +3959,6 @@ fn an_end_label_wider_than_the_gutter_cap_is_refused() {
             "the refusal must name the end-label gutter: {msg}"
         ),
         other => panic!("an unlabellable name must refuse to render: {other:?}"),
-    }
-}
-
-#[test]
-fn a_refusal_panel_that_cannot_fit_its_band_is_refused() {
-    // The dispatch-latency accounting lines used to travel through frame()'s
-    // footer, where the caption-block guard counted them; drawn as a free
-    // panel block they need the same loud refusal when they outgrow the band
-    // the frame guard proves free — never a silent overprint of the footer.
-    // 20 long-named backends wrap to ~28 accounting lines (~470px), taller
-    // than the whole footer-to-chrome gap this fixture leaves free.
-    let runs: Vec<String> = (0..20)
-        .map(|i| {
-            format!(
-                r#"{{
-                  "backend": "{}-{i}", "representative": true,
-                  "results": [{}], "failures": [], "unsupported": []
-                }}"#,
-                "x".repeat(148),
-                scenario("consume_parallel", "parallel", 64, 1, 5_000.0)
-            )
-        })
-        .collect();
-    let doc = parse(&document(&runs.join(",")));
-    match chartgen::render_to_string(&doc, Family::DispatchLatency, Mode::Light) {
-        Err(ChartError::Render(msg)) => assert!(
-            msg.contains("panel"),
-            "the refusal must name the panel band: {msg}"
-        ),
-        other => panic!("an oversized panel block must refuse to render: {other:?}"),
     }
 }
 

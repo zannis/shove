@@ -1963,7 +1963,7 @@ struct Theme {
     /// Title ink.
     primary: RGBColor,
     /// Read-out ink: subtitle, category labels, bar value labels,
-    /// the rule-3 "n/s" markers, the refusal-panel sentence, legend text and
+    /// the rule-3 "n/s" markers, legend text and
     /// line end-labels. Anything a reader consults for meaning.
     secondary: RGBColor,
     /// Furniture ink: axis tick labels, axis descriptions, the provenance footer,
@@ -2293,9 +2293,7 @@ const LEGEND_ROW: i32 = 16;
 /// What sits between the plot body's bottom and the footer's first baseline:
 /// the chart's bottom margin plus the reserved gap.
 const PLOT_BOTTOM_GAP: i32 = 26 + 18;
-/// Baseline-to-baseline spacing for the refusal panel's accounting lines.
-const LINE: i32 = 16;
-/// Characters per footer or refusal-panel line.
+/// The most characters the footer may hold.
 ///
 /// An estimate, not a measurement — and deliberately so. `plotters` runs
 /// without the `ttf` feature, so it has no real text metrics either, and an
@@ -2303,66 +2301,12 @@ const LINE: i32 = 16;
 /// ~12.1px the usable width (`WIDTH - 2 * GUTTER`) over a ~0.52em average
 /// advance holds ~145 characters; 118 keeps ~150px of slack for wide
 /// fallback fonts (the overflow test checks the same extents at 0.55em).
-const NOTE_WRAP: usize = 118;
-
-/// Break a refusal-panel line at word boundaries so it cannot run off the
-/// canvas. A line that leaves the page is the same failure as no line at all.
-fn wrap(text: &str, width: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut current = String::new();
-    for word in text.split_whitespace() {
-        // A single token longer than the width (a URL in a free-text
-        // unsupported[] reason) is split hard: an unbreakable token would
-        // otherwise render one line far past the canvas edge — the exact
-        // "reason that leaves the page" this function exists to prevent.
-        if word.chars().count() > width {
-            if !current.is_empty() {
-                lines.push(std::mem::take(&mut current));
-            }
-            let chars: Vec<char> = word.chars().collect();
-            for chunk in chars.chunks(width) {
-                lines.push(chunk.iter().collect());
-            }
-            // The final chunk becomes the current line, so a following
-            // word may join it when it fits — only the full-width chunks
-            // are committed as lines.
-            if let Some(last) = lines.pop() {
-                current = last;
-            }
-            continue;
-        }
-        let extra = if current.is_empty() { 0 } else { 1 };
-        if !current.is_empty() && current.chars().count() + extra + word.chars().count() > width {
-            lines.push(std::mem::take(&mut current));
-        }
-        if !current.is_empty() {
-            current.push(' ');
-        }
-        current.push_str(word);
-    }
-    if !current.is_empty() {
-        lines.push(current);
-    }
-    if lines.is_empty() {
-        lines.push(String::new());
-    }
-    lines
-}
+const FOOTER_MAX_CHARS: usize = 118;
 
 /// Where the subtitle's baseline sits; the title's is at 18.
 const SUBTITLE_Y: i32 = 48;
 /// Where the footer's baseline sits, up from the canvas bottom.
 const FOOTER_INSET: i32 = 26;
-
-/// What `frame` proved about the canvas it framed: the vertical band
-/// `[band_top, band_bottom]` its guard proved free between the chrome and
-/// the footer. Consumers center or guard against THIS, never against a
-/// re-derivation of frame's internals — the re-derived copy is the one that
-/// drifts.
-struct FrameLayout {
-    band_top: i32,
-    band_bottom: i32,
-}
 
 /// Draw the title, the one-line subtitle and the one-line provenance footer,
 /// then hand back the region the chart body should occupy.
@@ -2373,7 +2317,7 @@ fn frame<'b>(
     title: &str,
     subtitle: &str,
     legend_rows: i32,
-) -> Result<(DrawingArea<SVGBackend<'b>, Shift>, FrameLayout), ChartError> {
+) -> Result<DrawingArea<SVGBackend<'b>, Shift>, ChartError> {
     let render = |e: DrawingAreaErrorKind<std::io::Error>| ChartError::Render(e.to_string());
     let theme = mode.theme();
     let canvas_h = HEIGHT as i32;
@@ -2420,9 +2364,9 @@ fn frame<'b>(
         )));
     }
     // The footer carries document text, so its width is checked rather than
-    // trusted: past NOTE_WRAP characters it would run off the canvas.
+    // trusted: past FOOTER_MAX_CHARS it would run off the canvas.
     let footer = footer(doc);
-    if footer.chars().count() > NOTE_WRAP {
+    if footer.chars().count() > FOOTER_MAX_CHARS {
         return Err(ChartError::Render(format!(
             "`{title}`: the provenance footer ({} chars) is wider than the canvas",
             footer.chars().count()
@@ -2432,17 +2376,11 @@ fn frame<'b>(
         .map_err(render)?;
 
     let reserved = (FOOTER_INSET + 18).max(0) as u32;
-    Ok((
-        root.margin(
-            (70 + legend_extra).max(0) as u32,
-            reserved,
-            FRAME_MARGIN as u32,
-            FRAME_MARGIN as u32,
-        ),
-        FrameLayout {
-            band_top,
-            band_bottom,
-        },
+    Ok(root.margin(
+        (70 + legend_extra).max(0) as u32,
+        reserved,
+        FRAME_MARGIN as u32,
+        FRAME_MARGIN as u32,
     ))
 }
 
@@ -2898,7 +2836,7 @@ fn line_chart(
         legend.push((label, colour_of(backend)?));
     }
     let (legend_slots, legend_rows) = legend_layout(&legend)?;
-    let (area, _) = frame(root, doc, mode, title, subtitle, legend_rows)?;
+    let area = frame(root, doc, mode, title, subtitle, legend_rows)?;
 
     // Absolute magnitudes come only from representative runs. A shape-only
     // series is drawn against the same box but its values are fractions, so it
@@ -3295,7 +3233,7 @@ fn bar_chart(
     // cells and shape-only groups.
     let legend: Vec<(String, RGBColor)> = series.iter().cloned().chain(legend_extra).collect();
     let (legend_slots, legend_rows) = legend_layout(&legend)?;
-    let (area, _) = frame(root, doc, mode, title, subtitle, legend_rows)?;
+    let area = frame(root, doc, mode, title, subtitle, legend_rows)?;
 
     // Only representative groups set the scale, so a non-representative
     // magnitude can never be read off the axis. Lower-bound bars do
@@ -3642,21 +3580,11 @@ fn render_parallel_vs_batch(
 
 // ── Family 3: dispatch latency percentiles ──────────────────────────────────
 
-/// Publishes an explicit refusal panel, not bars — for now.
-///
-/// The v4 rows' dispatch percentiles measure publish-timestamp →
-/// handler-entry while the driver publishes the whole corpus concurrently
-/// with the drain. Under a saturated backlog that quantity is queue
-/// residency: the median is ≈ half the drain window (four of five committed
-/// backends show exactly that — rabbitmq: 104.8 s window, 53,515 ms p50),
-/// a function of corpus size and the publish/drain rate ratio rather than
-/// of anything shove does per message. Kafka's publish path overlaps the
-/// drain differently, so its 18 ms is not even the same quantity. One
-/// "lower is better" axis over both would publish a false cross-backend
-/// comparison — the same class of defect the `handler_cost` markers exist
-/// to refuse. The bars return when the harness records dispatch latency
-/// under matched load; the panel keeps the file present, provenanced and
-/// byte-deterministic so the staleness contract is unaffected.
+/// Bars come only from sustained offered-load rungs. A drain row's dispatch
+/// percentiles time publish → handler entry while a backlog drains, which is
+/// queue residency rather than a per-message dispatch cost, and is not
+/// comparable across backends. A slice with no sustained rung renders its
+/// empty axes rather than refusing every other family with it.
 fn render_dispatch_latency(
     doc: &Document,
     root: &DrawingArea<SVGBackend<'_>, Shift>,
@@ -3678,35 +3606,9 @@ fn render_dispatch_latency(
     };
     let mut groups = Vec::new();
     let mut charted: Vec<&BackendRun> = Vec::new();
-    let mut without: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for run in &doc.runs {
         let candidates: Vec<&ScenarioResult> = run.results.iter().filter(|r| in_slice(r)).collect();
         let Some(min_workers) = candidates.iter().map(|r| r.consumers).min() else {
-            // The reason is read off this slice's rungs, not the run's: a
-            // producer-bound rung at another payload says nothing about this
-            // one.
-            let rungs: Vec<&ScenarioResult> = run
-                .results
-                .iter()
-                .filter(|r| {
-                    canonical_flow(&r.flow) == HEADLINE_FLOW
-                        && r.payload_bytes == payload
-                        && r.load.is_some()
-                })
-                .collect();
-            let reason = if !rungs.is_empty() && rungs.iter().all(|r| r.is_producer_bound()) {
-                "every rung producer-bound"
-            } else if !rungs.is_empty() {
-                "no rung sustained"
-            } else if run.results.is_empty() {
-                "no measured rows"
-            } else {
-                "no offered-load rows (drain percentiles are backlog residency, not latency)"
-            };
-            without
-                .entry(reason)
-                .or_default()
-                .push(run.backend.as_str());
             continue;
         };
         let Some(row) = candidates
@@ -3728,10 +3630,6 @@ fn render_dispatch_latency(
         charted.push(run);
     }
 
-    if groups.is_empty() {
-        return render_latency_refusal(doc, root, mode, payload, &without);
-    }
-
     let series: Vec<(String, RGBColor)> = ["p50", "p95", "p99"]
         .iter()
         .enumerate()
@@ -3742,82 +3640,16 @@ fn render_dispatch_latency(
         root,
         mode,
         Family::DispatchLatency.title(),
-        &latency_subtitle(payload),
+        &format!(
+            "{HEADLINE_FLOW} · {} · lower is better",
+            fmt_payload(payload)
+        ),
         "milliseconds",
         "backend",
         &series,
         &groups,
         shape_only_legend(mode, &charted).into_iter().collect(),
     )
-}
-
-fn latency_subtitle(payload: u64) -> String {
-    format!(
-        "{HEADLINE_FLOW} · {} · lower is better",
-        fmt_payload(payload)
-    )
-}
-
-/// The latency family when the document holds no sustained offered-load
-/// rung to publish: a provenanced refusal panel that says why, per backend,
-/// rather than bars drawn from a field that is not latency.
-/// The air under the refusal panel's headline, to its first accounting line.
-const PANEL_HEAD_ADVANCE: i32 = 25;
-
-fn render_latency_refusal(
-    doc: &Document,
-    root: &DrawingArea<SVGBackend<'_>, Shift>,
-    mode: Mode,
-    payload: u64,
-    without: &BTreeMap<&str, Vec<&str>>,
-) -> Result<(), ChartError> {
-    let render = |e: DrawingAreaErrorKind<std::io::Error>| ChartError::Render(e.to_string());
-    let theme = mode.theme();
-    let (_, layout) = frame(
-        root,
-        doc,
-        mode,
-        Family::DispatchLatency.title(),
-        &latency_subtitle(payload),
-        0,
-    )?;
-    // The panel body: the refusal sentence plus the per-backend accounting,
-    // centered as a block inside the band the frame guard proves free of
-    // both the chrome above and any permitted footer top below. Every line
-    // wraps at NOTE_WRAP (≤ ~810px wide), so a centered line spans at most
-    // [75, 885] and stays inside the canvas on both edges.
-    let mut body: Vec<(String, i32)> = vec![(
-        "no publishable dispatch-latency measurement in this document".to_string(),
-        LABEL_PX,
-    )];
-    for (reason, backends) in without {
-        for line in wrap(&format!("{reason}: {}", backends.join(", ")), NOTE_WRAP) {
-            body.push((line, FOOT_PX));
-        }
-    }
-    // One spelling of the block's vertical rhythm: the guard measures the
-    // sum of exactly the advances the drawing loop takes, so retuning the
-    // air cannot desynchronise the guard from the ink.
-    let advance = |i: usize| -> i32 { if i == 0 { PANEL_HEAD_ADVANCE } else { LINE } };
-    let block_h = (0..body.len()).fold(0i32, |h, i| h.saturating_add(advance(i)));
-    if block_h > layout.band_bottom.saturating_sub(layout.band_top) {
-        return Err(ChartError::Render(format!(
-            "the dispatch-latency accounting ({} lines) does not fit the refusal \
-             panel's band",
-            body.len()
-        )));
-    }
-    // Non-negative by the guard above — no clamp, so an overflow can never
-    // silently pin to band_top again.
-    let mut y =
-        layout.band_top + (layout.band_bottom - layout.band_top).saturating_sub(block_h) / 2;
-    for (i, (line, px)) in body.iter().enumerate() {
-        let style = centred(theme.secondary, *px);
-        root.draw_text(line, &style, (WIDTH as i32 / 2, y))
-            .map_err(render)?;
-        y = y.saturating_add(advance(i));
-    }
-    Ok(())
 }
 
 // ── Family 4: framework overhead, ns/msg per flow ───────────────────────────
@@ -3971,7 +3803,7 @@ fn render_validated(doc: &Document, chart: Chart, mode: Mode) -> Result<String, 
 /// Render every chart into `out_dir`, which must already exist.
 ///
 /// Every family renders to memory before any file is written: render-stage
-/// refusals (a missing in-process run, unusable percentiles, an oversized
+/// refusals (a missing in-process run, an oversized
 /// legend) can fire after `validate` passes, and a failure midway
 /// through the loop would otherwise leave the directory a mix of regenerated
 /// and stale charts — worse than none.
