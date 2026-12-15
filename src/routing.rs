@@ -35,7 +35,6 @@ pub(crate) fn hold_delay(hold_queues: &[HoldQueue], retry_count: u32) -> Duratio
 /// handler returns `outcome`. Execution (ack/commit/publish/DLQ) and the
 /// empty-hold-queue fallback are intentionally left to each backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // unused in an aws-sns-sqs-only build; see the note on `decide_retry`
 pub(crate) enum RetryDecision {
     /// Handler succeeded — ack/commit the message.
     Ack,
@@ -116,22 +115,29 @@ pub(crate) fn drain_timeout_outcome(
 /// Whether the retry budget is exhausted. `max_retries = N` permits N retries,
 /// so a message is terminal once `retry_count >= max_retries`. Single source of
 /// truth for the boundary shared by `decide_retry` and pre-handler gates.
-#[allow(dead_code)] // unused in an aws-sns-sqs-only build; see the note on `decide_retry`
 pub(crate) fn retries_exhausted(retry_count: u32, max_retries: u32) -> bool {
     retry_count >= max_retries
+}
+
+/// Whether a delivery arrives with its whole budget already spent: its
+/// `retry_count` is past `max_retries`, so it has had its 1 + `max_retries`
+/// handler runs. Only SNS/SQS needs it: it cannot dead-letter a message itself,
+/// so a message [`decide_retry`] retired comes back until the queue's redrive
+/// moves it, and must not reach the handler again.
+#[allow(dead_code)] // only SNS/SQS calls it
+pub(crate) fn budget_spent(retry_count: u32, max_retries: u32) -> bool {
+    retry_count > max_retries
 }
 
 /// Decide the routing for `outcome`. The retry-budget boundary lives here:
 /// `max_retries = N` permits 1 initial attempt + N retries, so the message
 /// goes to the DLQ once `retry_count >= max_retries`.
 ///
-/// This module is compiled for any backend feature because SNS/SQS needs
-/// [`handler_timeout_outcome`], but SNS/SQS hand-rolls its own retry-budget
-/// checks and reaches none of the rest — so in a build with `aws-sns-sqs` and
-/// no other backend, everything here except that one helper is genuinely
-/// unused. Hence the `dead_code` allows, rather than a narrower `cfg`, which
-/// would have to enumerate the other five backends on every item.
-#[allow(dead_code)]
+/// This module is compiled for any backend feature, but in a build with
+/// `aws-sns-sqs` and no other backend several items here (the hold-queue
+/// helpers, [`PoisonedKeys`]) are genuinely unused. Hence the `dead_code`
+/// allows, rather than a narrower `cfg`, which would have to enumerate the
+/// other five backends on every item.
 pub(crate) fn decide_retry(outcome: &Outcome, retry_count: u32, max_retries: u32) -> RetryDecision {
     match outcome {
         Outcome::Ack => RetryDecision::Ack,
@@ -296,6 +302,18 @@ mod tests {
         assert!(!retries_exhausted(2, 3));
         assert!(retries_exhausted(3, 3));
         assert!(retries_exhausted(0, 0));
+    }
+
+    #[test]
+    fn budget_is_spent_only_past_the_last_permitted_run() {
+        assert!(
+            !budget_spent(3, 3),
+            "retry_count == max_retries is the last run"
+        );
+        assert!(budget_spent(4, 3));
+        assert!(!budget_spent(0, 0), "max_retries = 0 still runs once");
+        assert!(budget_spent(1, 0));
+        assert!(!budget_spent(u32::MAX, u32::MAX));
     }
 
     #[test]

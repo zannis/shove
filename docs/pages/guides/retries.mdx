@@ -62,7 +62,7 @@ If a topic has hold queues but no DLQ, a warning is logged at build time: messag
 
 ## max\_retries
 
-`ConsumerOptions::with_max_retries(N)` sets how many times a message can be retried before being routed to the DLQ. The default is **10**. A message gets one initial attempt plus N retries, so a handler that always returns `Retry` runs N + 1 times. RabbitMQ, Kafka, NATS JetStream, NatsCore, Redis Streams and the in-memory backend share this rule; RabbitMQ adopted it in 0.18.0, and ran the handler N times before. A backend whose no-hold-queue fallback requeues without counting, such as a non-sequenced RabbitMQ topic, never spends the budget without hold queues; [With no hold queues](/concepts/outcomes#with-no-hold-queues) lists the fallback per backend. SNS/SQS still dead-letters a message that arrives with `retry_count >= max_retries` before calling its handler, so a handler there runs N times.
+`ConsumerOptions::with_max_retries(N)` sets how many times a message can be retried before being routed to the DLQ. The default is **10**. A message gets one initial attempt plus N retries, so a handler that always returns `Retry` runs N + 1 times. Every backend shares this rule; RabbitMQ and SNS/SQS adopted it in 0.18.0, and ran the handler N times before. A backend whose no-hold-queue fallback requeues without counting, such as a non-sequenced RabbitMQ topic, never spends the budget without hold queues; [With no hold queues](/concepts/outcomes#with-no-hold-queues) lists the fallback per backend. On SNS/SQS the queue's redrive policy also caps a sequenced message's runs; see [Retry budget](/backends/sqs#retry-budget).
 
 ```rust,no_run
 let opts = ConsumerOptions::<InMemory>::new()

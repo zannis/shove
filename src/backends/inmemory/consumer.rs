@@ -292,20 +292,23 @@ where
     let redeliveries = TaskTracker::new();
 
     loop {
-        // Pull messages up to prefetch.
-        while inflight.len() < prefetch
-            && !shutdown.is_cancelled()
-            && !broker_shutdown.is_cancelled()
-        {
-            let env_opt = queue.buffer.lock().await.pop_front();
-            let Some(env) = env_opt else { break };
-
-            queue.space.notify_one();
-            queue.in_flight.fetch_add(1, Ordering::Release);
+        if shutdown.is_cancelled() || broker_shutdown.is_cancelled() {
+            break;
+        }
+        let free = prefetch.saturating_sub(inflight.len());
+        // One buffer-lock acquisition per refill, however many slots freed:
+        // a lock taken per message serialises every consumer on the queue.
+        let pulled = if free == 0 {
+            Vec::new()
+        } else {
+            queue.drain_up_to(free).await
+        };
+        if !pulled.is_empty() {
             options.processing.store(true, Ordering::Release);
-
+        }
+        for env in pulled {
             let ticket = next_ticket;
-            next_ticket += 1;
+            next_ticket = next_ticket.wrapping_add(1);
 
             let handler_clone = Arc::clone(&handler);
             let ctx_clone = Arc::clone(&ctx);
@@ -332,10 +335,6 @@ where
             envelopes.insert(abort.id(), (ticket, env));
         }
 
-        if shutdown.is_cancelled() || broker_shutdown.is_cancelled() {
-            break;
-        }
-
         let ready_notified = queue.ready.notified();
         tokio::pin!(ready_notified);
 
@@ -344,52 +343,25 @@ where
             _ = shutdown.cancelled() => break,
             _ = broker_shutdown.cancelled() => break,
             join = inflight.join_next_with_id(), if !inflight.is_empty() => {
-                match join {
-                    Some(Ok((task_id, (ticket, handled)))) => {
-                        if let Some((_, env)) = envelopes.remove(&task_id) {
-                            pending.insert(ticket, (env, handled));
-                            drain_pending(
-                                &broker,
-                                topology,
-                                &queue,
-                                &mut pending,
-                                &mut next_route,
-                                &options,
-                                subscription_closed.as_ref(),
-                                &mut survivors,
-                                &redeliveries,
-                            )
-                            .await;
-                            if inflight.is_empty() {
-                                options.processing.store(false, Ordering::Release);
-                            }
-                        }
-                    }
-                    Some(Err(join_err)) => {
-                        let task_id = join_err.id();
-                        if let Some((ticket, env)) = envelopes.remove(&task_id) {
-                            tracing::warn!(error = ?join_err, ticket, "handler task panicked — retrying message");
-                            pending.insert(ticket, (env, (Outcome::Retry, None)));
-                            drain_pending(
-                                &broker,
-                                topology,
-                                &queue,
-                                &mut pending,
-                                &mut next_route,
-                                &options,
-                                subscription_closed.as_ref(),
-                                &mut survivors,
-                                &redeliveries,
-                            )
-                            .await;
-                            if inflight.is_empty() {
-                                options.processing.store(false, Ordering::Release);
-                            }
-                        } else {
-                            tracing::error!(error = ?join_err, "consumer task join error without tracked envelope");
-                        }
-                    }
-                    None => {}
+                let Some(first) = join else { continue };
+                collect_finished(first, &mut envelopes, &mut pending);
+                while let Some(next) = inflight.try_join_next_with_id() {
+                    collect_finished(next, &mut envelopes, &mut pending);
+                }
+                drain_pending(
+                    &broker,
+                    topology,
+                    &queue,
+                    &mut pending,
+                    &mut next_route,
+                    &options,
+                    subscription_closed.as_ref(),
+                    &mut survivors,
+                    &redeliveries,
+                )
+                .await;
+                if inflight.is_empty() {
+                    options.processing.store(false, Ordering::Release);
                 }
             }
             _ = &mut ready_notified, if inflight.len() < prefetch => continue,
@@ -398,20 +370,7 @@ where
 
     // Graceful drain.
     while let Some(res) = inflight.join_next_with_id().await {
-        match res {
-            Ok((task_id, (ticket, handled))) => {
-                if let Some((_, env)) = envelopes.remove(&task_id) {
-                    pending.insert(ticket, (env, handled));
-                }
-            }
-            Err(join_err) => {
-                let task_id = join_err.id();
-                if let Some((ticket, env)) = envelopes.remove(&task_id) {
-                    tracing::warn!(error = ?join_err, ticket, "handler task panicked during drain — retrying message");
-                    pending.insert(ticket, (env, (Outcome::Retry, None)));
-                }
-            }
-        }
+        collect_finished(res, &mut envelopes, &mut pending);
     }
     drain_pending(
         &broker,
@@ -442,6 +401,31 @@ where
     redeliveries.wait().await;
     options.processing.store(false, Ordering::Release);
     Ok(())
+}
+
+/// File one finished handler task under its ticket in `pending`, recovering
+/// the envelope from `envelopes`. A panicked handler is filed as a `Retry`.
+fn collect_finished(
+    join: std::result::Result<(tokio::task::Id, (u64, Handled)), tokio::task::JoinError>,
+    envelopes: &mut HashMap<tokio::task::Id, (u64, Envelope)>,
+    pending: &mut BTreeMap<u64, (Envelope, Handled)>,
+) {
+    match join {
+        Ok((task_id, (ticket, handled))) => {
+            if let Some((_, env)) = envelopes.remove(&task_id) {
+                pending.insert(ticket, (env, handled));
+            }
+        }
+        Err(join_err) => {
+            let task_id = join_err.id();
+            if let Some((ticket, env)) = envelopes.remove(&task_id) {
+                tracing::warn!(error = ?join_err, ticket, "handler task panicked — retrying message");
+                pending.insert(ticket, (env, (Outcome::Retry, None)));
+            } else {
+                tracing::error!(error = ?join_err, "consumer task join error without tracked envelope");
+            }
+        }
+    }
 }
 
 /// Put messages whose DLQ publish the per-consumer token cut short back at
@@ -2594,7 +2578,8 @@ mod tests {
 
     use super::*;
     use crate::backends::inmemory::client::{Envelope, InMemoryConfig};
-    use crate::codec::JsonCodec;
+    use crate::codec::{JsonCodec, RawBytesCodec};
+    use crate::define_topic;
     use crate::topology::TopologyBuilder;
 
     fn broadcast_topology() -> &'static QueueTopology {
@@ -3103,6 +3088,89 @@ mod tests {
             "a batch survivor whose requeue lost the race against broker \
              shutdown must be settled as lost, not requeued onto the \
              shut-down broker"
+        );
+    }
+
+    define_topic!(
+        BulkRefillTopic,
+        Vec<u8>,
+        TopologyBuilder::new("bulk-refill").build(),
+        codec = RawBytesCodec
+    );
+
+    /// Holds every delivery until the test opens the gate.
+    struct GatedHandler {
+        gate: Arc<tokio::sync::Semaphore>,
+    }
+
+    impl MessageHandler<BulkRefillTopic> for GatedHandler {
+        type Context = ();
+        async fn handle(&self, _: Vec<u8>, _: MessageMetadata, _: &()) -> Outcome {
+            if let Ok(permit) = self.gate.acquire().await {
+                permit.forget();
+            }
+            Outcome::Ack
+        }
+    }
+
+    async fn wait_for_in_flight(queue: &QueueState, want: u64) -> u64 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let seen = queue.in_flight.load(Ordering::Acquire);
+            if seen == want || tokio::time::Instant::now() >= deadline {
+                return seen;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// Handlers that finish together all settle before the consumer goes
+    /// back to the shared buffer, so the buffer lock is taken once per
+    /// refill rather than once per message. The test holds that lock while
+    /// the handlers finish: every finished handler must still settle.
+    #[tokio::test]
+    async fn finished_handlers_settle_before_the_next_buffer_pull() {
+        let broker = InMemoryBroker::with_config(InMemoryConfig {
+            default_capacity: 64,
+        });
+        let queue = broker.declare("bulk-refill");
+        for _ in 0..8 {
+            broker
+                .enqueue(&queue, envelope(b"m"))
+                .await
+                .expect("enqueue");
+        }
+
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let shutdown = CancellationToken::new();
+        let mut options = ConsumerOptionsInner::defaults_with_shutdown(shutdown.clone());
+        options.prefetch_count = 4;
+        let run = tokio::spawn(run_concurrent_on::<BulkRefillTopic, _>(
+            broker.clone(),
+            Arc::clone(&queue),
+            GatedHandler {
+                gate: Arc::clone(&gate),
+            },
+            (),
+            options,
+            None,
+        ));
+
+        assert_eq!(wait_for_in_flight(&queue, 4).await, 4, "prefetch filled");
+
+        let held = queue.buffer.lock().await;
+        gate.add_permits(4);
+        let settled_behind_lock = wait_for_in_flight(&queue, 0).await;
+        drop(held);
+
+        shutdown.cancel();
+        gate.add_permits(64);
+        run.await.expect("join").expect("consumer run");
+
+        assert_eq!(
+            settled_behind_lock, 0,
+            "all four finished handlers must settle without waiting on the \
+             buffer lock"
         );
     }
 }

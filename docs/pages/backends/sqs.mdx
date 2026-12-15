@@ -98,6 +98,14 @@ On a standard queue each handler's outcome is settled as soon as that handler co
 
 `SqsConsumerGroupConfig` exposes the same knobs for the group registry (`with_prefetch_count`, `with_max_retries`, `with_handler_timeout`, `with_concurrent_processing`).
 
+### Retry budget
+
+`max_retries = N` allows one initial attempt plus N retries on every SQS consumer, standard, sequenced or in a consumer group: a message that always returns `Retry` reaches the handler N + 1 times, and its last `Retry` dead-letters it. Every other backend applies the same rule. On a standard queue the count is the `x-retry-count` attribute a retry re-sends the message with, or `ApproximateReceiveCount - 1` for a message never retried, and a `Defer` re-sends it with the count unchanged. On a sequenced queue the count is `ApproximateReceiveCount - 1`, and a `Defer` waits like a `Retry` and spends budget.
+
+shove never publishes to a DLQ on this backend. A dead-lettered message stays on the queue, is turned away before the handler on every later receive, and is moved to the DLQ by the queue's redrive policy (`maxReceiveCount`, 10 on the queues `declare` creates). A sequenced message is received once per run, so that policy also caps its runs: with `maxReceiveCount = 10` it runs at most 10 times, and a `max_retries` above 9 adds no runs.
+
+Versions before 0.18.0 dead-lettered a message that arrived with a retry count at `max_retries` before calling the handler, so it ran N times, and with `max_retries = 0` it never ran. Lower `max_retries` by one to keep the old number of attempts. A batch consumer has no per-message budget.
+
 ### Autoscaling
 
 For autoscaling within a `min..=max` range driven by `ApproximateNumberOfMessages`, use the backend-specific `SqsConsumerGroupRegistry` directly. It accepts an `SqsConsumerGroupConfig::new(min..=max)` and spawns/retires independent pollers within that range as queue depth changes. The registry also accepts a service-wide handler timeout default via `SqsConsumerGroupRegistry::with_default_handler_timeout(Duration)` — applied to every group that did not set its own. See the [Consumer Groups example](/backends/sqs/examples/consumer-groups) for the full path.

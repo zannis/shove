@@ -424,9 +424,9 @@ impl QueueState {
     /// the wake order does not matter there.
     ///
     /// Returns an empty `Vec` (no allocation) when the buffer is empty or
-    /// `max` is zero; never waits. The batch consumer's opportunistic drain
-    /// is the caller; its awaiting single-pop loop (`pop_one` in
-    /// `consumer.rs`) keeps the same triple inline for the one-envelope case
+    /// `max` is zero; never waits. Callers are the concurrent loop's refill
+    /// and the batch consumer's opportunistic drain; the batch consumer's
+    /// awaiting single-pop loop (`pop_one` in `consumer.rs`) keeps the same triple inline for the one-envelope case
     /// because its no-await-after-lock tail is load-bearing inside a
     /// `select!` arm — the two sites cross-reference each other.
     pub(super) async fn drain_up_to(&self, max: usize) -> Vec<Envelope> {
@@ -450,6 +450,14 @@ impl QueueState {
             self.space.notify_one();
         }
         out
+    }
+
+    /// `(ready, in_flight)` as one consistent snapshot. Pops move envelopes
+    /// into `in_flight` while holding the buffer lock, so both are read under
+    /// it.
+    pub(super) async fn snapshot(&self) -> (u64, u64) {
+        let buf = self.buffer.lock().await;
+        (buf.len() as u64, self.in_flight.load(Ordering::Acquire))
     }
 }
 

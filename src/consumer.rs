@@ -202,8 +202,7 @@ pub struct ConsumerOptions<B: Backend> {
     ///
     /// When `retry_count >= max_retries`, the message is sent to the DLQ
     /// instead of another hold queue, so a message gets one initial attempt
-    /// plus `max_retries` retries. SNS/SQS instead dead-letters a message that
-    /// arrives with `retry_count >= max_retries` before its handler runs.
+    /// plus `max_retries` retries.
     pub max_retries: u32,
     /// Prefetch count (number of unacked messages the broker will deliver).
     ///
