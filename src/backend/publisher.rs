@@ -43,4 +43,11 @@ pub(crate) trait PublisherImpl: Send + Sync {
         &self,
         msgs: &[T::Message],
     ) -> impl Future<Output = BatchReport> + Send;
+
+    /// Do the setup a first publish would otherwise do. Unbounded:
+    /// `Publisher::warm_up_with_timeout` bounds it. A backend whose
+    /// publisher is ready once built keeps this default.
+    fn warm_up(&self) -> impl Future<Output = Result<()>> + Send {
+        std::future::ready(Ok(()))
+    }
 }

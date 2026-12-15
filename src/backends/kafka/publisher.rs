@@ -619,6 +619,10 @@ impl PublisherImpl for KafkaPublisher {
         KafkaPublisher::publish_with_headers::<T>(self, msg, headers)
     }
 
+    fn warm_up(&self) -> impl Future<Output = Result<()>> + Send {
+        self.client.warm_up()
+    }
+
     fn publish_batch<T: Topic>(
         &self,
         msgs: &[T::Message],

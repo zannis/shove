@@ -31,6 +31,20 @@ Every published row is measured with the same sampled core matrix:
 | `--load-window-secs 10` | how long each rung holds its rate | long enough for a rate |
 | `--load-producers 8` | paced producer tasks sharing each rung's rate, and fill tasks for the drain | one sequential publisher tops out near 70k msg/s on Kafka; on Kafka each task gets its own connection, because publishers cloned from one client share one producer instance and cap near 260k msg/s together |
 
+## Warmed publishers
+
+Every publisher the harness builds is warmed with `Publisher::warm_up` before
+any measured window opens: the publish flows' publisher, the drain fill's
+producers and the ladder's paced producers. A cold Kafka producer is built at
+its first publish and waits about 500 ms for its producer id, and every
+message published behind it waits as long; before the warm-up that stall
+landed inside the window, put `publish_batch` at 8.6k msg/s with a 523 ms
+p99, and raised the ladder's p99 while leaving its p50 alone. Warming moves
+that one-time cost out, so the windows measure steady state. Redis dials its
+publisher connection in the warm-up; on every other backend the publisher is
+ready once built and the warm-up returns at once, so their rows mean what
+they meant before.
+
 ## The drain
 
 The consume flows (`consumer_group`, `consume_parallel`, `consume_batch`, and

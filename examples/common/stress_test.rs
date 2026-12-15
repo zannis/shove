@@ -3215,6 +3215,22 @@ struct FillOutcome {
     producers: u16,
 }
 
+/// A publisher with its first-publish setup already done, so no measured
+/// window pays it: on Kafka that is the producer build and its producer-id
+/// wait, about 0.5 s, which stalled every message behind the first one. A
+/// no-op wherever the publisher is ready once built.
+async fn warmed_publisher<B: Backend>(broker: &Broker<B>) -> Result<shove::Publisher<B>, String> {
+    let publisher = broker
+        .publisher()
+        .await
+        .map_err(|e| format!("publisher: {e}"))?;
+    publisher
+        .warm_up()
+        .await
+        .map_err(|e| format!("publisher warm-up: {e}"))?;
+    Ok(publisher)
+}
+
 /// A publisher per producer task: over its own connection where the backend
 /// supplies one (see `ProducerClientFn`), else a clone of the driver's. The
 /// clients are returned so the caller closes every one after the phase —
@@ -3233,12 +3249,7 @@ async fn acquire_publishers<B: Backend>(
             Some(connect) => {
                 let client = connect().await?;
                 let broker = Broker::<B>::from_client(client.clone());
-                publishers.push(
-                    broker
-                        .publisher()
-                        .await
-                        .map_err(|e| format!("producer publisher: {e}"))?,
-                );
+                publishers.push(warmed_publisher(&broker).await?);
                 clients.push(client);
             }
             None => publishers.push(publisher.clone()),
@@ -4190,10 +4201,7 @@ where
     let client = connect().await;
     let broker = Broker::<B>::from_client(client.clone());
     purge_then_declare::<B, StressTestTopic>(hcfg, &broker).await?;
-    let publisher = broker
-        .publisher()
-        .await
-        .map_err(|e| format!("publisher: {e}"))?;
+    let publisher = warmed_publisher(&broker).await?;
 
     let epoch = Instant::now();
     let recorder = Arc::new(LatencyRecorder::new());
@@ -4299,10 +4307,7 @@ where
     } else {
         purge_then_declare::<B, StressTestTopic>(hcfg, &broker).await?;
     }
-    let publisher = broker
-        .publisher()
-        .await
-        .map_err(|e| format!("publisher: {e}"))?;
+    let publisher = warmed_publisher(&broker).await?;
 
     let epoch = Instant::now();
     let recorder = Arc::new(LatencyRecorder::new());
@@ -4527,10 +4532,7 @@ where
     let client = connect().await;
     let broker = Broker::<B>::from_client(client.clone());
     purge_then_declare::<B, StressBroadcastTopic>(hcfg, &broker).await?;
-    let publisher = broker
-        .publisher()
-        .await
-        .map_err(|e| format!("publisher: {e}"))?;
+    let publisher = warmed_publisher(&broker).await?;
 
     let epoch = Instant::now();
     let recorder = Arc::new(LatencyRecorder::new());
@@ -4689,10 +4691,7 @@ where
     // scenario is counted as one of this scenario's N and the drain finishes
     // against messages it never published.
     purge_then_declare::<B, StressTestTopic>(hcfg, &broker).await?;
-    let publisher = broker
-        .publisher()
-        .await
-        .map_err(|e| format!("publisher: {e}"))?;
+    let publisher = warmed_publisher(&broker).await?;
 
     let fill_epoch = Instant::now();
     let rejected = Arc::new(AtomicU64::new(0));
@@ -4945,10 +4944,7 @@ where
     let client = connect().await;
     let broker = Broker::<B>::from_client(client.clone());
     purge_then_declare_sized::<B>(hcfg, &broker, &client, scenario.consumers).await?;
-    let publisher = broker
-        .publisher()
-        .await
-        .map_err(|e| format!("publisher: {e}"))?;
+    let publisher = warmed_publisher(&broker).await?;
 
     let epoch = Instant::now();
     let recorder = Arc::new(LatencyRecorder::new());
@@ -5125,10 +5121,7 @@ where
         // partitions for the same reason the batch flow does.
         purge_then_declare_sized::<B>(hcfg, &broker, &client, scenario.consumers).await?;
     }
-    let publisher = broker
-        .publisher()
-        .await
-        .map_err(|e| format!("publisher: {e}"))?;
+    let publisher = warmed_publisher(&broker).await?;
 
     let epoch = Instant::now();
     let recorder = Arc::new(LatencyRecorder::new());
@@ -13536,6 +13529,44 @@ mod tests {
         assert!(
             status.success(),
             "child failed or was killed by SIGINT: {status}"
+        );
+    }
+
+    /// A cold Kafka producer stalls its first publish about 0.5 s on the
+    /// producer-id wait. The publish driver warms its publisher before the
+    /// window opens, so no call inside the window pays that stall.
+    #[cfg(feature = "kafka")]
+    #[tokio::test]
+    async fn the_publish_window_opens_on_a_warmed_kafka_publisher() {
+        use shove::kafka::{KafkaClient, KafkaConfig};
+        use testcontainers::runners::AsyncRunner;
+        use testcontainers_modules::kafka::apache::{self, Kafka as KafkaContainer};
+
+        let container = KafkaContainer::default()
+            .start()
+            .await
+            .expect("start Kafka container");
+        let port = container
+            .get_host_port_ipv4(apache::KAFKA_PORT)
+            .await
+            .expect("get Kafka port");
+        let config = KafkaConfig::new(format!("127.0.0.1:{port}"));
+
+        let mut scenario = scenario_for(Flow::PublishBatch, HandlerProfile::Zero);
+        scenario.messages = 5;
+        let hcfg = HarnessConfig::<shove::Kafka>::new("kafka").with_publish_chunk_size(1);
+        let metrics = run_scenario_publish(&hcfg, &scenario, &|| async {
+            KafkaClient::connect_with_retry(&config, 10)
+                .await
+                .expect("connect Kafka")
+        })
+        .await
+        .expect("publish scenario");
+
+        let slowest_ms = metrics.latencies.dispatch_p99;
+        assert!(
+            slowest_ms < 250.0,
+            "a publish_batch call inside the window took {slowest_ms} ms"
         );
     }
 }

@@ -279,6 +279,11 @@ impl PublisherImpl for RedisPublisher {
     ) -> impl std::future::Future<Output = BatchReport> + Send {
         RedisPublisher::publish_batch_report::<T>(self, msgs)
     }
+
+    /// Dials the connection the first publish would dial.
+    async fn warm_up(&self) -> Result<()> {
+        self.cached_conn().await.map(drop)
+    }
 }
 
 // ---------------------------------------------------------------------------

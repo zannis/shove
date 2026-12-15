@@ -104,3 +104,30 @@ async fn ping_with_timeout_honors_deadline() {
         "ping_with_timeout(200ms) returned in {elapsed:?}, expected < 1s"
     );
 }
+
+#[tokio::test]
+async fn publisher_warm_up_dials_the_publisher_connection() {
+    let (container, broker) = start_broker().await;
+    let warmed = broker.publisher().await.expect("publisher");
+    warmed.warm_up().await.expect("warm-up succeeds");
+    warmed.warm_up().await.expect("a second warm-up succeeds");
+
+    container
+        .stop_with_timeout(None)
+        .await
+        .expect("stop Redis container");
+
+    // The publisher dials on its first use, so only a warm-up shows the broker is gone.
+    let cold = broker
+        .publisher()
+        .await
+        .expect("building a publisher dials nothing");
+    let err = cold
+        .warm_up_with_timeout(Duration::from_secs(5))
+        .await
+        .expect_err("warm-up against a stopped broker must fail");
+    assert!(
+        matches!(err, ShoveError::Connection(_)),
+        "expected ShoveError::Connection, got {err:?}"
+    );
+}

@@ -11,6 +11,7 @@ mod offset_reset;
 mod publisher;
 mod startup;
 mod topology;
+mod warm_up;
 
 pub use autoscaler::{
     KafkaAutoscalerBackend, KafkaLagStatsProvider, KafkaQueueStats, KafkaQueueStatsProvider,
