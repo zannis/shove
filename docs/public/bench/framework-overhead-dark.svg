@@ -17,7 +17,7 @@ consume_batch: up to 500 messages or 250 ms per batch
 window under 1 s — too short for the throughput to be a rate, so no cost is published: publish_single (0.007 s),
 </text>
 <text x="24" y="486" dy="0.76em" text-anchor="start" font-family="sans-serif" font-size="12.096774193548388" opacity="1" fill="#C3C2B7">
-publish_batch (0.007 s), consume_fifo (0.085 s), broadcast (0.054 s), dlq_drain (0.012 s)
+publish_batch (0.005 s), consume_fifo (0.088 s), broadcast (0.049 s), dlq_drain (0.102 s)
 </text>
 <text x="24" y="502" dy="0.76em" text-anchor="start" font-family="sans-serif" font-size="12.096774193548388" opacity="1" fill="#C3C2B7">
 supervisor: not a separate measurement — the SQS spelling of consume_parallel (the same run primitive); see that
@@ -35,73 +35,68 @@ from the moment every worker was assigned until 90 % of a corpus of 6.0M message
 been consumed; no producer ran in the window
 </text>
 <text x="24" y="582" dy="0.76em" text-anchor="start" font-family="sans-serif" font-size="12.096774193548388" opacity="1" fill="#898781">
-Generated 2026-09-11T08:38:12Z — shove 0.14.0 — Apple M4 Max (16c / 64 GB)
+Generated 2026-12-15T07:51:40Z — shove 0.18.0 — Apple M4 Max (16c / 64 GB)
 </text>
 <text x="24" y="598" dy="0.76em" text-anchor="start" font-family="sans-serif" font-size="12.096774193548388" opacity="1" fill="#898781">
 Apple M4 Max — 16 cores — 64 GB RAM — macOS 26.6.2 — rustc 1.91.1 (ed61e7d7e 2025-11-07) — handler: zero (no-op)
 </text>
 <text x="24" y="614" dy="0.76em" text-anchor="start" font-family="sans-serif" font-size="12.096774193548388" opacity="1" fill="#898781">
-2 recorded failure(s) in the dataset — see failures[]
+4 recorded failure(s) in the dataset — see failures[]
 </text>
 <text x="16" y="262" dy="0.76em" text-anchor="middle" font-family="sans-serif" font-size="14.516129032258064" opacity="1" fill="#898781" transform="rotate(270, 16, 262)">
 nanoseconds / message
 </text>
 <line opacity="1" stroke="#2C2C2A" stroke-width="1" x1="90" y1="409" x2="943" y2="409"/>
-<line opacity="1" stroke="#2C2C2A" stroke-width="1" x1="90" y1="362" x2="943" y2="362"/>
-<line opacity="1" stroke="#2C2C2A" stroke-width="1" x1="90" y1="314" x2="943" y2="314"/>
-<line opacity="1" stroke="#2C2C2A" stroke-width="1" x1="90" y1="266" x2="943" y2="266"/>
-<line opacity="1" stroke="#2C2C2A" stroke-width="1" x1="90" y1="218" x2="943" y2="218"/>
-<line opacity="1" stroke="#2C2C2A" stroke-width="1" x1="90" y1="170" x2="943" y2="170"/>
-<line opacity="1" stroke="#2C2C2A" stroke-width="1" x1="90" y1="122" x2="943" y2="122"/>
+<line opacity="1" stroke="#2C2C2A" stroke-width="1" x1="90" y1="360" x2="943" y2="360"/>
+<line opacity="1" stroke="#2C2C2A" stroke-width="1" x1="90" y1="310" x2="943" y2="310"/>
+<line opacity="1" stroke="#2C2C2A" stroke-width="1" x1="90" y1="261" x2="943" y2="261"/>
+<line opacity="1" stroke="#2C2C2A" stroke-width="1" x1="90" y1="211" x2="943" y2="211"/>
+<line opacity="1" stroke="#2C2C2A" stroke-width="1" x1="90" y1="162" x2="943" y2="162"/>
 <polyline fill="none" opacity="1" stroke="#383835" stroke-width="1" points="89,115 89,409 "/>
 <text x="80" y="409" dy="0.5ex" text-anchor="end" font-family="sans-serif" font-size="14.516129032258064" opacity="1" fill="#898781">
 0.0
 </text>
 <polyline fill="none" opacity="1" stroke="#383835" stroke-width="1" points="84,409 89,409 "/>
-<text x="80" y="362" dy="0.5ex" text-anchor="end" font-family="sans-serif" font-size="14.516129032258064" opacity="1" fill="#898781">
+<text x="80" y="360" dy="0.5ex" text-anchor="end" font-family="sans-serif" font-size="14.516129032258064" opacity="1" fill="#898781">
 200
 </text>
-<polyline fill="none" opacity="1" stroke="#383835" stroke-width="1" points="84,362 89,362 "/>
-<text x="80" y="314" dy="0.5ex" text-anchor="end" font-family="sans-serif" font-size="14.516129032258064" opacity="1" fill="#898781">
+<polyline fill="none" opacity="1" stroke="#383835" stroke-width="1" points="84,360 89,360 "/>
+<text x="80" y="310" dy="0.5ex" text-anchor="end" font-family="sans-serif" font-size="14.516129032258064" opacity="1" fill="#898781">
 400
 </text>
-<polyline fill="none" opacity="1" stroke="#383835" stroke-width="1" points="84,314 89,314 "/>
-<text x="80" y="266" dy="0.5ex" text-anchor="end" font-family="sans-serif" font-size="14.516129032258064" opacity="1" fill="#898781">
+<polyline fill="none" opacity="1" stroke="#383835" stroke-width="1" points="84,310 89,310 "/>
+<text x="80" y="261" dy="0.5ex" text-anchor="end" font-family="sans-serif" font-size="14.516129032258064" opacity="1" fill="#898781">
 600
 </text>
-<polyline fill="none" opacity="1" stroke="#383835" stroke-width="1" points="84,266 89,266 "/>
-<text x="80" y="218" dy="0.5ex" text-anchor="end" font-family="sans-serif" font-size="14.516129032258064" opacity="1" fill="#898781">
+<polyline fill="none" opacity="1" stroke="#383835" stroke-width="1" points="84,261 89,261 "/>
+<text x="80" y="211" dy="0.5ex" text-anchor="end" font-family="sans-serif" font-size="14.516129032258064" opacity="1" fill="#898781">
 800
 </text>
-<polyline fill="none" opacity="1" stroke="#383835" stroke-width="1" points="84,218 89,218 "/>
-<text x="80" y="170" dy="0.5ex" text-anchor="end" font-family="sans-serif" font-size="14.516129032258064" opacity="1" fill="#898781">
+<polyline fill="none" opacity="1" stroke="#383835" stroke-width="1" points="84,211 89,211 "/>
+<text x="80" y="162" dy="0.5ex" text-anchor="end" font-family="sans-serif" font-size="14.516129032258064" opacity="1" fill="#898781">
 1.0k
 </text>
-<polyline fill="none" opacity="1" stroke="#383835" stroke-width="1" points="84,170 89,170 "/>
-<text x="80" y="122" dy="0.5ex" text-anchor="end" font-family="sans-serif" font-size="14.516129032258064" opacity="1" fill="#898781">
-1.2k
-</text>
-<polyline fill="none" opacity="1" stroke="#383835" stroke-width="1" points="84,122 89,122 "/>
+<polyline fill="none" opacity="1" stroke="#383835" stroke-width="1" points="84,162 89,162 "/>
 <rect x="220" y="156" width="24" height="253" opacity="1" fill="#3987E5" stroke="none"/>
 <rect x="224" y="152" width="16" height="5" opacity="1" fill="#3987E5" stroke="none"/>
 <circle cx="224" cy="156" r="4" opacity="1" fill="#3987E5" stroke="none" stroke-width="0"/>
 <circle cx="240" cy="156" r="4" opacity="1" fill="#3987E5" stroke="none" stroke-width="0"/>
 <text x="232" y="149" dy="-0.5ex" text-anchor="middle" font-family="sans-serif" font-size="12.096774193548388" opacity="1" fill="#C3C2B7">
-1.1k
+1.0k
 </text>
-<rect x="504" y="343" width="24" height="66" opacity="1" fill="#3987E5" stroke="none"/>
-<rect x="508" y="339" width="16" height="5" opacity="1" fill="#3987E5" stroke="none"/>
-<circle cx="508" cy="343" r="4" opacity="1" fill="#3987E5" stroke="none" stroke-width="0"/>
-<circle cx="524" cy="343" r="4" opacity="1" fill="#3987E5" stroke="none" stroke-width="0"/>
-<text x="516" y="336" dy="-0.5ex" text-anchor="middle" font-family="sans-serif" font-size="12.096774193548388" opacity="1" fill="#C3C2B7">
-293
+<rect x="504" y="335" width="24" height="74" opacity="1" fill="#3987E5" stroke="none"/>
+<rect x="508" y="331" width="16" height="5" opacity="1" fill="#3987E5" stroke="none"/>
+<circle cx="508" cy="335" r="4" opacity="1" fill="#3987E5" stroke="none" stroke-width="0"/>
+<circle cx="524" cy="335" r="4" opacity="1" fill="#3987E5" stroke="none" stroke-width="0"/>
+<text x="516" y="328" dy="-0.5ex" text-anchor="middle" font-family="sans-serif" font-size="12.096774193548388" opacity="1" fill="#C3C2B7">
+319
 </text>
-<rect x="788" y="156" width="24" height="253" opacity="1" fill="#3987E5" stroke="none"/>
-<rect x="792" y="152" width="16" height="5" opacity="1" fill="#3987E5" stroke="none"/>
-<circle cx="792" cy="156" r="4" opacity="1" fill="#3987E5" stroke="none" stroke-width="0"/>
-<circle cx="808" cy="156" r="4" opacity="1" fill="#3987E5" stroke="none" stroke-width="0"/>
-<text x="800" y="149" dy="-0.5ex" text-anchor="middle" font-family="sans-serif" font-size="12.096774193548388" opacity="1" fill="#C3C2B7">
-1.1k
+<rect x="788" y="186" width="24" height="223" opacity="1" fill="#3987E5" stroke="none"/>
+<rect x="792" y="182" width="16" height="5" opacity="1" fill="#3987E5" stroke="none"/>
+<circle cx="792" cy="186" r="4" opacity="1" fill="#3987E5" stroke="none" stroke-width="0"/>
+<circle cx="808" cy="186" r="4" opacity="1" fill="#3987E5" stroke="none" stroke-width="0"/>
+<text x="800" y="179" dy="-0.5ex" text-anchor="middle" font-family="sans-serif" font-size="12.096774193548388" opacity="1" fill="#C3C2B7">
+919
 </text>
 <text x="232" y="418" dy="0.76em" text-anchor="middle" font-family="sans-serif" font-size="14.516129032258064" opacity="1" fill="#C3C2B7">
 consume_parallel
