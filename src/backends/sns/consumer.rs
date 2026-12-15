@@ -639,13 +639,12 @@ where
 
             let receipt_handle = msg.receipt_handle().unwrap_or_default().to_string();
             let retry_count = router::get_retry_count(&msg);
-            let runs_spent = router::runs_spent(&msg);
 
-            if budget_spent(runs_spent, options.max_retries) {
+            if budget_spent(retry_count, options.max_retries) {
                 if dlq_url.is_none() {
                     warn!(
                         queue_url,
-                        retry_count = runs_spent,
+                        retry_count,
                         max_retries = options.max_retries,
                         "message exceeded max retries, rejecting"
                     );
@@ -660,7 +659,7 @@ where
                     group.as_deref(),
                     metrics::FailReason::MaxRetriesExceeded,
                     &format!(
-                        "{runs_spent} runs spent, past max_retries {}",
+                        "retry_count {retry_count} past max_retries {}",
                         options.max_retries
                     ),
                 )

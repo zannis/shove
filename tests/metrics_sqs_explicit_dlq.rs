@@ -554,6 +554,89 @@ async fn a_spent_copy_whose_resend_keeps_failing_does_not_run_again() {
 }
 
 define_topic!(
+    FlakyResendTopic,
+    Msg,
+    TopologyBuilder::new("sqs-xdlq-flaky-resend")
+        .dlq()
+        .hold_queue(Duration::from_secs(1))
+        .build()
+);
+
+/// Always retries. On its second run it lowers the queue's size cap below the
+/// message, so that run's re-send fails, and restores it a second later.
+#[derive(Clone)]
+struct RetryWithFailingResend {
+    runs: Arc<AtomicU32>,
+    sqs: aws_sdk_sqs::Client,
+    url: String,
+}
+
+impl MessageHandler<FlakyResendTopic> for RetryWithFailingResend {
+    type Context = ();
+    async fn handle(&self, _: Msg, _: MessageMetadata, _: &()) -> Outcome {
+        if self.runs.fetch_add(1, Ordering::SeqCst) == 1 {
+            let set = |bytes: &'static str| {
+                self.sqs
+                    .set_queue_attributes()
+                    .queue_url(&self.url)
+                    .attributes(QueueAttributeName::MaximumMessageSize, bytes)
+                    .send()
+            };
+            set("1024").await.expect("cap");
+            let restore = set("262144");
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                restore.await.expect("restore");
+            });
+        }
+        Outcome::Retry
+    }
+}
+
+#[tokio::test]
+async fn a_failed_resend_does_not_buy_an_extra_run() {
+    let f = Fixture::start().await;
+    f.declare::<FlakyResendTopic>().await;
+    let url = f.url("sqs-xdlq-flaky-resend").await;
+    f.sqs
+        .send_message()
+        .queue_url(&url)
+        .message_body(padded_body(1100))
+        .send()
+        .await
+        .expect("send");
+
+    let handler = RetryWithFailingResend {
+        runs: Arc::new(AtomicU32::new(0)),
+        sqs: f.sqs.clone(),
+        url: url.clone(),
+    };
+    let (shutdown, handle) = run_consumer::<FlakyResendTopic, _>(&f, handler.clone(), 2);
+    // The failed re-send leaves the message to the queue's 30s visibility
+    // timeout, so allow two drain windows.
+    let dlq = f.url("sqs-xdlq-flaky-resend-dlq").await;
+    let mut dead = f.drain(&dlq, 1).await;
+    if dead.is_empty() {
+        dead = f.drain(&dlq, 1).await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    shutdown.cancel();
+    handle.await.expect("consumer task").ok();
+
+    let runs = handler.runs.load(Ordering::SeqCst);
+    assert_eq!(
+        dead.len(),
+        1,
+        "the message should be dead-lettered, ran {runs}"
+    );
+    assert_eq!(
+        handler.runs.load(Ordering::SeqCst),
+        3,
+        "max_retries + 1 runs"
+    );
+}
+
+define_topic!(
     RefusedTopic,
     Msg,
     TopologyBuilder::new("sqs-xdlq-refused").dlq().build()

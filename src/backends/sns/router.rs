@@ -681,7 +681,7 @@ pub(crate) async fn route_retry_fifo(
 /// With `dlq_url`, the message is dead-lettered explicitly by [`dead_letter`].
 /// A send the DLQ refused for now leaves the message on the queue, hidden for
 /// [`refusal_backoff`] and then received again. Its `ApproximateReceiveCount`
-/// moves on, so the retry gate, which counts receives ([`runs_spent`]), stops
+/// moves on, so the retry gate, which counts receives ([`get_retry_count`]), stops
 /// handing it to the handler once its budget is spent and tries the dead
 /// letter again instead.
 ///
@@ -1077,30 +1077,15 @@ pub(crate) async fn route_defer(
     .await;
 }
 
-/// Extract retry count from SQS message attributes.
+/// The retry count of a standard-queue delivery: the runs it has already had.
 ///
-/// Prefers the explicit `x-retry-count` message attribute (set by our
-/// retry/defer re-send path). Falls back to `ApproximateReceiveCount - 1`
-/// for first-delivery or legacy messages that lack the attribute.
+/// That is the explicit `x-retry-count` attribute a retry or defer re-send
+/// carries, plus the receives of this copy before this one; for a message
+/// never re-sent, `ApproximateReceiveCount - 1`. Counting the copy's own
+/// receives keeps a count frozen in the attribute from handing the message to
+/// the handler past its budget when the copy comes back without a re-send,
+/// after a refused dead letter or a failed re-send.
 pub(crate) fn get_retry_count(message: &Message) -> u32 {
-    // Prefer explicit x-retry-count attribute (set by our retry/defer resend).
-    if let Some(count) = message
-        .message_attributes()
-        .and_then(|a| a.get(RETRY_COUNT_ATTR))
-        .and_then(|v| v.string_value())
-        .and_then(|s| s.parse::<u32>().ok())
-    {
-        return count;
-    }
-    receive_count_retries(message)
-}
-
-/// The runs a standard-queue delivery has already had, for the retry gate:
-/// its `x-retry-count` plus the receives of this copy before this one. Unlike
-/// [`get_retry_count`], it moves when a copy is received again without a
-/// re-send, after a refused dead letter or re-send, so a count frozen in the
-/// attribute cannot hand the message to the handler forever.
-pub(crate) fn runs_spent(message: &Message) -> u32 {
     let earlier_receives = receive_count_retries(message);
     message
         .message_attributes()
@@ -1258,20 +1243,17 @@ mod tests {
     }
 
     #[test]
-    fn get_retry_count_prefers_custom_attribute() {
+    fn get_retry_count_adds_receives_to_the_custom_attribute() {
         let attr = MessageAttributeValue::builder()
             .data_type("String")
             .string_value("3")
             .build()
             .unwrap();
         let msg = Message::builder()
-            .attributes(
-                MessageSystemAttributeName::ApproximateReceiveCount,
-                "10", // ARC says 9, but x-retry-count says 3
-            )
+            .attributes(MessageSystemAttributeName::ApproximateReceiveCount, "10")
             .message_attributes(RETRY_COUNT_ATTR, attr)
             .build();
-        assert_eq!(get_retry_count(&msg), 3);
+        assert_eq!(get_retry_count(&msg), 12);
     }
 
     fn forged_attr_message(arc: &str, forged: &str) -> Message {
@@ -1345,11 +1327,6 @@ mod tests {
             .attributes(MessageSystemAttributeName::ApproximateReceiveCount, "abc")
             .build();
         assert_eq!(get_retry_count(&garbage), 0);
-    }
-
-    #[test]
-    fn standard_retry_count_still_prefers_attribute() {
-        assert_eq!(get_retry_count(&forged_attr_message("4", "0")), 0);
     }
 
     #[test]
@@ -1441,24 +1418,16 @@ mod tests {
     }
 
     #[test]
-    fn runs_spent_adds_the_copys_own_receives_to_its_count() {
-        assert_eq!(runs_spent(&forged_attr_message("1", "2")), 2);
-        assert_eq!(runs_spent(&forged_attr_message("3", "2")), 4);
+    fn retry_count_adds_the_copys_own_receives_to_its_attribute() {
+        assert_eq!(get_retry_count(&forged_attr_message("1", "2")), 2);
+        assert_eq!(get_retry_count(&forged_attr_message("3", "2")), 4);
+        assert_eq!(get_retry_count(&forged_attr_message("4", "0")), 3);
     }
 
     #[test]
-    fn runs_spent_without_the_attribute_is_the_receive_count() {
-        let msg = Message::builder()
-            .attributes(MessageSystemAttributeName::ApproximateReceiveCount, "3")
-            .build();
-        assert_eq!(runs_spent(&msg), 2);
-        assert_eq!(runs_spent(&Message::builder().build()), 0);
-    }
-
-    #[test]
-    fn runs_spent_saturates() {
+    fn retry_count_saturates() {
         assert_eq!(
-            runs_spent(&forged_attr_message("5", &u32::MAX.to_string())),
+            get_retry_count(&forged_attr_message("5", &u32::MAX.to_string())),
             u32::MAX
         );
     }
