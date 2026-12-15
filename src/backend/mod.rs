@@ -22,7 +22,8 @@ pub(crate) mod handler_guard;
     feature = "inmemory",
     feature = "kafka",
     feature = "nats",
-    feature = "nats-core"
+    feature = "nats-core",
+    feature = "redis-streams"
 ))]
 pub(crate) mod invoke;
 pub(crate) mod options_inner;
