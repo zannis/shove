@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::Topic;
@@ -34,11 +35,8 @@ impl InMemoryPublisher {
             // to each live subscriber's own buffer, or nowhere if there are
             // none. `.broadcast()` forbids sequencing and a DLQ at build time,
             // so neither branch below can apply.
-            headers
-                .entry(X_MESSAGE_ID.to_string())
-                .or_insert_with(|| new_message_id().to_string());
             self.broker
-                .broadcast_publish(topology.queue(), Envelope::new(payload, headers))
+                .broadcast_publish(topology.queue(), stamped(payload, headers))
                 .await?;
             return Ok(());
         }
@@ -54,20 +52,16 @@ impl InMemoryPublisher {
             let key = key_fn(message);
             let shard = shard_index(&key, seq.routing_shards());
             headers.insert(X_SEQUENCE_KEY.to_string(), key);
-            InMemoryTopologyDeclarer::shard_queue_name(topology.queue(), shard)
+            Cow::Owned(InMemoryTopologyDeclarer::shard_queue_name(
+                topology.queue(),
+                shard,
+            ))
         } else {
-            topology.queue().to_string()
+            Cow::Borrowed(topology.queue())
         };
 
         let queue = self.broker.lookup(&queue_name)?;
-
-        headers
-            .entry(X_MESSAGE_ID.to_string())
-            .or_insert_with(|| new_message_id().to_string());
-
-        self.broker
-            .enqueue(&queue, Envelope::new(payload, headers))
-            .await
+        self.broker.enqueue(&queue, stamped(payload, headers)).await
     }
 }
 
@@ -105,13 +99,51 @@ impl InMemoryPublisher {
         &self,
         messages: &[T::Message],
     ) -> BatchReport {
-        for (i, message) in messages.iter().enumerate() {
-            if let Err(e) = self.publish_one::<T>(message, HashMap::new()).await {
-                return BatchReport::prefix(i, messages.len(), e);
+        let topology = T::topology();
+        // Sequenced messages route to per-key shards and broadcast ones to
+        // each subscriber, so only a plain queue takes the whole batch at once.
+        if topology.broadcast() || topology.sequencing().is_some() {
+            for (i, message) in messages.iter().enumerate() {
+                if let Err(e) = self.publish_one::<T>(message, HashMap::new()).await {
+                    return BatchReport::prefix(i, messages.len(), e);
+                }
+            }
+            return BatchReport::all_succeeded();
+        }
+
+        let queue = match self.broker.lookup(topology.queue()) {
+            Ok(queue) => queue,
+            Err(e) => return BatchReport::prefix(0, messages.len(), e),
+        };
+        let mut envs = Vec::with_capacity(messages.len());
+        let mut encode_err = None;
+        for message in messages {
+            match <T::Codec as crate::Codec<T::Message>>::encode_bytes(message) {
+                Ok(payload) => envs.push(stamped(payload, HashMap::new())),
+                Err(e) => {
+                    encode_err = Some(e);
+                    break;
+                }
             }
         }
-        BatchReport::all_succeeded()
+        let encoded = envs.len();
+        if let Err((landed, e)) = self.broker.enqueue_many(&queue, envs).await {
+            return BatchReport::prefix(landed, messages.len(), e);
+        }
+        match encode_err {
+            Some(e) => BatchReport::prefix(encoded, messages.len(), e),
+            None => BatchReport::all_succeeded(),
+        }
     }
+}
+
+/// An envelope for `payload`, stamped with a fresh message id unless the
+/// caller supplied one.
+fn stamped(payload: bytes::Bytes, mut headers: HashMap<String, String>) -> Envelope {
+    headers
+        .entry(X_MESSAGE_ID.to_string())
+        .or_insert_with(|| new_message_id().to_string());
+    Envelope::new(payload, headers)
 }
 
 impl PublisherImpl for InMemoryPublisher {
