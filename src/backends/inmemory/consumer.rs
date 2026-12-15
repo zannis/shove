@@ -24,6 +24,7 @@ use crate::backend::batch_consumer::{
 };
 use crate::backend::broadcast::BROADCAST_DEFER_DELAY;
 use crate::backend::handler_guard::{panic_message, timeout_lazy};
+use crate::backend::invoke::invoke_handler as shared_invoke_handler;
 use crate::consumer::validate_message_size;
 use crate::consumer_supervisor::{SupervisorOutcome, drive_fifo_until_timeout};
 use crate::error::{Result, ShoveError};
@@ -2449,12 +2450,8 @@ where
 /// Runs the handler with panic-catching and shutdown-awareness for paths
 /// that do not catch panics themselves (the FIFO shard loop). Returns `None`
 /// when shutdown cancels the in-flight handler — the caller must drop the
-/// message.
-///
-/// The handler runs on the caller's task: a shard waits for each result
-/// before the next message, so a spawned task would only add a spawn and a
-/// cross-thread wake. Losing the `select!` to shutdown drops the call, which
-/// cancels it at its next yield as aborting a task did.
+/// message. Losing the `select!` to shutdown drops the call, which cancels
+/// it at its next yield.
 #[allow(clippy::too_many_arguments)]
 async fn invoke_handler_caught<T, H>(
     handler: &H,
@@ -2476,36 +2473,21 @@ where
         Ok(pair) => pair,
         Err(reason) => return Some((Outcome::Reject, Some(reason))),
     };
-
-    let _inflight = metrics::InflightGuard::from_refs(topic, group);
-    let start = std::time::Instant::now();
-    let call = AssertUnwindSafe(run_handler::<T, H>(
-        handler,
-        ctx,
-        message,
-        metadata,
+    // Built inside the guard, so a panic while creating the future is caught
+    // like one raised from it.
+    let call = shared_invoke_handler(
+        async { handler.handle(message, metadata, ctx).await },
         timeout_opt,
         timeout_outcome,
         topic,
         group,
-    ))
-    .catch_unwind();
-
-    let outcome = tokio::select! {
+    );
+    tokio::select! {
         biased;
-        _ = shutdown.cancelled() => return None,
-        _ = broker_shutdown.cancelled() => return None,
-        res = call => res.unwrap_or_else(|payload| {
-            let panic = panic_message(payload.as_ref());
-            tracing::warn!(%panic, "handler panicked — retrying message");
-            Outcome::Retry
-        }),
-    };
-
-    let elapsed = start.elapsed().as_secs_f64();
-    metrics::record_consumed(topic, group, &outcome);
-    metrics::record_processing_duration(topic, group, &outcome, elapsed);
-    Some((outcome, None))
+        _ = shutdown.cancelled() => None,
+        _ = broker_shutdown.cancelled() => None,
+        outcome = call => Some((outcome, None)),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3417,8 +3399,7 @@ mod tests {
         );
     }
 
-    /// A sequenced shard runs each handler on its own task: it waits for the
-    /// result anyway, so a task per message only adds a spawn and a wake.
+    /// A sequenced shard runs each handler on the shard's own task.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_sequenced_handler_runs_on_the_calling_task() {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -3454,6 +3435,50 @@ mod tests {
             seen,
             vec![Some(caller)],
             "the handler must run on the caller's task"
+        );
+    }
+
+    /// Panics while building its future, before anything is awaited.
+    struct PanicsBuildingTheFuture;
+
+    impl MessageHandler<BulkRefillTopic> for PanicsBuildingTheFuture {
+        type Context = ();
+        fn handle(
+            &self,
+            _: Vec<u8>,
+            _: MessageMetadata,
+            _: &(),
+        ) -> impl Future<Output = Outcome> + Send {
+            panic!("panics before returning a future");
+            #[allow(unreachable_code)]
+            async {
+                Outcome::Ack
+            }
+        }
+    }
+
+    /// A sequenced handler that panics while building its future is retried
+    /// like one that panics inside it.
+    #[tokio::test]
+    async fn a_panic_building_a_sequenced_handler_future_is_retried() {
+        let shutdown = CancellationToken::new();
+        let broker_shutdown = CancellationToken::new();
+        let handled = invoke_handler_caught::<BulkRefillTopic, _>(
+            &PanicsBuildingTheFuture,
+            &(),
+            &envelope(b"m"),
+            None,
+            Some(Duration::from_secs(1)),
+            None,
+            &shutdown,
+            &broker_shutdown,
+            "bulk-refill",
+            None,
+        )
+        .await;
+        assert!(
+            matches!(handled, Some((Outcome::Retry, None))),
+            "handled: {handled:?}"
         );
     }
 }

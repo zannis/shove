@@ -18,7 +18,12 @@ pub(crate) mod consumer;
     feature = "redis-streams"
 ))]
 pub(crate) mod handler_guard;
-#[cfg(any(feature = "kafka", feature = "nats", feature = "nats-core"))]
+#[cfg(any(
+    feature = "inmemory",
+    feature = "kafka",
+    feature = "nats",
+    feature = "nats-core"
+))]
 pub(crate) mod invoke;
 pub(crate) mod options_inner;
 pub(crate) mod publisher;
