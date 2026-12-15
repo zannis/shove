@@ -106,14 +106,13 @@ pub const SCHEMA_VERSION: u32 = 7;
 /// permits a recorded setup window without requiring one, so a v6-shaped row
 /// stays acceptable here in a v7 document. The harness refuses it
 /// (`validate_run`), which is where that half binds; do not read this list as
-/// the generator rejecting a mislabelled file. The reason both are readable at
-/// once is that the harness's barrier change and the six-backend re-measure
-/// that replaces the committed document do not land together — the
-/// [`SCHEMA_VERSION`] bump is exactly what forces that re-measure to start
-/// from a fresh file — and a chartgen that could read only the newer of the
-/// two would refuse the document in the tree until it did.
+/// the generator rejecting a mislabelled file. Both were readable at once
+/// because the harness's barrier change landed before the re-measure that
+/// replaced the committed v6 document, and a chartgen that could read only the
+/// newer of the two would have refused the document in the tree until then.
 ///
-/// Drop v6 from this list once no committed document declares it.
+/// The committed document is v7 since the 0.18.0 re-measure, so v6 can now be
+/// dropped from this list.
 pub const SCHEMA_VERSIONS: &[u32] = &[6, SCHEMA_VERSION];
 
 /// The flows whose driver measures by method — a drain or the offered-load

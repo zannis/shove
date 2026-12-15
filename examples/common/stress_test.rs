@@ -188,8 +188,8 @@ pub const SCHEMA_DEVIATIONS: &[&str] = &[DEVIATION_NULLABLE_SCALING_EFFICIENCY];
 /// from merging into runs measured under another. A document that also
 /// deviates from its version's *field* contract — because a cell was withheld
 /// by hand after the run, so the derivations off its baseline are nulled —
-/// cannot say so by moving the version, since moving it releases that
-/// interlock.
+/// cannot say so by moving the version, since moving it trips that
+/// interlock: the merge would refuse every later refresh of the document.
 ///
 /// So it carries a second, independently versioned declaration instead, and
 /// the two answer the two different questions: `schema_version` says which

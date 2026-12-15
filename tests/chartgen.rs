@@ -2817,7 +2817,7 @@ fn the_committed_documents_only_deviation_is_the_withheld_derivations() {
 #[test]
 fn the_committed_document_declares_the_deviation_it_carries() {
     // The extent test above bounds the deviation; this one is about whether
-    // the *artifact* says so. `schema_version: 6` is a producer interlock on
+    // the *artifact* says so. `schema_version: 7` is a producer interlock on
     // this file and not a description of its field contract, which left the
     // file's only self-description saying something untrue of it, with the
     // correction living in `benches/README.md` — where a reader holding the

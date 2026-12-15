@@ -25,10 +25,12 @@ AC power with Low Power Mode off. Every run was measured on the same host: the
 harness refuses to merge runs from different hosts into one document.
 
 The SQS rows measure LocalStack, which is non-representative of the AWS service
-by design, and run a reduced corpus: 60,000 messages per drain against the six
-million every other backend drains (64 KiB is capped at 49,152 on every
-containerised backend, SQS included), and 100 messages per sequenced worker
-instead of 5,000. The rows and the charts record both (see the benchmark
+by design, and run a reduced corpus: 60,000 messages per drain at 64 B and
+1 KiB, where the other drain-capable backends drain six million at 64 B and,
+under the 3 GiB byte cap, 3,145,728 at 1 KiB (six million in-process, whose
+cap is 32 GiB). At 64 KiB SQS drains the same 49,152 as every containerised
+backend, against 524,288 in-process. Its sequenced cells run 100 messages per
+worker instead of 5,000. The rows and the charts record both (see the benchmark
 runbook's "The SQS corpus deviation"). A smaller corpus is a shorter window and
 a noisier estimate, not a different measurement.
 
