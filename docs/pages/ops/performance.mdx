@@ -169,11 +169,13 @@ each has a reason worth knowing before you compare numbers across versions.
 **Kafka `publish_batch` measures a cold start, not steady-state throughput.**
 It reads about 8,600 msg/s at 64 B and 1 KiB (8,612 and 8,536), against 62,618
 and 52,629 in the 0.14.0 document, and 3,506 at 64 KiB against 5,449. Each
-cell publishes 5,000 messages, which takes about 0.6 s, and since 0.16.0
-shove's Kafka client builds its producer at the first publish rather than at
-connect. That one-off setup, which for the idempotent producer includes
-acquiring a producer ID from the broker, lands inside the measured window: the
-cells' p50 is 13 ms while their p95 and p99 are 523-536 ms (717 ms at 64 KiB).
+cell publishes 5,000 messages, which takes about 0.6 s at 64 B and 1 KiB and
+1.43 s at 64 KiB, and since 0.16.0 shove's Kafka client builds its producer at
+the first publish rather than at connect. That one-off setup, which for the
+idempotent producer includes acquiring a producer ID from the broker, lands
+inside the measured window: at 64 B and 1 KiB the cells' p50 is 13 ms while
+their p95 and p99 are 523-536 ms. The 64 KiB cell's p50 is 188 ms and its p99
+717 ms, so there the payload carries more of the window.
 On the pass's first Kafka cell the broker answered that request with
 `Coordinator load in progress` and the client retried. In a 0.6 s window a
 roughly half-second stall is most of the measurement. So the drop is a per-cell

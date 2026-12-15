@@ -390,6 +390,22 @@ which replaces the tier's per-consumer count in the same unit; every other
 backend runs the tier's count. The row records the corpus it ran in
 `messages`.
 
+The 0.18.0 document has gaps a reader comparing versions should know about,
+each explained on the performance page's "What the 0.18.0 document does not
+show":
+
+- Kafka `publish_batch` reads about 8 600 msg/s at 64 B and 1 KiB against
+  62 618 and 52 629 on 0.14.0. Each cell is 5 000 messages in about 0.6 s, and
+  the producer shove builds at the first publish pays its one-off setup inside
+  that window (p50 13 ms, p99 523-536 ms). It is a per-cell cold-start cost,
+  not steady-state publish throughput.
+- NATS JetStream failed `consume_batch` at 64 KiB with four and eight
+  consumers on the 25 000 msg/s rung, and `broadcast` at 64 KiB with eight
+  consumers, all on the producer's publish-ack timeout.
+- RabbitMQ failed `consumer_group` at 64 KiB with eight consumers as consumed
+  before assembly (see "The in-process byte cap deviation").
+- SQS drains the reduced corpus described above.
+
 Kafka is the reference backend for the batched-consume flow. Its batch and
 parallel scenarios declare one partition per consumer so every group member
 gets work. Its `publish_single` row is bounded by librdkafka's default 5 ms
