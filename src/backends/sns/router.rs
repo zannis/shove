@@ -545,10 +545,11 @@ pub(crate) async fn route_retry(
 
 /// Delete + re-send a message whose last permitted run returned `Retry`, with
 /// its `x-retry-count` past the budget and no delay, so the arrival gate
-/// rejects the copy before the handler. Only on a queue with no DLQ: with one,
-/// the message is dead-lettered by [`route_dead_letter`] instead. A plain
-/// [`route_reject`] would leave the count at the last permitted run, and the
-/// handler would run again on every redelivery.
+/// rejects the copy before the handler. On a queue with a DLQ, only once the
+/// DLQ refused the dead letter ([`dead_letter`]); the gate then tries the
+/// dead letter again. A plain [`route_reject`] or [`route_requeue`] would leave
+/// the count at the last permitted run, and the handler would run again on
+/// every redelivery.
 pub(crate) async fn route_exhausted(
     sqs: &aws_sdk_sqs::Client,
     queue_url: &str,
@@ -619,20 +620,11 @@ pub(crate) async fn route_retry_fifo(
 
 /// Terminal reject on a standard queue.
 ///
-/// With `dlq_url`, the message is dead-lettered explicitly: sent to the DLQ
-/// with its body and message attributes, then deleted from `queue_url`. Only a
-/// send the DLQ accepted counts `messages_failed_total`, once, under `reason`,
-/// and logs one `WARN`.
-///
-/// - **The send fails:** nothing is deleted. The message is made visible again
-///   for another try, and the failure is logged and counted as a `publish`
-///   backend error. Its `ApproximateReceiveCount` moves on, so a handler that
-///   keeps rejecting reaches the retry gate, which dead-letters it without
-///   running the handler.
-/// - **The delete fails after the send:** the message returns once its
-///   visibility timeout lapses and can be dead-lettered a second time. That is
-///   the same at-least-once property as [`route_retry`]'s delete + re-send; the
-///   failure is logged and counted as an `ack` backend error.
+/// With `dlq_url`, the message is dead-lettered explicitly by [`dead_letter`].
+/// A send the DLQ refused leaves the message on the queue, made visible again
+/// for another try. Its `ApproximateReceiveCount` moves on, so a handler that
+/// keeps rejecting reaches the retry gate, which dead-letters it without
+/// running the handler.
 ///
 /// Without `dlq_url`, this is [`route_reject`]. A FIFO (sequenced) queue never
 /// comes here: its retry budget and ordering depend on the redrive policy, so
@@ -651,6 +643,44 @@ pub(crate) async fn route_dead_letter(
     let Some(dlq_url) = dlq_url else {
         return route_reject(sqs, queue_url, receipt_handle, topology, group, reason).await;
     };
+    let sent = dead_letter(
+        sqs,
+        queue_url,
+        dlq_url,
+        receipt_handle,
+        message,
+        topology,
+        group,
+        reason,
+    )
+    .await;
+    if !sent {
+        route_requeue(sqs, queue_url, receipt_handle).await;
+    }
+}
+
+/// Sends the message to the DLQ with its body and message attributes, then
+/// deletes it from `queue_url`. Only a send the DLQ accepted counts
+/// `messages_failed_total`, once, under `reason`, and logs one `WARN`.
+/// Returns whether the DLQ accepted it; on a refusal nothing is deleted, the
+/// failure is logged and counted as a `publish` backend error, and releasing
+/// the message is the caller's choice.
+///
+/// When the delete fails after the send, the message returns once its
+/// visibility timeout lapses and can be handled and dead-lettered a second
+/// time. That is the same at-least-once property as [`route_retry`]'s delete
+/// + re-send; the failure is logged and counted as an `ack` backend error.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn dead_letter(
+    sqs: &aws_sdk_sqs::Client,
+    queue_url: &str,
+    dlq_url: &str,
+    receipt_handle: &str,
+    message: &Message,
+    topology: &QueueTopology,
+    group: Option<&str>,
+    reason: metrics::FailReason,
+) -> bool {
     if let Err(e) = sqs
         .send_message()
         .queue_url(dlq_url)
@@ -664,11 +694,10 @@ pub(crate) async fn route_dead_letter(
             dlq_url,
             error = %e,
             reason = reason.as_label(),
-            "failed to send message to the DLQ, releasing it for another try"
+            "failed to send message to the DLQ"
         );
         record_backend_error(BackendLabel::SnsSqs, BackendErrorKind::Publish);
-        route_requeue(sqs, queue_url, receipt_handle).await;
-        return;
+        return false;
     }
     metrics::record_failed(topology.queue(), group, reason);
     warn!(
@@ -681,6 +710,7 @@ pub(crate) async fn route_dead_letter(
     if !route_ack(sqs, queue_url, receipt_handle).await {
         record_backend_error(BackendLabel::SnsSqs, BackendErrorKind::Ack);
     }
+    true
 }
 
 /// Reject a message by setting its visibility to 0, so SQS redelivers it
@@ -784,7 +814,7 @@ async fn reject_visibility(
 ///
 /// Used during graceful shutdown to release buffered-but-never-dispatched
 /// messages back to the queue without the DLQ semantics of `route_reject`,
-/// and by [`route_dead_letter`] to release a message whose DLQ send failed.
+/// and by [`route_dead_letter`] to release a message the DLQ refused.
 pub(crate) async fn route_requeue(
     sqs: &aws_sdk_sqs::Client,
     queue_url: &str,

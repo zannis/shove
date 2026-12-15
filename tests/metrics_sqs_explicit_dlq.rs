@@ -399,6 +399,53 @@ async fn an_exhausted_budget_is_dead_lettered_once() {
     assert_eq!(f.depth(&f.url("sqs-xdlq-exhaust").await).await, 0);
 }
 
+define_topic!(
+    ExhaustBrokenTopic,
+    Msg,
+    TopologyBuilder::new("sqs-xdlq-exhaust-broken")
+        .dlq()
+        .hold_queue(Duration::from_secs(1))
+        .build()
+);
+
+#[tokio::test]
+async fn an_exhausted_budget_stays_spent_when_the_dlq_refuses_it() {
+    let f = Fixture::start().await;
+    f.declare::<ExhaustBrokenTopic>().await;
+    f.sqs
+        .delete_queue()
+        .queue_url(f.url("sqs-xdlq-exhaust-broken-dlq").await)
+        .send()
+        .await
+        .expect("delete DLQ");
+    f.publisher
+        .publish::<ExhaustBrokenTopic>(&Msg { seq: 2 })
+        .await
+        .expect("publish");
+
+    let handler = Fixed::new(Outcome::Retry);
+    let (shutdown, handle) = run_consumer::<ExhaustBrokenTopic, _>(&f, handler.clone(), 1);
+    assert!(wait_until(|| handler.runs() >= 2).await);
+    // Room for the refused dead letter to come back to the handler.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    shutdown.cancel();
+    handle.await.expect("consumer task").ok();
+    let snap = f.snapshot();
+
+    assert_eq!(
+        handler.runs(),
+        2,
+        "max_retries + 1 runs, however the DLQ fares"
+    );
+    assert!(
+        counter(
+            &snap,
+            "shove_backend_errors_total",
+            &[("backend", "sns_sqs"), ("kind", "publish")]
+        ) >= 1
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Pre-handler drop: an undecodable body
 // ---------------------------------------------------------------------------
