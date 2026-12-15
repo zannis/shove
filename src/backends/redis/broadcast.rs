@@ -59,12 +59,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::backend::ConsumerOptionsInner;
 use crate::backend::broadcast::{BROADCAST_DEFER_DELAY, BroadcastAction, settle_broadcast_outcome};
+use crate::backend::invoke::invoke_handler;
 use crate::error::{Result, ShoveError};
 use crate::handler::MessageHandler;
 use crate::metadata::MessageMetadata;
 use crate::metrics;
-use crate::outcome::Outcome;
-use crate::routing::handler_timeout_outcome;
 use crate::topic::Topic;
 
 use super::client::RedisClient;
@@ -312,13 +311,14 @@ async fn handle_entry<T, H>(
         };
 
         options.processing.store(true, Ordering::Release);
-        let outcome = invoke_broadcast_handler::<T, H>(
-            handler.clone(),
-            ctx.clone(),
-            msg,
-            meta,
-            options,
+        // Built inside the guard, so a panic while creating the future is
+        // caught like one raised from it.
+        let outcome = invoke_handler(
+            async { handler.handle(msg, meta, ctx).await },
+            options.handler_timeout,
+            options.handler_timeout_outcome.as_ref(),
             topic,
+            options.consumer_group.as_deref(),
         )
         .await;
         options.processing.store(false, Ordering::Release);
@@ -337,65 +337,93 @@ async fn handle_entry<T, H>(
     }
 }
 
-/// The handler-invocation wrapper, minus the lease and retry machinery a
-/// broadcast subscription has no use for — with no PEL there is no reaper to
-/// race, so there is no lease to hold. Timeout handling, panic containment and
-/// the inflight/consumed/duration metrics stay identical to the
-/// competing-consumer path.
-async fn invoke_broadcast_handler<T, H>(
-    handler: Arc<H>,
-    ctx: Arc<H::Context>,
-    msg: T::Message,
-    meta: MessageMetadata,
-    options: &ConsumerOptionsInner,
-    topic: &Arc<str>,
-) -> Outcome
-where
-    T: Topic,
-    H: MessageHandler<T>,
-{
-    let _inflight = metrics::InflightGuard::new(topic.clone(), options.consumer_group.clone());
-    let start = std::time::Instant::now();
-    let mut join = tokio::spawn(async move { handler.handle(msg, meta, ctx.as_ref()).await });
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
-    let outcome = match options.handler_timeout {
-        Some(duration) => match tokio::time::timeout(duration, &mut join).await {
-            Ok(Ok(o)) => o,
-            Ok(Err(e)) => {
-                tracing::warn!(error = %e, "broadcast handler panicked");
-                Outcome::Retry
-            }
-            Err(_) => {
-                join.abort();
-                let resolved = handler_timeout_outcome(options.handler_timeout_outcome.clone());
-                tracing::warn!(
-                    outcome = ?resolved,
-                    "broadcast handler timed out after {duration:?}"
-                );
-                metrics::record_failed(
-                    topic,
-                    options.consumer_group.as_deref(),
-                    metrics::FailReason::Timeout,
-                );
-                resolved
-            }
-        },
-        None => match join.await {
-            Ok(o) => o,
-            Err(e) => {
-                tracing::warn!(error = %e, "broadcast handler panicked");
-                Outcome::Retry
-            }
-        },
-    };
+    use tokio_util::sync::CancellationToken;
 
-    let elapsed = start.elapsed().as_secs_f64();
-    metrics::record_consumed(topic, options.consumer_group.as_deref(), &outcome);
-    metrics::record_processing_duration(
-        topic,
-        options.consumer_group.as_deref(),
-        &outcome,
-        elapsed,
+    use super::handle_entry;
+    use crate::backend::ConsumerOptionsInner;
+    use crate::backends::redis::constants::PAYLOAD_FIELD;
+    use crate::codec::RawBytesCodec;
+    use crate::define_topic;
+    use crate::handler::MessageHandler;
+    use crate::metadata::MessageMetadata;
+    use crate::outcome::Outcome;
+    use crate::topology::TopologyBuilder;
+
+    define_topic!(
+        BroadcastProbe,
+        Vec<u8>,
+        TopologyBuilder::new("broadcast-probe").broadcast().build(),
+        codec = RawBytesCodec
     );
-    outcome
+
+    /// Panics while building its future, before anything is awaited.
+    struct PanicsBuildingTheFuture {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl MessageHandler<BroadcastProbe> for PanicsBuildingTheFuture {
+        type Context = ();
+        fn handle(
+            &self,
+            _: Vec<u8>,
+            _: MessageMetadata,
+            _: &(),
+        ) -> impl Future<Output = Outcome> + Send {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            panic!("panics before returning a future");
+            #[allow(unreachable_code)]
+            async {
+                Outcome::Ack
+            }
+        }
+    }
+
+    /// A handler that panics while building its future is contained like one
+    /// that panics inside it: the delivery is retried and the subscription
+    /// carries on until shutdown.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_panic_building_the_handler_future_is_contained() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let shutdown = CancellationToken::new();
+        let mut options = ConsumerOptionsInner::defaults_with_shutdown(shutdown.clone());
+        options.handler_timeout = Some(Duration::from_secs(1));
+        let run = tokio::spawn({
+            let calls = Arc::clone(&calls);
+            let shutdown = shutdown.clone();
+            async move {
+                handle_entry::<BroadcastProbe, _>(
+                    &Arc::new(PanicsBuildingTheFuture { calls }),
+                    &Arc::new(()),
+                    &options,
+                    &Arc::from("broadcast-probe"),
+                    &shutdown,
+                    "1-0".to_string(),
+                    vec![(PAYLOAD_FIELD.to_string(), "x".to_string())],
+                )
+                .await;
+            }
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while calls.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        shutdown.cancel();
+        let joined = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("the subscription stops on shutdown");
+
+        assert!(calls.load(Ordering::SeqCst) >= 1, "the handler ran");
+        assert!(
+            joined.is_ok(),
+            "the panic escaped the handler guard: {joined:?}"
+        );
+    }
 }
