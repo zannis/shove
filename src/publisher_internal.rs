@@ -2,6 +2,20 @@ use std::collections::HashMap;
 
 use crate::error::{Result, ShoveError};
 
+/// A fresh message id: a version 4 UUID from the thread-local CSPRNG.
+///
+/// `Uuid::new_v4` asks the OS for every id, a system call per publish that
+/// dominated a fast backend's publish cost. The thread RNG goes to the OS only
+/// to reseed, and a draw gives away nothing about the next one, so an id stays
+/// unpredictable where a backend de-duplicates on it.
+///
+/// `rand`'s `ThreadRng` is not reseeded on `fork`: a child forked from a thread
+/// that has drawn ids repeats the ids that thread draws next.
+#[allow(dead_code)] // Used by feature-gated backend publishers.
+pub(crate) fn new_message_id() -> uuid::Uuid {
+    uuid::Builder::from_random_bytes(rand::random()).into_uuid()
+}
+
 /// How a reserved header name is matched, ASCII case-insensitively.
 #[allow(dead_code)] // Used by feature-gated backend publishers.
 enum Reserved {
@@ -102,6 +116,34 @@ pub(crate) fn shard_for_key(key: &str, routing_shards: u16) -> u16 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_message_id_is_a_version_4_uuid() {
+        let id = super::new_message_id();
+        assert_eq!(id.get_version(), Some(uuid::Version::Random));
+        assert_eq!(id.get_variant(), uuid::Variant::RFC4122);
+    }
+
+    #[test]
+    fn message_ids_are_unique_across_threads() {
+        use std::collections::HashSet;
+
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    (0..10_000)
+                        .map(|_| super::new_message_id())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut seen = HashSet::new();
+        for thread in threads {
+            for id in thread.join().expect("id thread") {
+                assert!(seen.insert(id), "an id repeated");
+            }
+        }
+    }
+
     use super::*;
 
     #[test]

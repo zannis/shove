@@ -1,12 +1,10 @@
 use std::collections::HashMap;
 
-use uuid::Uuid;
-
 use crate::Topic;
 use crate::backend::PublisherImpl;
 use crate::batch::BatchReport;
 use crate::error::{Result, ShoveError};
-use crate::publisher_internal::{shard_for_key, validate_headers};
+use crate::publisher_internal::{new_message_id, shard_for_key, validate_headers};
 
 use super::client::{Envelope, InMemoryBroker};
 use super::constants::{X_MESSAGE_ID, X_SEQUENCE_KEY};
@@ -38,7 +36,7 @@ impl InMemoryPublisher {
             // so neither branch below can apply.
             headers
                 .entry(X_MESSAGE_ID.to_string())
-                .or_insert_with(|| Uuid::new_v4().to_string());
+                .or_insert_with(|| new_message_id().to_string());
             self.broker
                 .broadcast_publish(topology.queue(), Envelope::new(payload, headers))
                 .await?;
@@ -65,7 +63,7 @@ impl InMemoryPublisher {
 
         headers
             .entry(X_MESSAGE_ID.to_string())
-            .or_insert_with(|| Uuid::new_v4().to_string());
+            .or_insert_with(|| new_message_id().to_string());
 
         self.broker
             .enqueue(&queue, Envelope::new(payload, headers))
