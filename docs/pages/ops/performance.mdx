@@ -72,7 +72,7 @@ and a drain would measure nothing. Its consume flows are measured on the
 offered-load ladder only, by design: it has ladder rows for `consume_parallel`
 and `consume_batch`, plus `publish_single`, `publish_batch` and `broadcast`
 rows, and no drain rows. It appears in the dispatch-latency chart like every
-other backend; with no drain, it is left out of the throughput, payload and
+other backend; with no drain, it is left out of the throughput and
 parallel-vs-batch charts. It has no consumer-group, sequenced or DLQ-drain row,
 because core NATS cannot run those flows.
 
@@ -87,13 +87,11 @@ The 1 KiB and 64 KiB variants (`throughput-vs-consumers-1kib.svg`,
 drains with four and eight consumers finished in under 1 s, so its 64 KiB line
 stops at two consumers.
 
-### Throughput vs payload size
-
-The cost of moving 64 B, 1 KiB and 64 KiB messages through the same flow.
-
-![Throughput vs payload size, per backend](/bench/throughput-vs-payload-dark.svg)
-
-Every point is a single-consumer drain.
+Payload size is the other axis of the same flow: compare the three variants.
+With one consumer, the in-process drain falls from about 960k msg/s at 64 B to
+551k at 1 KiB and 90k at 64 KiB, NATS JetStream from 108k to 97k and 15k, and
+Redis from 299k to 237k and 20k. RabbitMQ stays near 20k at every size, since
+its single queue process is the ceiling.
 
 ### Parallel vs batch
 

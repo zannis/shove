@@ -1,7 +1,7 @@
 //! Chart generation from the versioned benchmark results document.
 //!
 //! Reads `benches/results/bench-results.json` (the `bench-schema` contract at
-//! v4) and renders five SVG chart families into `docs/public/bench/`.
+//! v4) and renders four SVG chart families into `docs/public/bench/`.
 //!
 //! This module is the library half of `examples/chartgen.rs`; the example is a
 //! thin CLI over it. It is pulled in with `#[path]` from two targets — the
@@ -352,8 +352,8 @@ pub const DRAINLESS_BACKENDS: &[&str] = &["nats-core"];
 pub const PUBLISH_FLOWS: &[&str] = &["publish_single", "publish_batch"];
 
 /// The `mode` each known flow runs in — the harness's `Flow::mode`,
-/// mirrored. Family 3 places bars by `mode`, so a row whose mode contradicts
-/// its flow would publish one flow's number under another mode's bar.
+/// mirrored. A row whose mode contradicts its flow is one the harness cannot
+/// write.
 pub const FLOW_MODES: &[(&str, &str)] = &[
     ("publish_single", "parallel"),
     ("publish_batch", "batch"),
@@ -506,7 +506,7 @@ pub struct BackendRun {
     #[serde(default)]
     pub results: Vec<ScenarioResult>,
     /// Cells the harness ran and could not measure. A failed cell is *absent*
-    /// from `results[]`; the line families still open its category on the
+    /// from `results[]`; the line chart still opens its category on the
     /// axis, and a failed drain is never stood in for by its rungs.
     #[serde(default)]
     pub failures: Vec<FailedRow>,
@@ -1755,7 +1755,6 @@ pub fn load(path: &Path) -> Result<Document, ChartError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
     ThroughputVsConsumers,
-    ThroughputVsPayload,
     ParallelVsBatch,
     DispatchLatency,
     FrameworkOverhead,
@@ -1764,9 +1763,8 @@ pub enum Family {
 impl Family {
     /// Every family, in the order they are generated. Fixed, not derived from
     /// iteration over a map, so the set of emitted files is stable.
-    pub const ALL: [Family; 5] = [
+    pub const ALL: [Family; 4] = [
         Family::ThroughputVsConsumers,
-        Family::ThroughputVsPayload,
         Family::ParallelVsBatch,
         Family::DispatchLatency,
         Family::FrameworkOverhead,
@@ -1784,7 +1782,6 @@ impl Family {
     fn stem(self) -> &'static str {
         match self {
             Self::ThroughputVsConsumers => "throughput-vs-consumers",
-            Self::ThroughputVsPayload => "throughput-vs-payload",
             Self::ParallelVsBatch => "parallel-vs-batch",
             Self::DispatchLatency => "dispatch-latency",
             Self::FrameworkOverhead => "framework-overhead",
@@ -1803,7 +1800,6 @@ impl Family {
     pub fn title(self) -> &'static str {
         match self {
             Self::ThroughputVsConsumers => "Throughput vs consumer count",
-            Self::ThroughputVsPayload => "Throughput vs payload size",
             Self::ParallelVsBatch => "Parallel vs batch consume",
             Self::DispatchLatency => "Dispatch latency percentiles",
             Self::FrameworkOverhead => "Framework overhead per message",
@@ -1811,10 +1807,9 @@ impl Family {
     }
 }
 
-/// One emitted chart: a family at one payload. The payload-axis family and
-/// the in-process overhead family only ever render at the headline payload —
-/// one sweeps payload itself, the other measures a fixed per-message cost —
-/// so [`Chart::all`] carries a single entry for each of them.
+/// One emitted chart: a family at one payload. The in-process overhead family
+/// only ever renders at the headline payload — it measures a fixed
+/// per-message cost — so [`Chart::all`] carries a single entry for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Chart {
     pub family: Family,
@@ -2055,8 +2050,8 @@ const FOOT_PX: i32 = 15;
 /// value fits above a narrow grouped bar.
 const VALUE_PX: i32 = 15;
 
-/// A series colour by index, for the fixed per-family series lists (family 3
-/// colors its three *modes*, family 5 its single series). Wraps
+/// A series colour by index, for the fixed per-family series lists (family 2
+/// colors its two flows, family 4 its single series). Wraps
 /// deterministically rather than silently reusing the first hue — two series
 /// sharing a colour under distinct legend labels is a chart that cannot be
 /// read. (The fixed lists are 1–3 long; the wrap is a guard, not a plan.)
@@ -2133,13 +2128,13 @@ enum Presence {
     Absolute(Vec<(f64, f64)>),
     /// `representative: false` — the shape is real, the magnitude is not.
     /// Values are normalised to their own maximum and the axis numbers never
-    /// describe them.
-    ShapeOnly(Vec<(f64, f64)>),
+    /// describe them. Carries its legend label (see [`shape_only_label`]).
+    ShapeOnly(Vec<(f64, f64)>, String),
 }
 
 /// Normalise to the series' own maximum, so the curve's shape survives but no
 /// absolute magnitude is ever recoverable from the chart.
-fn shape_only(points: Vec<(f64, f64)>) -> Presence {
+fn shape_only(points: Vec<(f64, f64)>, label: String) -> Presence {
     // The peak is always positive here: every point is a
     // `throughput_msg_per_sec` that `validate` already required to be finite
     // and greater than zero.
@@ -2147,7 +2142,10 @@ fn shape_only(points: Vec<(f64, f64)>) -> Presence {
         .iter()
         .fold(0.0f64, |a, (_, y)| a.max(*y))
         .max(f64::MIN_POSITIVE);
-    Presence::ShapeOnly(points.into_iter().map(|(x, y)| (x, y / peak)).collect())
+    Presence::ShapeOnly(
+        points.into_iter().map(|(x, y)| (x, y / peak)).collect(),
+        label,
+    )
 }
 
 /// One `Presence` per backend with a publishable point in the slice.
@@ -2165,7 +2163,10 @@ where
             } else if run.representative {
                 Some((run.backend.clone(), Presence::Absolute(points)))
             } else {
-                Some((run.backend.clone(), shape_only(points)))
+                Some((
+                    run.backend.clone(),
+                    shape_only(points, shape_only_label(run)),
+                ))
             }
         })
         .collect()
@@ -2294,7 +2295,7 @@ const LEGEND_ROW: i32 = 16;
 const PLOT_BOTTOM_GAP: i32 = 26 + 18;
 /// Baseline-to-baseline spacing for the refusal panel's accounting lines.
 const LINE: i32 = 16;
-/// Characters per refusal-panel line.
+/// Characters per footer or refusal-panel line.
 ///
 /// An estimate, not a measurement — and deliberately so. `plotters` runs
 /// without the `ttf` feature, so it has no real text metrics either, and an
@@ -2418,7 +2419,16 @@ fn frame<'b>(
             "`{title}`: a {legend_rows}-row legend leaves no room for the chart body"
         )));
     }
-    root.draw_text(&footer(doc), &muted(mode, FOOT_PX), (GUTTER, footer_y))
+    // The footer carries document text, so its width is checked rather than
+    // trusted: past NOTE_WRAP characters it would run off the canvas.
+    let footer = footer(doc);
+    if footer.chars().count() > NOTE_WRAP {
+        return Err(ChartError::Render(format!(
+            "`{title}`: the provenance footer ({} chars) is wider than the canvas",
+            footer.chars().count()
+        )));
+    }
+    root.draw_text(&footer, &muted(mode, FOOT_PX), (GUTTER, footer_y))
         .map_err(render)?;
 
     let reserved = (FOOTER_INSET + 18).max(0) as u32;
@@ -2701,6 +2711,10 @@ pub const HEADLINE_PAYLOAD: u64 = 64;
 const OVERHEAD_PAYLOAD: u64 = 64;
 const BASE_CONSUMERS: u32 = 1;
 
+/// Fold each backend to its **best publishable row per consumer count** — a
+/// valid document can carry two rows at one count (two tiers, two corpus
+/// sizes), and a line needs one value per x, not a vertical zigzag whose
+/// value is document order — then render.
 fn render_throughput_vs_consumers(
     doc: &Document,
     root: &DrawingArea<SVGBackend<'_>, Shift>,
@@ -2709,107 +2723,36 @@ fn render_throughput_vs_consumers(
 ) -> Result<(), ChartError> {
     let in_slice =
         |r: &ScenarioResult| canonical_flow(&r.flow) == HEADLINE_FLOW && r.payload_bytes == payload;
-    render_line_family(
-        doc,
-        root,
-        mode,
-        Family::ThroughputVsConsumers.title(),
-        &format!(
-            "{HEADLINE_FLOW} · {} · higher is better",
-            fmt_payload(payload)
-        ),
-        "throughput-vs-consumers",
-        format!(
-            "{HEADLINE_FLOW} @ {} ({COST_FRAMEWORK} rows)",
-            fmt_payload(payload)
-        ),
-        "consumers",
-        in_slice,
-        |r| r.consumers,
-        |c| format!("{c}"),
-        |f| canonical_flow(&f.flow) == HEADLINE_FLOW && f.payload_bytes == payload,
-        |f| f.consumers,
-    )
-}
-
-// ── Family 2: throughput vs payload size ────────────────────────────────────
-
-fn render_throughput_vs_payload(
-    doc: &Document,
-    root: &DrawingArea<SVGBackend<'_>, Shift>,
-    mode: Mode,
-) -> Result<(), ChartError> {
-    let in_slice = |r: &ScenarioResult| {
-        canonical_flow(&r.flow) == HEADLINE_FLOW && r.consumers == BASE_CONSUMERS
-    };
-    render_line_family(
-        doc,
-        root,
-        mode,
-        Family::ThroughputVsPayload.title(),
-        &format!("{HEADLINE_FLOW} · {BASE_CONSUMERS} consumer · higher is better"),
-        "throughput-vs-payload",
-        format!("{HEADLINE_FLOW} @ {BASE_CONSUMERS} consumer ({COST_FRAMEWORK} rows)"),
-        "payload size",
-        in_slice,
-        |r| r.payload_bytes,
-        |s| fmt_payload(*s),
-        |f| canonical_flow(&f.flow) == HEADLINE_FLOW && f.consumers == BASE_CONSUMERS,
-        |f| f.payload_bytes,
-    )
-}
-
-/// The shared slice pipeline for the two line families: union the category
-/// keys every backend attempted, refuse an empty slice, fold each backend to
-/// its **best publishable row per category** — a valid document can carry
-/// two rows at one key (two tiers, two corpus sizes), and a line needs one
-/// value per x, not a vertical zigzag whose value is document order — then
-/// render.
-#[allow(clippy::too_many_arguments)]
-fn render_line_family<K, P, KF, LF, FF, FK>(
-    doc: &Document,
-    root: &DrawingArea<SVGBackend<'_>, Shift>,
-    mode: Mode,
-    title: &str,
-    subtitle: &str,
-    family_key: &'static str,
-    slice_desc: String,
-    x_desc: &str,
-    in_slice: P,
-    key_of: KF,
-    label_of: LF,
-    in_failed_slice: FF,
-    failed_key_of: FK,
-) -> Result<(), ChartError>
-where
-    K: Ord + Copy,
-    P: Fn(&ScenarioResult) -> bool + Copy,
-    KF: Fn(&ScenarioResult) -> K + Copy,
-    LF: Fn(&K) -> String + Copy,
-    FF: Fn(&FailedRow) -> bool + Copy,
-    FK: Fn(&FailedRow) -> K + Copy,
-{
-    // Every category any backend attempted — measured, withheld or failed —
-    // is on the axis. A category only publishable rows opened would drop a
-    // payload every backend measured but none could publish, and the sweep
-    // would read as one size narrower than it was.
-    let mut keys: BTreeSet<K> = BTreeSet::new();
+    // Every consumer count any backend attempted — measured, withheld or
+    // failed — is on the axis. A count only publishable rows opened would
+    // drop a cell every backend measured but none could publish, and the
+    // sweep would read as one step narrower than it was.
+    let mut keys: BTreeSet<u32> = BTreeSet::new();
     for run in &doc.runs {
-        for r in run.results.iter().filter(|r| in_slice(r)) {
-            keys.insert(key_of(r));
-        }
-        for f in run.failures.iter().filter(|f| in_failed_slice(f)) {
-            keys.insert(failed_key_of(f));
-        }
+        keys.extend(
+            run.results
+                .iter()
+                .filter(|r| in_slice(r))
+                .map(|r| r.consumers),
+        );
+        keys.extend(
+            run.failures
+                .iter()
+                .filter(|f| canonical_flow(&f.flow) == HEADLINE_FLOW && f.payload_bytes == payload)
+                .map(|f| f.consumers),
+        );
     }
-    let keys: Vec<K> = keys.into_iter().collect();
+    let keys: Vec<u32> = keys.into_iter().collect();
     // Nothing attempted in the slice at all is a chart with nothing to say.
     // A slice where every cell is withheld, failed or unsupported is not:
     // refusing here would take every other family down with it.
     if keys.is_empty() {
         return Err(ChartError::NoDataForChart {
-            family: family_key,
-            slice: slice_desc,
+            family: "throughput-vs-consumers",
+            slice: format!(
+                "{HEADLINE_FLOW} @ {} ({COST_FRAMEWORK} rows)",
+                fmt_payload(payload)
+            ),
         });
     }
     let presences = presences(doc, |run| {
@@ -2821,23 +2764,26 @@ where
                 best_by_throughput(
                     run.results
                         .iter()
-                        .filter(|r| in_slice(r) && r.is_publishable() && key_of(r) == *k),
+                        .filter(|r| in_slice(r) && r.is_publishable() && r.consumers == *k),
                 )
                 .map(|r| (i as f64, r.throughput_msg_per_sec))
             })
             .collect()
     });
 
-    let labels: Vec<String> = keys.iter().map(label_of).collect();
+    let labels: Vec<String> = keys.iter().map(u32::to_string).collect();
     line_chart(
         doc,
         root,
         mode,
-        title,
-        subtitle,
+        Family::ThroughputVsConsumers.title(),
+        &format!(
+            "{HEADLINE_FLOW} · {} · higher is better",
+            fmt_payload(payload)
+        ),
         "messages / second",
         &labels,
-        x_desc,
+        "consumers",
         &presences,
     )
 }
@@ -2947,11 +2893,7 @@ fn line_chart(
     for (backend, presence) in presences {
         let label = match presence {
             Presence::Absolute(_) => backend.clone(),
-            Presence::ShapeOnly(_) => doc
-                .runs
-                .iter()
-                .find(|r| &r.backend == backend)
-                .map_or_else(|| format!("{backend} (shape only)"), shape_only_label),
+            Presence::ShapeOnly(_, label) => label.clone(),
         };
         legend.push((label, colour_of(backend)?));
     }
@@ -2984,7 +2926,7 @@ fn line_chart(
                 points: points.clone(),
                 shape_only: false,
             }),
-            Presence::ShapeOnly(points) => {
+            Presence::ShapeOnly(points, _) => {
                 // Fractions mapped onto the lower part of the box: the
                 // curve's shape is preserved, the magnitude is not
                 // recoverable — and a normalised peak drawn at the very top
@@ -3062,7 +3004,7 @@ fn line_chart(
     Ok(())
 }
 
-/// The line families' shared mesh chrome, generic over the y-axis for the
+/// The line chart's mesh chrome, generic over the y-axis for the
 /// same reason as `line_chart_body`: a styling tweak must be impossible to
 /// apply to only one of the log/linear branches.
 fn line_mesh<Y>(
@@ -3320,7 +3262,7 @@ where
     Ok(())
 }
 
-// ── Grouped bar charts (families 3, 4 and 5) ────────────────────────────────
+// ── Grouped bar charts (families 2, 3 and 4) ────────────────────────────────
 
 /// One x-axis group. `bars` is positional against the chart's series list;
 /// `None` means "no published bar here" and is drawn as an explicit `n/s`
@@ -3606,9 +3548,9 @@ where
     Ok(())
 }
 
-// ── Family 3: parallel vs batch ─────────────────────────────────────────────
+// ── Family 2: parallel vs batch ─────────────────────────────────────────────
 
-/// The two drained consume flows family 3 compares, as `(flow, legend
+/// The two drained consume flows family 2 compares, as `(flow, legend
 /// label)`. Each group's bars are positional against this list.
 ///
 /// `consume_fifo` is absent by design: a sequenced consumer holds no
@@ -3621,7 +3563,7 @@ const BATCH_COMPARISON: &[(&str, &str)] =
     &[("consume_parallel", "parallel"), ("consume_batch", "batch")];
 
 /// Whether a row is `flow`'s one-consumer drain at `payload` — the cell
-/// family 3 compares, published or withheld.
+/// family 2 compares, published or withheld.
 fn in_batch_cell(r: &ScenarioResult, flow: &str, payload: u64) -> bool {
     canonical_flow(&r.flow) == flow
         && r.payload_bytes == payload
@@ -3698,7 +3640,7 @@ fn render_parallel_vs_batch(
     )
 }
 
-// ── Family 4: dispatch latency percentiles ──────────────────────────────────
+// ── Family 3: dispatch latency percentiles ──────────────────────────────────
 
 /// Publishes an explicit refusal panel, not bars — for now.
 ///
@@ -3726,7 +3668,7 @@ fn render_dispatch_latency(
     // the per-message dispatch cost and not the message's wait in a backlog.
     // Per backend, the rung published is the highest sustained rate at the
     // least-parallel worker count that sustained one — the same
-    // least-parallel policy families 3 and 5 use.
+    // least-parallel policy family 4 uses.
     let in_slice = |r: &ScenarioResult| {
         canonical_flow(&r.flow) == HEADLINE_FLOW
             && r.payload_bytes == payload
@@ -3878,7 +3820,7 @@ fn render_latency_refusal(
     Ok(())
 }
 
-// ── Family 5: framework overhead, ns/msg per flow ───────────────────────────
+// ── Family 4: framework overhead, ns/msg per flow ───────────────────────────
 
 fn render_framework_overhead(
     doc: &Document,
@@ -3905,8 +3847,8 @@ fn render_framework_overhead(
     // A flow that is neither is not invented.
     let mut groups = Vec::new();
     for flow in KNOWN_FLOWS {
-        // Each flow is charted at its own least-parallel measurement, the
-        // same policy as family 3: fifo pins its workers to the shard count,
+        // Each flow is charted at its own least-parallel measurement: fifo
+        // pins its workers to the shard count,
         // so requiring the global BASE_CONSUMERS here would drop a flow
         // measured in every run.
         let in_flow = |r: &&ScenarioResult| r.flow == *flow && r.payload_bytes == OVERHEAD_PAYLOAD;
@@ -3989,7 +3931,6 @@ fn render_into(
     let payload = chart.payload;
     match chart.family {
         Family::ThroughputVsConsumers => render_throughput_vs_consumers(doc, root, mode, payload),
-        Family::ThroughputVsPayload => render_throughput_vs_payload(doc, root, mode),
         Family::ParallelVsBatch => render_parallel_vs_batch(doc, root, mode, payload),
         Family::DispatchLatency => render_dispatch_latency(doc, root, mode, payload),
         Family::FrameworkOverhead => render_framework_overhead(doc, root, mode),

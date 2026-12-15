@@ -612,20 +612,18 @@ fn a_setup_bound_row_never_plots_an_absolute_drain_rate() {
     );
     let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
 
-    for family in [Family::ThroughputVsConsumers, Family::ThroughputVsPayload] {
-        let svg =
-            chartgen::render_to_string(&doc, family, Mode::Light).expect("chart should render");
-        for magnitude in ["424242", "424.2k", "434343", "434.3k"] {
-            assert!(
-                !svg.contains(magnitude),
-                "{family:?} published the setup-bound magnitude {magnitude}"
-            );
-        }
+    let svg = chartgen::render_to_string(&doc, Family::ThroughputVsConsumers, Mode::Light)
+        .expect("chart should render");
+    for magnitude in ["424242", "424.2k", "434343", "434.3k"] {
         assert!(
-            !joined_text(&svg).contains("kafka"),
-            "{family:?} must leave a backend with no line out of the legend"
+            !svg.contains(magnitude),
+            "published the setup-bound magnitude {magnitude}"
         );
     }
+    assert!(
+        !joined_text(&svg).contains("kafka"),
+        "a backend with no line must be left out of the legend"
+    );
 }
 
 #[test]
@@ -692,11 +690,7 @@ fn a_sleeping_handler_row_never_reaches_a_throughput_chart() {
     );
     let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
 
-    for family in [
-        Family::ThroughputVsConsumers,
-        Family::ThroughputVsPayload,
-        Family::ParallelVsBatch,
-    ] {
+    for family in [Family::ThroughputVsConsumers, Family::ParallelVsBatch] {
         let svg =
             chartgen::render_to_string(&doc, family, Mode::Light).expect("chart should render");
         for magnitude in ["9876543", "9.9M", "9.8M", "11.3M", "11M"] {
@@ -1705,8 +1699,8 @@ fn a_flow_both_measured_and_declared_unsupported_is_rejected() {
 
 #[test]
 fn a_line_never_bridges_a_category_with_no_publishable_value() {
-    // kafka has framework rows at 64 B and 64 KiB and a setup-bound 1 KiB
-    // between them: a single polyline would assert an interpolated value at
+    // kafka has framework rows at one and four consumers and a setup-bound
+    // two-consumer cell between them: a single polyline would assert an interpolated value at
     // exactly the withheld category.
     let rows = format!(
         "{},{},{}",
@@ -1714,13 +1708,13 @@ fn a_line_never_bridges_a_category_with_no_publishable_value() {
         scenario_with_window(
             "consume_parallel",
             "parallel",
-            1024,
-            1,
+            64,
+            2,
             57_800.0,
             "setup_bound",
             0.57
         ),
-        scenario("consume_parallel", "parallel", 65536, 1, 8_000.0)
+        scenario("consume_parallel", "parallel", 64, 4, 80_000.0)
     );
     let run = format!(
         r#"{{
@@ -1729,7 +1723,7 @@ fn a_line_never_bridges_a_category_with_no_publishable_value() {
         }}"#
     );
     let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
-    let svg = chartgen::render_to_string(&doc, Family::ThroughputVsPayload, Mode::Light)
+    let svg = chartgen::render_to_string(&doc, Family::ThroughputVsConsumers, Mode::Light)
         .expect("chart should render");
     // Three categories sit ~316px apart; a segment bridging the withheld
     // middle category spans two steps (~630px). No polyline segment may span
@@ -2875,7 +2869,6 @@ fn payload_variants_keep_the_headline_filenames_and_name_their_payload() {
         names,
         [
             "throughput-vs-consumers.svg",
-            "throughput-vs-payload.svg",
             "parallel-vs-batch.svg",
             "dispatch-latency.svg",
             "framework-overhead.svg",
@@ -3074,7 +3067,7 @@ fn declared_only_run(backend: &str, reason: &str) -> String {
 }
 
 #[test]
-fn line_charts_leave_an_unsupported_backend_out_of_the_legend() {
+fn the_line_chart_leaves_an_unsupported_backend_out_of_the_legend() {
     // A backend with no line has nothing for a legend entry to identify; the
     // docs page beside the chart says why it is absent.
     let doc = parse(&document(&format!(
@@ -3082,14 +3075,12 @@ fn line_charts_leave_an_unsupported_backend_out_of_the_legend() {
         inmemory_run(true),
         declared_only_run("sqs", "not measured in this document")
     )));
-    for family in [Family::ThroughputVsConsumers, Family::ThroughputVsPayload] {
-        let svg =
-            chartgen::render_to_string(&doc, family, Mode::Light).expect("chart should render");
-        assert!(
-            !joined_text(&svg).contains("sqs"),
-            "{family:?}: a backend with no line reached the legend"
-        );
-    }
+    let svg = chartgen::render_to_string(&doc, Family::ThroughputVsConsumers, Mode::Light)
+        .expect("chart should render");
+    assert!(
+        !joined_text(&svg).contains("sqs"),
+        "a backend with no line reached the legend"
+    );
 }
 
 #[test]
@@ -3104,8 +3095,8 @@ fn a_setup_bound_cell_is_not_plotted_in_the_line_charts() {
         scenario_with_window(
             "consume_parallel",
             "parallel",
-            1024,
-            1,
+            64,
+            2,
             57_853.0,
             "setup_bound",
             0.57
@@ -3113,8 +3104,8 @@ fn a_setup_bound_cell_is_not_plotted_in_the_line_charts() {
         scenario_with_window(
             "consume_parallel",
             "parallel",
-            65536,
-            1,
+            64,
+            4,
             2_521.0,
             "setup_bound",
             1.98
@@ -3122,7 +3113,7 @@ fn a_setup_bound_cell_is_not_plotted_in_the_line_charts() {
         .replace("\"setup_secs\": 0.4", "\"setup_secs\": null")
     );
     let doc = parse(&document(&format!("{},{}", inmemory_run(true), run)));
-    let svg = chartgen::render_to_string(&doc, Family::ThroughputVsPayload, Mode::Light)
+    let svg = chartgen::render_to_string(&doc, Family::ThroughputVsConsumers, Mode::Light)
         .expect("chart should render");
     assert!(!svg.contains("57853") && !svg.contains("57.9k"));
     assert!(!svg.contains("2521") && !svg.contains("2.5k"));
@@ -3230,17 +3221,17 @@ fn a_marker_that_contradicts_its_flow_is_refused() {
 
 #[test]
 fn a_category_no_backend_can_publish_still_reaches_the_axis() {
-    // Every backend's 64 KiB cell is setup-bound. The category must still be
-    // on the axis; dropping the column reads as a two-payload sweep.
+    // Every backend's four-consumer cell is setup-bound. The category must
+    // still be on the axis; dropping it reads as a two-step sweep.
     let rows = format!(
         "{},{},{}",
         scenario("consume_parallel", "parallel", 64, 1, 60_000.0),
-        scenario("consume_parallel", "parallel", 1024, 1, 40_000.0),
+        scenario("consume_parallel", "parallel", 64, 2, 40_000.0),
         scenario_with_window(
             "consume_parallel",
             "parallel",
-            65536,
-            1,
+            64,
+            4,
             3_000.0,
             "setup_bound",
             0.5
@@ -3253,11 +3244,11 @@ fn a_category_no_backend_can_publish_still_reaches_the_axis() {
         r#"{{ "backend": "nats", "representative": true, "results": [{rows}], "failures": [], "unsupported": [] }}"#
     );
     let doc = parse(&document(&format!("{a},{b}")));
-    let svg = chartgen::render_to_string(&doc, Family::ThroughputVsPayload, Mode::Light)
+    let svg = chartgen::render_to_string(&doc, Family::ThroughputVsConsumers, Mode::Light)
         .expect("chart should render");
     let labels: Vec<String> = texts(&svg).into_iter().map(|(_, _, _, t)| t).collect();
     assert!(
-        labels.iter().any(|t| t == "64 KiB"),
+        labels.iter().any(|t| t == "4"),
         "the unpublishable category left the axis"
     );
 }
@@ -5237,4 +5228,21 @@ fn the_docs_page_names_every_caveat_the_committed_charts_leave_out() {
         page.contains(&doc.rust_version),
         "the page must state the toolchain the charts no longer print"
     );
+}
+
+#[test]
+fn a_footer_too_wide_for_the_canvas_is_refused() {
+    // The footer is one line built from document text; a CPU name that runs
+    // it past the canvas edge is refused rather than drawn off the page.
+    let raw = document(&inmemory_run(true)).replace(
+        r#""cpu": "aarch64","#,
+        &format!(r#""cpu": "{}","#, "x".repeat(200)),
+    );
+    let doc = parse(&raw);
+    for family in Family::ALL {
+        match chartgen::render_to_string(&doc, family, Mode::Light) {
+            Err(ChartError::Render(msg)) => assert!(msg.contains("footer"), "{family:?}: {msg}"),
+            other => panic!("{family:?}: expected a Render refusal, got {other:?}"),
+        }
+    }
 }
