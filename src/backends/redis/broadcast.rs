@@ -313,8 +313,10 @@ async fn handle_entry<T, H>(
         };
 
         options.processing.store(true, Ordering::Release);
+        // Built inside the guard, so a panic while creating the future is
+        // caught like one raised from it.
         let outcome = invoke_handler(
-            handler.handle(msg, meta, ctx),
+            async { handler.handle(msg, meta, ctx).await },
             options.handler_timeout,
             options.handler_timeout_outcome.as_ref(),
             topic,
@@ -334,5 +336,96 @@ async fn handle_entry<T, H>(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use tokio_util::sync::CancellationToken;
+
+    use super::handle_entry;
+    use crate::backend::ConsumerOptionsInner;
+    use crate::backends::redis::constants::PAYLOAD_FIELD;
+    use crate::codec::RawBytesCodec;
+    use crate::define_topic;
+    use crate::handler::MessageHandler;
+    use crate::metadata::MessageMetadata;
+    use crate::outcome::Outcome;
+    use crate::topology::TopologyBuilder;
+
+    define_topic!(
+        BroadcastProbe,
+        Vec<u8>,
+        TopologyBuilder::new("broadcast-probe").broadcast().build(),
+        codec = RawBytesCodec
+    );
+
+    /// Panics while building its future, before anything is awaited.
+    struct PanicsBuildingTheFuture {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl MessageHandler<BroadcastProbe> for PanicsBuildingTheFuture {
+        type Context = ();
+        fn handle(
+            &self,
+            _: Vec<u8>,
+            _: MessageMetadata,
+            _: &(),
+        ) -> impl Future<Output = Outcome> + Send {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            panic!("panics before returning a future");
+            #[allow(unreachable_code)]
+            async {
+                Outcome::Ack
+            }
+        }
+    }
+
+    /// A handler that panics while building its future is contained like one
+    /// that panics inside it: the delivery is retried and the subscription
+    /// carries on until shutdown.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_panic_building_the_handler_future_is_contained() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let shutdown = CancellationToken::new();
+        let mut options = ConsumerOptionsInner::defaults_with_shutdown(shutdown.clone());
+        options.handler_timeout = Some(Duration::from_secs(1));
+        let run = tokio::spawn({
+            let calls = Arc::clone(&calls);
+            let shutdown = shutdown.clone();
+            async move {
+                handle_entry::<BroadcastProbe, _>(
+                    &Arc::new(PanicsBuildingTheFuture { calls }),
+                    &Arc::new(()),
+                    &options,
+                    &Arc::from("broadcast-probe"),
+                    &shutdown,
+                    "1-0".to_string(),
+                    vec![(PAYLOAD_FIELD.to_string(), "x".to_string())],
+                )
+                .await;
+            }
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while calls.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        shutdown.cancel();
+        let joined = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("the subscription stops on shutdown");
+
+        assert!(calls.load(Ordering::SeqCst) >= 1, "the handler ran");
+        assert!(
+            joined.is_ok(),
+            "the panic escaped the handler guard: {joined:?}"
+        );
     }
 }
