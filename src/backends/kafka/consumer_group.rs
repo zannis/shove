@@ -1,10 +1,7 @@
 use std::collections::HashMap;
-use std::future::Future;
 use std::ops::RangeInclusive;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use tokio::task::JoinHandle;
@@ -21,41 +18,18 @@ use crate::backends::kafka::topology::KafkaTopologyDeclarer;
 use crate::consumer::RetryStrategy;
 use crate::consumer::{HandlerTimeoutConfig, resolve_handler_timeout};
 use crate::consumer_group::reject_fifo_concurrency;
-use crate::consumer_supervisor::{AbortOnDrop, ShutdownTally};
+use crate::consumer_supervisor::{AbortOnDrop, ShutdownTally, join_shards};
 use crate::error::{Result, ShoveError};
 use crate::handler::MessageHandler;
 use crate::metrics;
 #[cfg(feature = "kafka-schema-registry")]
 use crate::schema_registry::{SchemaEnforcement, SchemaRegistry, validate_message_index};
-use crate::supervision::RespawnSupervisor;
+use crate::supervision::{GroupMembers, RespawnSupervisor, ensure_min, prune_finished};
 use crate::topic::{SequencedTopic, Topic};
 use crate::{DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MAX_PENDING_PER_KEY};
 
 /// Type-erased factory that spawns a single consumer task.
 pub(crate) type Spawner = Arc<dyn Fn(ConsumerOptions) -> JoinHandle<()> + Send + Sync>;
-
-/// Returns `true` if the handle is finished, harvesting its result first: a
-/// panic (non-cancelled `JoinError`) is counted into `panic_count` so it
-/// still reaches the shutdown tally even though the pruned handle will never
-/// be awaited by the final drain. Polling a finished `JoinHandle` with a
-/// no-op waker completes immediately — this never blocks.
-fn harvest_if_finished(
-    handle: &mut JoinHandle<()>,
-    panic_count: &AtomicUsize,
-    queue: &str,
-) -> bool {
-    if !handle.is_finished() {
-        return false;
-    }
-    let mut cx = Context::from_waker(Waker::noop());
-    if let Poll::Ready(Err(e)) = Pin::new(handle).poll(&mut cx)
-        && !e.is_cancelled()
-    {
-        tracing::error!(error = %e, group = %queue, "finished consumer task had panicked");
-        count_one(panic_count);
-    }
-    true
-}
 
 /// Counts one more occurrence, saturating at the top.
 fn count_one(counter: &AtomicUsize) {
@@ -95,25 +69,19 @@ pub enum KafkaAutoOffsetReset {
     /// of a first record and exits with [`ShoveError::KafkaOffsetReset`]. A
     /// reconnect would rejoin the same group under the same policy and
     /// meet the same answer, so the member does not retry. The group's spawner
-    /// logs that error, adds one to the group's error count and returns, and
-    /// the group run keeps waiting for its shutdown signal. The count reaches
-    /// the caller as [`SupervisorOutcome::errors`] when the run ends.
+    /// logs that error and adds one to the group's error count, and the group
+    /// run, with or without autoscaling, respawns the member; every
+    /// replacement meets the same answer. The count reaches the caller as
+    /// [`SupervisorOutcome::errors`] when the run ends.
     ///
-    /// Without autoscaling nothing replaces the member: the group stays below
-    /// `min_consumers` for the life of the process, with one counted error per
-    /// member that started. With autoscaling enabled, the autoscaler tick tops
-    /// the group back up through the respawn supervisor, and every replacement
-    /// meets the same answer. The supervisor tops the group up in full on each
-    /// of its first five rounds, at least 2, 4, 8 and 16 seconds apart. The
-    /// fifth round opens the circuit and rests for 300 seconds; after that,
-    /// each round spawns one probe member per 300-second cooldown. The circuit
-    /// never becomes terminal, so a group under `None` with autoscaling on
-    /// keeps probing until an operator intervenes. Lag-driven scale-up is a
-    /// second path outside that circuit: a group with no committed offset
-    /// reports its retained backlog as lag, so while records remain on the
-    /// topic the autoscaler can add members through `scale_up`. The 300-second
-    /// cooldown therefore bounds the respawn probes, not every member the
-    /// group creates.
+    /// The run tops the group up in full on each of its first five respawn
+    /// rounds, at least 2, 4, 8 and 16 seconds apart. Once the fifth round's
+    /// members have died too, the respawn breaker opens: the run drains every
+    /// group and returns with an error, so the process exits rather than run
+    /// with no members. Lag-driven scale-up is a second path outside that
+    /// count: a group with no committed offset reports its retained backlog as
+    /// lag, so while records remain on the topic the autoscaler can add
+    /// members through `scale_up`.
     ///
     /// Commit a starting position first, with `reset_consumer_group_offsets`,
     /// or pick another policy.
@@ -758,7 +726,7 @@ pub struct KafkaConsumerGroup {
     /// cancelled; retained here so the final drain awaits/aborts and tallies
     /// them instead of detaching the task.
     pub(crate) retiring: Vec<JoinHandle<()>>,
-    /// Backoff + circuit-breaker state driving [`Self::ensure_min`].
+    /// Backoff and breaker state for putting back members that ended.
     pub(crate) respawn: RespawnSupervisor,
 }
 
@@ -872,6 +840,7 @@ impl KafkaConsumerGroup {
             let pc = pc_for_spawner.clone();
             let ctx = ctx.clone();
             tokio::spawn(async move {
+                let shutdown = options.shutdown.clone();
                 // `spawn_fifo_shards` is sync for Kafka — no `.await` needed.
                 let handles = match consumer.spawn_fifo_shards::<T, H>(handler, ctx, options) {
                     Ok(h) => h,
@@ -881,25 +850,19 @@ impl KafkaConsumerGroup {
                         return;
                     }
                 };
-                // A dropped `JoinHandle` detaches its task; abort the shards with this wrapper.
-                let _shards: Vec<AbortOnDrop> = handles
-                    .iter()
-                    .map(|handle| AbortOnDrop(handle.abort_handle()))
-                    .collect();
-                for handle in handles {
-                    match handle.await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => {
-                            count_one(&ec);
-                            tracing::error!("sequenced shard exited with error: {e}");
-                        }
-                        Err(e) if e.is_cancelled() => {}
-                        Err(e) => {
-                            count_one(&pc);
-                            tracing::error!("sequenced shard panicked: {e}");
-                        }
+                join_shards(handles, &shutdown, |res| match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        count_one(&ec);
+                        tracing::error!("sequenced shard exited with error: {e}");
                     }
-                }
+                    Err(e) if e.is_cancelled() => {}
+                    Err(e) => {
+                        count_one(&pc);
+                        tracing::error!("sequenced shard panicked: {e}");
+                    }
+                })
+                .await;
             })
         });
 
@@ -946,12 +909,12 @@ impl KafkaConsumerGroup {
     /// keep working. Panics of pruned handles are harvested into
     /// `panic_count` so the shutdown tally stays accurate.
     fn prune_finished(&mut self) {
-        let panic_count = &self.panic_count;
-        let queue = &self.queue;
-        self.consumers
-            .retain_mut(|(_, _, handle)| !harvest_if_finished(handle, panic_count, queue));
-        self.retiring
-            .retain_mut(|handle| !harvest_if_finished(handle, panic_count, queue));
+        prune_finished(
+            &mut self.consumers,
+            &mut self.retiring,
+            &self.panic_count,
+            &self.queue,
+        );
     }
 
     /// Spawn one additional consumer. Returns false at max capacity.
@@ -1008,37 +971,6 @@ impl KafkaConsumerGroup {
             .iter()
             .filter(|(_, _, handle)| !handle.is_finished())
             .count()
-    }
-
-    /// Top the group back up to `min_consumers`, respecting the respawn
-    /// backoff and circuit-breaker. Driven by the autoscaler tick; returns how
-    /// many members were spawned.
-    pub(crate) fn ensure_min(&mut self) -> usize {
-        // Never respawn into a group that is shutting down: the autoscaler can
-        // still tick between cancellation and the final drain, and a member
-        // spawned there would be born cancelled.
-        if self.group_token.is_cancelled() {
-            return 0;
-        }
-        self.prune_finished();
-        let live = self.active_consumers();
-        let min = self.config.min_consumers as usize;
-        let Some(round) = self.respawn.plan(live, min, &self.queue) else {
-            return 0;
-        };
-        for _ in 0..round.count {
-            self.spawn_one();
-        }
-        self.respawn.commit(live, round);
-        info!(
-            group = %self.queue,
-            spawned = round.count,
-            live_before = live,
-            min,
-            probe = round.probe,
-            "respawned consumers to restore min capacity"
-        );
-        round.count
     }
 
     #[cfg(test)]
@@ -1237,6 +1169,17 @@ pub struct KafkaConsumerGroupRegistry {
 }
 
 impl KafkaConsumerGroupRegistry {
+    /// One supervision tick over every group; `false` once a group's
+    /// respawn breaker has opened.
+    pub(crate) fn respawn_dead_members(&mut self) -> bool {
+        // Every group is tended, even after one has given up.
+        let mut kept = true;
+        for group in self.groups.values_mut() {
+            kept &= ensure_min(group);
+        }
+        kept
+    }
+
     pub fn new(client: KafkaClient) -> Self {
         Self {
             groups: HashMap::new(),
@@ -1501,13 +1444,41 @@ impl KafkaConsumerGroupRegistry {
 // Unit tests
 // ---------------------------------------------------------------------------
 
+impl GroupMembers for KafkaConsumerGroup {
+    fn queue(&self) -> &str {
+        &self.queue
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.group_token.is_cancelled()
+    }
+
+    fn min_members(&self) -> usize {
+        usize::from(self.config.min_consumers)
+    }
+
+    fn prune_finished(&mut self) {
+        KafkaConsumerGroup::prune_finished(self);
+    }
+
+    fn live_members(&self) -> usize {
+        self.consumers.len()
+    }
+
+    fn respawn(&mut self) -> &mut RespawnSupervisor {
+        &mut self.respawn
+    }
+
+    fn spawn_member(&mut self) {
+        self.spawn_one();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::consumer::DEFAULT_HANDLER_TIMEOUT;
-    use crate::supervision::{
-        RESPAWN_BACKOFF_MAX, RESPAWN_CIRCUIT_COOLDOWN, RESPAWN_CIRCUIT_LIMIT,
-    };
+    use crate::supervision::{RESPAWN_BACKOFF_MAX, RESPAWN_CIRCUIT_LIMIT, ensure_min};
 
     fn test_group(config: KafkaConsumerGroupConfig) -> KafkaConsumerGroup {
         let spawner: Spawner = Arc::new(|options: ConsumerOptions| {
@@ -1892,16 +1863,6 @@ mod tests {
         wait_handle_finished(&group.consumers[0].2).await;
         wait_handle_finished(&group.retiring[0]).await;
         group
-    }
-
-    #[tokio::test]
-    async fn a_harvested_panic_leaves_a_full_counter_full() {
-        let counter = AtomicUsize::new(usize::MAX);
-        let mut handle: JoinHandle<()> = tokio::spawn(async { panic!("consumer blew up") });
-        wait_handle_finished(&handle).await;
-
-        assert!(harvest_if_finished(&mut handle, &counter, "test-queue"));
-        assert_eq!(counter.load(Ordering::Relaxed), usize::MAX);
     }
 
     #[tokio::test]
@@ -2399,7 +2360,7 @@ mod tests {
         settle().await;
         assert_eq!(group.active_consumers(), 0, "both members must have died");
 
-        assert_eq!(group.ensure_min(), 2, "must respawn the full shortfall");
+        assert!(ensure_min(&mut group), "a first round respawns");
         assert_eq!(group.active_consumers(), 2);
         group.shutdown().await;
     }
@@ -2412,8 +2373,9 @@ mod tests {
         settle().await;
         group.group_token.cancel();
 
+        assert!(ensure_min(&mut group));
         assert_eq!(
-            group.ensure_min(),
+            group.active_consumers(),
             0,
             "a cancelled group must not respawn members into the drain"
         );
@@ -2423,35 +2385,27 @@ mod tests {
     async fn ensure_min_is_a_noop_for_a_healthy_group() {
         let mut group = test_group(KafkaConsumerGroupConfig::new(2..=4));
         group.start();
-        assert_eq!(group.ensure_min(), 0, "a group at min must not respawn");
+        assert!(ensure_min(&mut group), "a group at min must not respawn");
         assert_eq!(group.active_consumers(), 2);
         group.shutdown().await;
     }
 
     #[tokio::test(start_paused = true)]
-    async fn ensure_min_circuit_breaks_then_probes_and_recovers() {
+    async fn ensure_min_gives_up_once_the_breaker_opens() {
         let mut group =
             test_group_with_spawner(KafkaConsumerGroupConfig::new(3..=4), always_dies_spawner());
         group.start();
         settle().await;
 
         for _ in 0..RESPAWN_CIRCUIT_LIMIT {
-            group.ensure_min();
+            assert!(ensure_min(&mut group), "a round under the limit respawns");
             settle().await;
             tokio::time::advance(RESPAWN_BACKOFF_MAX).await;
         }
 
-        assert_eq!(
-            group.ensure_min(),
-            0,
-            "an open circuit must not spawn before its cooldown"
-        );
-
-        tokio::time::advance(RESPAWN_CIRCUIT_COOLDOWN).await;
-        assert_eq!(
-            group.ensure_min(),
-            1,
-            "an open circuit must half-open with a single probe"
+        assert!(
+            !ensure_min(&mut group),
+            "after the limit of failed rounds the breaker opens and the run gives up"
         );
         group.shutdown().await;
     }

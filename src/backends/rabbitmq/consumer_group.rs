@@ -14,9 +14,10 @@ use crate::backend::ConsumerOptionsInner as ConsumerOptions;
 use crate::backends::rabbitmq::client::RabbitMqClient;
 use crate::backends::rabbitmq::consumer::RabbitMqConsumer;
 use crate::consumer::{HandlerTimeoutConfig, resolve_handler_timeout};
-use crate::consumer_supervisor::{AbortOnDrop, ShutdownTally};
+use crate::consumer_supervisor::{AbortOnDrop, ShutdownTally, join_shards};
 use crate::error::{Result, ShoveError};
 use crate::handler::MessageHandler;
+use crate::supervision::{GroupMembers, RespawnSupervisor, prune_finished};
 use crate::topic::{SequencedTopic, Topic};
 use crate::{DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MAX_PENDING_PER_KEY};
 
@@ -222,6 +223,8 @@ pub struct RabbitMqConsumerGroup {
     /// cancelled; retained here so the final drain awaits/aborts and tallies
     /// them instead of detaching the task.
     pub(crate) retiring: Vec<JoinHandle<()>>,
+    /// Backoff and breaker state for putting back members that ended.
+    pub(crate) respawn: RespawnSupervisor,
 }
 
 impl RabbitMqConsumerGroup {
@@ -313,6 +316,7 @@ impl RabbitMqConsumerGroup {
             panic_count: Arc::new(AtomicUsize::new(0)),
             pool,
             retiring: Vec::new(),
+            respawn: RespawnSupervisor::default(),
         })
     }
 
@@ -363,6 +367,7 @@ impl RabbitMqConsumerGroup {
             let pc = pc_for_spawner.clone();
             let ctx = ctx.clone();
             tokio::spawn(async move {
+                let shutdown = options.shutdown.clone();
                 let handles = match consumer
                     .and_then(|consumer| consumer.spawn_fifo_shards::<T, H>(handler, ctx, options))
                 {
@@ -373,20 +378,19 @@ impl RabbitMqConsumerGroup {
                         return;
                     }
                 };
-                for handle in handles {
-                    match handle.await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => {
-                            ec.fetch_add(1, Ordering::Relaxed);
-                            tracing::error!("sequenced shard exited with error: {e}");
-                        }
-                        Err(e) if e.is_cancelled() => {}
-                        Err(e) => {
-                            pc.fetch_add(1, Ordering::Relaxed);
-                            tracing::error!("sequenced shard panicked: {e}");
-                        }
+                join_shards(handles, &shutdown, |res| match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        ec.fetch_add(1, Ordering::Relaxed);
+                        tracing::error!("sequenced shard exited with error: {e}");
                     }
-                }
+                    Err(e) if e.is_cancelled() => {}
+                    Err(e) => {
+                        pc.fetch_add(1, Ordering::Relaxed);
+                        tracing::error!("sequenced shard panicked: {e}");
+                    }
+                })
+                .await;
             })
         });
 
@@ -402,6 +406,7 @@ impl RabbitMqConsumerGroup {
             panic_count,
             pool,
             retiring: Vec::new(),
+            respawn: RespawnSupervisor::default(),
         })
     }
 
@@ -634,6 +639,41 @@ impl RabbitMqConsumerGroup {
     }
 }
 
+impl GroupMembers for RabbitMqConsumerGroup {
+    fn queue(&self) -> &str {
+        &self.queue
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.group_token.is_cancelled()
+    }
+
+    fn min_members(&self) -> usize {
+        usize::from(self.config.min_consumers)
+    }
+
+    fn prune_finished(&mut self) {
+        prune_finished(
+            &mut self.consumers,
+            &mut self.retiring,
+            &self.panic_count,
+            &self.queue,
+        );
+    }
+
+    fn live_members(&self) -> usize {
+        self.consumers.len()
+    }
+
+    fn respawn(&mut self) -> &mut RespawnSupervisor {
+        &mut self.respawn
+    }
+
+    fn spawn_member(&mut self) {
+        self.spawn_one();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -693,6 +733,7 @@ mod tests {
             panic_count: Arc::new(AtomicUsize::new(0)),
             pool: Arc::new(Vec::new()),
             retiring: Vec::new(),
+            respawn: RespawnSupervisor::default(),
         }
     }
 

@@ -141,9 +141,6 @@ impl<S: NatsQueueStatsProvider> AutoscalerBackend for NatsAutoscalerBackend<S> {
                 .groups_mut()
                 .get_mut(group)
                 .ok_or_else(|| ShoveError::Topology(format!("group not found: {group}")))?;
-            // Supervision piggybacks the poll cadence: respawn dead members
-            // before reading counts so the metrics reflect the topped-up group.
-            g.ensure_min();
             (
                 g.queue().to_owned(),
                 g.config().concurrent_processing(),

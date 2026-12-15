@@ -395,6 +395,7 @@ mod tests {
         use crate::backends::redis::consumer_group::{
             RedisConsumerGroup, RedisConsumerGroupConfig, RedisConsumerGroupRegistry, Spawner,
         };
+        use crate::supervision::RespawnSupervisor;
         use std::collections::HashMap;
         use std::sync::Arc;
         use std::sync::atomic::AtomicUsize;
@@ -434,6 +435,7 @@ mod tests {
                 error_count: Arc::new(AtomicUsize::new(0)),
                 panic_count: Arc::new(AtomicUsize::new(0)),
                 retiring: Vec::new(),
+                respawn: RespawnSupervisor::default(),
             };
             if started {
                 g.start();

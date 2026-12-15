@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 use crate::autoscaler::AutoscalerConfig;
 use crate::backend::RegistryImpl;
 use crate::backend::capability::HasCoordinatedGroups;
+use crate::backend::registry::supervise;
 use crate::broadcast::reject_broadcast;
 use crate::consumer_supervisor::SupervisorOutcome;
 use crate::error::{Result, ShoveError};
@@ -277,15 +278,14 @@ impl<B: HasCoordinatedGroups, Ctx: Clone + Send + Sync + 'static> ConsumerGroup<
         let handle =
             B::spawn_autoscaler(&self.client, registry.clone(), config, auto_token.clone());
 
-        // Wait for the external signal or an externally-triggered cancel.
+        // Supervise until the external signal, an externally-triggered cancel,
+        // or a group that cannot keep its members up.
         let mut signal_task = tokio::spawn(signal);
-        tokio::select! {
-            _ = consumer_token.cancelled() => {
-                signal_task.abort();
-                let _ = signal_task.await;
-            }
-            res = &mut signal_task => { let _ = res; }
-        }
+        let ended = supervise(&mut signal_task, &consumer_token, || {
+            let registry = Arc::clone(&registry);
+            async move { registry.lock().await.respawn_dead_members() }
+        })
+        .await;
 
         // Stop the autoscaler first; bounded-join so a stuck metrics poll can't
         // consume the drain budget. Count a panic observed before the deadline.
@@ -322,7 +322,7 @@ impl<B: HasCoordinatedGroups, Ctx: Clone + Send + Sync + 'static> ConsumerGroup<
             };
         };
 
-        let mut outcome = inner.drain_until_timeout(drain_timeout).await;
+        let mut outcome = ended.into_outcome(inner.drain_until_timeout(drain_timeout).await);
         outcome.panics = outcome.panics.saturating_add(autoscaler_panics);
         outcome
     }

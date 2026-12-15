@@ -11167,7 +11167,7 @@ impl KafkaConsumer {
     ///
     /// Spawns a single FIFO task (Kafka uses partition ordering rather than
     /// routing shards). Races `signal` against the task exiting on its own.
-    /// When `signal` resolves, cancels `options.shutdown` and waits up to
+    /// When either happens, cancels `options.shutdown` and waits up to
     /// `drain_timeout` for the task to finish; a surviving task is aborted
     /// and reflected in `timed_out`.
     pub async fn run_fifo_until_timeout<T, H, S>(

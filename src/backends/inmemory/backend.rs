@@ -26,7 +26,6 @@ use crate::error::Result;
 use crate::handler::{BatchMessageHandler, MessageHandler};
 use crate::markers::InMemory;
 use crate::topic::{NotSequenced, SequencedTopic, Topic};
-use std::future::Future;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -351,29 +350,8 @@ impl RegistryImpl for InMemoryConsumerGroupRegistry {
         }
     }
 
-    async fn run_until_timeout<S>(mut self, signal: S, drain_timeout: Duration) -> SupervisorOutcome
-    where
-        S: Future<Output = ()> + Send + 'static,
-    {
-        // Start every registered group, then wait for either the caller's
-        // shutdown signal or the broker's own shutdown token. Once either
-        // fires, ask each group to drain; fall back to an abort after the
-        // timeout.
-        RegistryImpl::start_all(&mut self);
-
-        let broker_token = self.broker_shutdown_token();
-        let signal_handle = tokio::spawn(signal);
-        tokio::select! {
-            _ = broker_token.cancelled() => {}
-            res = signal_handle => {
-                // Spawned signal completed (or its task panicked — propagate
-                // cancellation either way so groups shut down deterministically).
-                let _ = res;
-                broker_token.cancel();
-            }
-        }
-
-        self.drain_until_timeout(drain_timeout).await
+    fn respawn_dead_members(&mut self) -> bool {
+        Self::respawn_dead_members(self)
     }
 }
 

@@ -2124,10 +2124,10 @@ impl RabbitMqConsumer {
     /// Drain a FIFO consumer with a timeout, mirroring
     /// [`ConsumerSupervisor::run_until_timeout`] for sequenced topics.
     ///
-    /// Spawns one task per `routing_shards` (same as [`Self::run_fifo`]). Races
-    /// `signal` against shards exiting on their own. When `signal` resolves,
-    /// cancels `options.shutdown` and waits up to `drain_timeout` for shards
-    /// to finish; surviving shards are aborted and counted as panics.
+    /// Spawns one task per `routing_shards` (same as [`Self::run_fifo`]). When
+    /// `signal` resolves or any shard ends on its own, cancels
+    /// `options.shutdown` and waits up to `drain_timeout` for the shards to
+    /// finish; surviving shards are aborted and the outcome is `timed_out`.
     pub async fn run_fifo_until_timeout<T, H, S>(
         &self,
         handler: H,

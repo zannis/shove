@@ -174,8 +174,9 @@ impl RedisConsumer {
         <Self as ConsumerImpl>::run_fifo::<T, H>(self, handler, ctx, options.into_inner()).await
     }
 
-    /// Drive `run_fifo` until `signal` fires, then drain shard tasks with
-    /// `drain_timeout`. Aborted shards are counted in the returned outcome.
+    /// Drive `run_fifo` until `signal` fires or any shard ends on its own,
+    /// then drain the shard tasks with `drain_timeout`. Aborted shards are
+    /// counted in the returned outcome.
     pub async fn run_fifo_until_timeout<T, H, S>(
         &self,
         handler: H,

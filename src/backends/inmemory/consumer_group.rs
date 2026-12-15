@@ -13,10 +13,11 @@ use crate::consumer::{
     DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MAX_PENDING_PER_KEY, HandlerTimeoutConfig,
     resolve_handler_timeout,
 };
-use crate::consumer_supervisor::{AbortOnDrop, ShutdownTally};
+use crate::consumer_supervisor::{AbortOnDrop, ShutdownTally, join_shards};
 use crate::error::{Result, ShoveError};
 use crate::handler::MessageHandler;
 use crate::metrics;
+use crate::supervision::{GroupMembers, RespawnSupervisor, ensure_min, prune_finished};
 use crate::topic::{SequencedTopic, Topic};
 
 use super::client::InMemoryBroker;
@@ -173,6 +174,8 @@ pub struct InMemoryConsumerGroup {
     /// cancelled; retained here so the final drain awaits/aborts and tallies
     /// them instead of detaching the task.
     pub(crate) retiring: Vec<JoinHandle<()>>,
+    /// Backoff and breaker state for putting back members that ended.
+    pub(crate) respawn: RespawnSupervisor,
 }
 
 impl InMemoryConsumerGroup {
@@ -212,6 +215,7 @@ impl InMemoryConsumerGroup {
             error_count,
             panic_count: Arc::new(AtomicUsize::new(0)),
             retiring: Vec::new(),
+            respawn: RespawnSupervisor::default(),
         }
     }
 
@@ -248,6 +252,7 @@ impl InMemoryConsumerGroup {
             let pc = pc_for_spawner.clone();
             let ctx = ctx.clone();
             tokio::spawn(async move {
+                let shutdown = options.shutdown.clone();
                 let handles = match consumer.spawn_fifo_shards_inner::<T, H>(handler, ctx, options)
                 {
                     Ok(h) => h,
@@ -257,20 +262,19 @@ impl InMemoryConsumerGroup {
                         return;
                     }
                 };
-                for handle in handles {
-                    match handle.await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => {
-                            ec.fetch_add(1, Ordering::Relaxed);
-                            tracing::error!("sequenced shard exited with error: {e}");
-                        }
-                        Err(e) if e.is_cancelled() => {}
-                        Err(e) => {
-                            pc.fetch_add(1, Ordering::Relaxed);
-                            tracing::error!("sequenced shard panicked: {e}");
-                        }
+                join_shards(handles, &shutdown, |res| match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        ec.fetch_add(1, Ordering::Relaxed);
+                        tracing::error!("sequenced shard exited with error: {e}");
                     }
-                }
+                    Err(e) if e.is_cancelled() => {}
+                    Err(e) => {
+                        pc.fetch_add(1, Ordering::Relaxed);
+                        tracing::error!("sequenced shard panicked: {e}");
+                    }
+                })
+                .await;
             })
         });
 
@@ -283,6 +287,7 @@ impl InMemoryConsumerGroup {
             error_count,
             panic_count,
             retiring: Vec::new(),
+            respawn: RespawnSupervisor::default(),
         }
     }
 
@@ -499,6 +504,17 @@ pub struct InMemoryConsumerGroupRegistry {
 }
 
 impl InMemoryConsumerGroupRegistry {
+    /// One supervision tick over every group; `false` once a group's
+    /// respawn breaker has opened.
+    pub(crate) fn respawn_dead_members(&mut self) -> bool {
+        // Every group is tended, even after one has given up.
+        let mut kept = true;
+        for group in self.groups.values_mut() {
+            kept &= ensure_min(group);
+        }
+        kept
+    }
+
     pub fn new(broker: InMemoryBroker) -> Self {
         Self {
             groups: HashMap::new(),
@@ -696,10 +712,51 @@ impl InMemoryConsumerGroupRegistry {
 // Tests
 // ---------------------------------------------------------------------------
 
+impl GroupMembers for InMemoryConsumerGroup {
+    fn queue(&self) -> &str {
+        &self.queue
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.group_token.is_cancelled()
+    }
+
+    fn min_members(&self) -> usize {
+        usize::from(self.config.min_consumers)
+    }
+
+    fn prune_finished(&mut self) {
+        prune_finished(
+            &mut self.consumers,
+            &mut self.retiring,
+            &self.panic_count,
+            &self.queue,
+        );
+    }
+
+    fn live_members(&self) -> usize {
+        self.consumers.len()
+    }
+
+    fn respawn(&mut self) -> &mut RespawnSupervisor {
+        &mut self.respawn
+    }
+
+    fn spawn_member(&mut self) {
+        self.spawn_one();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::autoscaler::AutoscalerConfig;
+    use crate::backend::RegistryImpl;
     use crate::consumer::DEFAULT_HANDLER_TIMEOUT;
+    use crate::consumer_group::ConsumerGroup;
+    use crate::consumer_supervisor::SupervisorOutcome;
+    use crate::markers::InMemory;
+    use crate::supervision::{RESPAWN_CIRCUIT_LIMIT, ensure_min};
 
     #[test]
     fn inherit_config_uses_library_default_with_no_registry_default() {
@@ -759,6 +816,7 @@ mod tests {
             error_count: Arc::new(AtomicUsize::new(0)),
             panic_count: Arc::new(AtomicUsize::new(0)),
             retiring: Vec::new(),
+            respawn: RespawnSupervisor::default(),
         }
     }
 
@@ -831,6 +889,7 @@ mod tests {
             error_count: Arc::new(AtomicUsize::new(0)),
             panic_count: Arc::new(AtomicUsize::new(0)),
             retiring: Vec::new(),
+            respawn: RespawnSupervisor::default(),
         }
     }
 
@@ -981,5 +1040,219 @@ mod tests {
             aborted.load(Ordering::Acquire),
             "AbortSentinel must have been dropped: the in-flight handle was detached, not aborted"
         );
+    }
+
+    // --- respawn supervision through the group run ---
+
+    /// A spawner counting its calls: the first `deaths` members fail at once,
+    /// the way the real spawner reports a consumer that returned `Err`, and
+    /// later ones run until their shutdown.
+    fn dying_spawner(
+        errors: &Arc<AtomicUsize>,
+        deaths: usize,
+        spawned: &Arc<AtomicUsize>,
+    ) -> Spawner {
+        let (errors, spawned) = (Arc::clone(errors), Arc::clone(spawned));
+        Arc::new(move |options: ConsumerOptionsInner| {
+            let call = spawned.fetch_add(1, Ordering::SeqCst);
+            let errors = Arc::clone(&errors);
+            tokio::spawn(async move {
+                if call < deaths {
+                    errors.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    options.shutdown.cancelled().await;
+                }
+            })
+        })
+    }
+
+    fn dying_group(deaths: usize, spawned: &Arc<AtomicUsize>) -> InMemoryConsumerGroup {
+        let mut group = test_group(InMemoryConsumerGroupConfig::new(1..=1));
+        group.queue = "dying".into();
+        group.spawner = dying_spawner(&group.error_count, deaths, spawned);
+        group
+    }
+
+    /// Virtual time: five backoff rounds take about a minute.
+    const GIVES_UP_WITHIN: Duration = Duration::from_secs(600);
+
+    fn registry_of(groups: Vec<InMemoryConsumerGroup>) -> InMemoryConsumerGroupRegistry {
+        let mut registry = InMemoryConsumerGroupRegistry::from_groups(HashMap::new());
+        for group in groups {
+            registry.groups.insert(group.queue.clone(), group);
+        }
+        registry
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_until_timeout_respawns_a_member_that_died() {
+        let spawned = Arc::new(AtomicUsize::new(0));
+        let registry = registry_of(vec![dying_group(1, &spawned)]);
+        let ran_for = Duration::from_secs(30);
+        let started = tokio::time::Instant::now();
+
+        let outcome = RegistryImpl::run_until_timeout(
+            registry,
+            tokio::time::sleep(ran_for),
+            Duration::from_secs(5),
+        )
+        .await;
+
+        assert!(
+            started.elapsed() >= ran_for,
+            "the run lasts until its signal"
+        );
+        assert_eq!(
+            spawned.load(Ordering::SeqCst),
+            2,
+            "the dead member was put back once"
+        );
+        assert_eq!(
+            outcome,
+            SupervisorOutcome {
+                errors: 1,
+                panics: 0,
+                timed_out: false,
+            },
+            "the death is still counted"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn autoscaled_run_until_timeout_respawns_a_member_that_died() {
+        let spawned = Arc::new(AtomicUsize::new(0));
+        let registry = registry_of(vec![dying_group(1, &spawned)]);
+        let group = ConsumerGroup::<InMemory>::new(registry, InMemoryBroker::new())
+            .enable_autoscaling(AutoscalerConfig::default());
+        let ran_for = Duration::from_secs(30);
+        let started = tokio::time::Instant::now();
+
+        let outcome = group
+            .run_until_timeout(tokio::time::sleep(ran_for), Duration::from_secs(5))
+            .await;
+
+        assert!(
+            started.elapsed() >= ran_for,
+            "the run lasts until its signal"
+        );
+        assert_eq!(
+            spawned.load(Ordering::SeqCst),
+            2,
+            "the dead member was put back once"
+        );
+        assert_eq!(outcome.errors, 1, "{outcome:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_until_timeout_gives_up_once_respawning_keeps_failing() {
+        let spawned = Arc::new(AtomicUsize::new(0));
+        let drained = Arc::new(AtomicBool::new(false));
+        let mut healthy = test_group(InMemoryConsumerGroupConfig::new(1..=1));
+        healthy.spawner = {
+            let drained = Arc::clone(&drained);
+            Arc::new(move |options: ConsumerOptionsInner| {
+                let drained = Arc::clone(&drained);
+                tokio::spawn(async move {
+                    options.shutdown.cancelled().await;
+                    drained.store(true, Ordering::SeqCst);
+                })
+            })
+        };
+        let registry = registry_of(vec![dying_group(usize::MAX, &spawned), healthy]);
+
+        let outcome = tokio::time::timeout(
+            GIVES_UP_WITHIN,
+            RegistryImpl::run_until_timeout(
+                registry,
+                std::future::pending::<()>(),
+                Duration::from_secs(5),
+            ),
+        )
+        .await
+        .expect("the run gives up without a signal");
+
+        assert!(outcome.errors > 0, "giving up is an error: {outcome:?}");
+        assert!(!outcome.timed_out, "{outcome:?}");
+        assert_eq!(
+            spawned.load(Ordering::SeqCst),
+            1 + RESPAWN_CIRCUIT_LIMIT as usize,
+            "the first member plus one per respawn round before the breaker opened"
+        );
+        assert!(drained.load(Ordering::SeqCst), "the healthy group drained");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn autoscaled_run_until_timeout_gives_up_once_respawning_keeps_failing() {
+        let spawned = Arc::new(AtomicUsize::new(0));
+        let registry = registry_of(vec![dying_group(usize::MAX, &spawned)]);
+        let group = ConsumerGroup::<InMemory>::new(registry, InMemoryBroker::new())
+            .enable_autoscaling(AutoscalerConfig::default());
+
+        let outcome = tokio::time::timeout(
+            GIVES_UP_WITHIN,
+            group.run_until_timeout(std::future::pending::<()>(), Duration::from_secs(5)),
+        )
+        .await
+        .expect("the run gives up without a signal");
+
+        assert!(outcome.errors > 0, "giving up is an error: {outcome:?}");
+    }
+
+    #[tokio::test]
+    async fn run_until_timeout_drains_when_the_signal_panics() {
+        let spawned = Arc::new(AtomicUsize::new(0));
+        let registry = registry_of(vec![dying_group(0, &spawned)]);
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            RegistryImpl::run_until_timeout(
+                registry,
+                async { panic!("the signal panics on purpose") },
+                Duration::from_secs(5),
+            ),
+        )
+        .await
+        .expect("a panicking signal still ends the run");
+
+        assert!(outcome.is_clean(), "unexpected outcome: {outcome:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_signalled_shutdown_respawns_nothing() {
+        let spawned = Arc::new(AtomicUsize::new(0));
+        let registry = registry_of(vec![dying_group(0, &spawned)]);
+
+        let outcome = RegistryImpl::run_until_timeout(
+            registry,
+            tokio::time::sleep(Duration::from_secs(10)),
+            Duration::from_secs(5),
+        )
+        .await;
+
+        assert!(outcome.is_clean(), "unexpected outcome: {outcome:?}");
+        assert_eq!(
+            spawned.load(Ordering::SeqCst),
+            1,
+            "only the first member ran"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_scaled_down_member_is_not_respawned() {
+        let spawned = Arc::new(AtomicUsize::new(0));
+        let mut group = test_group(InMemoryConsumerGroupConfig::new(1..=2));
+        group.spawner = dying_spawner(&group.error_count, 0, &spawned);
+        group.start();
+        assert!(group.scale_up());
+        assert!(group.scale_down());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert!(ensure_min(&mut group));
+        assert_eq!(
+            spawned.load(Ordering::SeqCst),
+            2,
+            "the retired member stays retired"
+        );
+        group.shutdown().await;
     }
 }

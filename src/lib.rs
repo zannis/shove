@@ -219,7 +219,13 @@ pub(crate) mod retry;
     feature = "aws-sns-sqs"
 ))]
 pub(crate) mod routing;
-#[cfg(any(feature = "nats", feature = "kafka"))]
+#[cfg(any(
+    feature = "inmemory",
+    feature = "rabbitmq",
+    feature = "redis-streams",
+    feature = "nats",
+    feature = "kafka"
+))]
 pub(crate) mod supervision;
 
 pub use audit::{AuditHandler, AuditRecord, Audited};

@@ -15,15 +15,16 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::backend::ConsumerOptionsInner;
+use crate::backend::{ConsumerOptionsInner, RegistryImpl};
 use crate::consumer::{
     DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MAX_PENDING_PER_KEY, HandlerTimeoutConfig,
     resolve_handler_timeout,
 };
 use crate::consumer_group::reject_fifo_concurrency;
-use crate::consumer_supervisor::{AbortOnDrop, ShutdownTally, SupervisorOutcome};
+use crate::consumer_supervisor::{AbortOnDrop, ShutdownTally, SupervisorOutcome, join_shards};
 use crate::error::{Result, ShoveError};
 use crate::handler::MessageHandler;
+use crate::supervision::{GroupMembers, RespawnSupervisor, ensure_min, prune_finished};
 use crate::topic::{SequencedTopic, Topic};
 
 use crate::backend::consumer::ConsumerImpl;
@@ -244,6 +245,8 @@ pub struct RedisConsumerGroup {
     /// cancelled; retained here so the final drain awaits/aborts and tallies
     /// them instead of detaching the task.
     pub(crate) retiring: Vec<JoinHandle<()>>,
+    /// Backoff and breaker state for putting back members that ended.
+    pub(crate) respawn: RespawnSupervisor,
 }
 
 impl RedisConsumerGroup {
@@ -307,6 +310,7 @@ impl RedisConsumerGroup {
             error_count,
             panic_count: Arc::new(AtomicUsize::new(0)),
             retiring: Vec::new(),
+            respawn: RespawnSupervisor::default(),
         }
     }
 
@@ -345,6 +349,7 @@ impl RedisConsumerGroup {
             let pc = pc_for_spawner.clone();
             options.prefetch_count = prefetch;
             tokio::spawn(async move {
+                let shutdown = options.shutdown.clone();
                 let handles = match <RedisConsumer as ConsumerImpl>::spawn_fifo_shards::<T, H>(
                     &consumer, handler, ctx, options,
                 )
@@ -357,20 +362,19 @@ impl RedisConsumerGroup {
                         return;
                     }
                 };
-                for handle in handles {
-                    match handle.await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => {
-                            ec.fetch_add(1, Ordering::Relaxed);
-                            tracing::error!("sequenced shard exited with error: {e}");
-                        }
-                        Err(e) if e.is_cancelled() => {}
-                        Err(e) => {
-                            pc.fetch_add(1, Ordering::Relaxed);
-                            tracing::error!("sequenced shard panicked: {e}");
-                        }
+                join_shards(handles, &shutdown, |res| match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        ec.fetch_add(1, Ordering::Relaxed);
+                        tracing::error!("sequenced shard exited with error: {e}");
                     }
-                }
+                    Err(e) if e.is_cancelled() => {}
+                    Err(e) => {
+                        pc.fetch_add(1, Ordering::Relaxed);
+                        tracing::error!("sequenced shard panicked: {e}");
+                    }
+                })
+                .await;
             })
         });
 
@@ -383,6 +387,7 @@ impl RedisConsumerGroup {
             error_count,
             panic_count,
             retiring: Vec::new(),
+            respawn: RespawnSupervisor::default(),
         }
     }
 
@@ -607,6 +612,17 @@ pub struct RedisConsumerGroupRegistry {
 }
 
 impl RedisConsumerGroupRegistry {
+    /// One supervision tick over every group; `false` once a group's
+    /// respawn breaker has opened.
+    pub(crate) fn respawn_dead_members(&mut self) -> bool {
+        // Every group is tended, even after one has given up.
+        let mut kept = true;
+        for group in self.groups.values_mut() {
+            kept &= ensure_min(group);
+        }
+        kept
+    }
+
     /// Create a new registry backed by the given Redis client.
     pub fn new(client: RedisClient) -> Self {
         Self {
@@ -810,61 +826,58 @@ impl RedisConsumerGroupRegistry {
         }
     }
 
-    /// Start every registered group, wait for `signal` or the internal
-    /// shutdown token, then drain with `drain_timeout`.
+    /// Start every registered group, wait for `signal`, the internal
+    /// shutdown token or a member ending before shutdown, then drain with
+    /// `drain_timeout`.
     ///
     /// Returns a [`SupervisorOutcome`] summarising errors, panics, and
     /// whether the drain timed out.
-    pub async fn run_until_timeout<S>(
-        mut self,
-        signal: S,
-        drain_timeout: Duration,
-    ) -> SupervisorOutcome
+    pub async fn run_until_timeout<S>(self, signal: S, drain_timeout: Duration) -> SupervisorOutcome
     where
         S: Future<Output = ()> + Send + 'static,
     {
-        self.start_all();
-
-        let shutdown = self.shutdown.clone();
-        let signal_handle = tokio::spawn(signal);
-        tokio::select! {
-            _ = shutdown.cancelled() => {}
-            res = signal_handle => {
-                let _ = res;
-                shutdown.cancel();
-            }
-        }
-
-        // Mirror the supervisor pattern in `ConsumerSupervisor::run_until_timeout`:
-        // accumulate the tally outside the timeout so a drain-timeout
-        // escalation can abort survivors and finish tallying instead of
-        // discarding what was already counted.
-        let mut tally = ShutdownTally::default();
-        match tokio::time::timeout(drain_timeout, self.drain_all_into(&mut tally)).await {
-            Ok(()) => SupervisorOutcome {
-                errors: tally.errors,
-                panics: tally.panics,
-                timed_out: false,
-            },
-            Err(_) => {
-                tracing::warn!(
-                    timeout_ms = drain_timeout.as_millis() as u64,
-                    "drain timeout elapsed; aborting surviving consumer tasks"
-                );
-                self.abort_all_remaining_into(&mut tally).await;
-                SupervisorOutcome {
-                    errors: tally.errors,
-                    panics: tally.panics,
-                    timed_out: true,
-                }
-            }
-        }
+        RegistryImpl::run_until_timeout(self, signal, drain_timeout).await
     }
 }
 
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+impl GroupMembers for RedisConsumerGroup {
+    fn queue(&self) -> &str {
+        &self.queue
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.group_token.is_cancelled()
+    }
+
+    fn min_members(&self) -> usize {
+        usize::from(self.config.min_consumers)
+    }
+
+    fn prune_finished(&mut self) {
+        prune_finished(
+            &mut self.consumers,
+            &mut self.retiring,
+            &self.panic_count,
+            &self.queue,
+        );
+    }
+
+    fn live_members(&self) -> usize {
+        self.consumers.len()
+    }
+
+    fn respawn(&mut self) -> &mut RespawnSupervisor {
+        &mut self.respawn
+    }
+
+    fn spawn_member(&mut self) {
+        self.spawn_one();
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1049,6 +1062,7 @@ mod tests {
                 error_count: Arc::new(AtomicUsize::new(0)),
                 panic_count: Arc::new(AtomicUsize::new(0)),
                 retiring: Vec::new(),
+                respawn: RespawnSupervisor::default(),
             }
         }
 

@@ -28,7 +28,7 @@ std::process::exit(outcome.exit_code());
 
 What happens step by step:
 
-1. `run_until_timeout` starts the group's consumer tasks and blocks until either `signal_future` resolves or the group's internal `CancellationToken` is cancelled. On a `ConsumerSupervisor` it also stops waiting when any registered consumer task ends on its own, such as one that failed for good, and counts that task's error or panic in the outcome.
+1. `run_until_timeout` starts the group's consumer tasks and blocks until either `signal_future` resolves or the group's internal `CancellationToken` is cancelled. A `ConsumerSupervisor` also stops waiting when any registered task ends on its own, such as one that failed for good, and counts that task's error or panic in the outcome. A `ConsumerGroup` instead puts such a member back, with backoff, and stops only when respawning keeps failing: after five failed rounds it drains as below and returns with an error. See [Consumer Groups → member respawn](/guides/groups).
 2. Then the shutdown token is cancelled. Consumers stop accepting new deliveries from the broker.
 3. Already-in-flight handlers are given up to `drain_timeout` to complete naturally.
 4. Any handler still running at the deadline is abandoned — the tokio task is aborted (not gracefully cancelled). The broker will eventually redeliver those messages.
@@ -204,10 +204,10 @@ let outcome: SupervisorOutcome = consumer
 std::process::exit(outcome.exit_code());
 ```
 
-`run_fifo_until_timeout` races `signal` against shards finishing on their own:
+`run_fifo_until_timeout` waits until `signal` fires or any one shard ends on its own, such as a shard that failed for good:
 
-- If shards finish before `signal`: tally errors and panics, return immediately (no drain timeout consumed).
-- If `signal` fires first: cancel `options.shutdown`, wait up to `drain_timeout` for shards to finish, then abort surviving shards. The timeout itself sets `timed_out = true`, which `exit_code()` maps to `3`.
+- Either way it cancels `options.shutdown`, waits up to `drain_timeout` for the remaining shards to finish, then aborts any still running. The timeout itself sets `timed_out = true`, which `exit_code()` maps to `3`.
+- A shard that ended early has its error or panic counted with the others, so one failed shard no longer leaves the rest running unnoticed.
 
 This is the FIFO peer of `ConsumerGroup::run_until_timeout` and shares the same `SupervisorOutcome` type, so a process-level `.max(...)` rollup across groups + FIFO drains is just:
 

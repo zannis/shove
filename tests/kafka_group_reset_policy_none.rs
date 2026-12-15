@@ -4,11 +4,13 @@
 //! `None` is librdkafka's `auto.offset.reset=error`. A group member with no
 //! usable committed offset receives `AutoOffsetReset` instead of a first
 //! record and ends with `ShoveError::KafkaOffsetReset`. That ends the
-//! **member**, not the group: the group's spawner logs the error, adds one to
-//! the group's error count and returns, and the group run keeps waiting for
-//! its shutdown signal. Without autoscaling nothing respawns the member, so
-//! the group runs below its minimum until it is shut down, and the count comes
-//! back in `SupervisorOutcome::errors`.
+//! **member**, not the group: the group's spawner logs the error and adds one
+//! to the group's error count, and the group run, with or without
+//! autoscaling, respawns the member with backoff while it keeps waiting for
+//! its shutdown signal. Each replacement meets the same answer; the count
+//! comes back in `SupervisorOutcome::errors`, and once the respawn breaker
+//! opens the run gives up on its own, which the paused-time tests in
+//! `supervision.rs` and the InMemory and NATS group tests cover.
 //!
 //! The direct-consumer path, where `KafkaConsumer::run` returns the error to
 //! its caller, is covered in `kafka_offset_reset_integration.rs`; the respawn
@@ -58,12 +60,6 @@ const EARLIEST_GROUP: &str = "control-group-under-earliest";
 /// is already behind us, but the member still has to join the group and be
 /// assigned partitions on a small Docker host.
 const LEG_TIMEOUT: Duration = Duration::from_secs(60);
-/// After the member has ended, how long to watch for a second start or a
-/// second exit before concluding that nothing respawned it. The autoscaler
-/// tick that would drive a respawn defaults to 5 s; without autoscaling there
-/// is no tick at all, and the window only has to outlast a reconnect attempt
-/// that the permanent classification says must not happen.
-const RESPAWN_WATCH: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 struct Tick {
@@ -203,7 +199,7 @@ fn group_config(group_id: &str, policy: KafkaAutoOffsetReset) -> ConsumerGroupCo
 /// broker drains the seeded records with no error, which proves the records
 /// were there and that the captured diagnostics are the ones this test counts.
 #[tokio::test]
-async fn reset_policy_none_on_a_fresh_group_ends_the_member_and_not_the_group() {
+async fn reset_policy_none_on_a_fresh_group_respawns_the_member_and_not_the_group() {
     let logs = CapturedLogs::default();
     let subscriber = tracing_subscriber::fmt()
         .with_writer(logs.clone())
@@ -265,11 +261,20 @@ async fn reset_policy_none_on_a_fresh_group_ends_the_member_and_not_the_group() 
         }
     }
 
-    // Watch for a respawn. The run must still be pending when the window
-    // closes: the member's error ends the member, not the group.
-    tokio::select! {
-        outcome = &mut run => panic!("the group run ended after its member did, with {outcome:?}"),
-        () = tokio::time::sleep(RESPAWN_WATCH) => {}
+    // Watch for the respawn: a second member starts while the run is still
+    // pending, because the member's error ends the member, not the group.
+    let starts_line = ["Kafka consumer started", NONE_GROUP];
+    let deadline = Instant::now() + LEG_TIMEOUT;
+    while logs.lines_with(&starts_line).len() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "no member was respawned within {LEG_TIMEOUT:?}; captured output:\n{}",
+            logs.contents()
+        );
+        tokio::select! {
+            outcome = &mut run => panic!("the group run ended after its member did, with {outcome:?}"),
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
     }
 
     // The receive diagnostic is what tells librdkafka's answer to a fetch from
@@ -284,21 +289,11 @@ async fn reset_policy_none_on_a_fresh_group_ends_the_member_and_not_the_group() 
         logs.contents()
     );
     let exits = logs.lines_with(&member_exit);
-    assert_eq!(
-        exits.len(),
-        1,
-        "exactly one member ended, so nothing respawned it: {exits:#?}"
-    );
     assert!(
-        exits[0].contains("Kafka AutoOffsetReset"),
-        "the member ends with ShoveError::KafkaOffsetReset: {}",
-        exits[0]
-    );
-    let starts = logs.lines_with(&["Kafka consumer started", NONE_GROUP]);
-    assert_eq!(
-        starts.len(),
-        1,
-        "one member started and none replaced it without autoscaling: {starts:#?}"
+        exits
+            .iter()
+            .all(|line| line.contains("Kafka AutoOffsetReset")),
+        "every member ends with ShoveError::KafkaOffsetReset: {exits:#?}"
     );
     assert!(
         handler.sorted_ids().is_empty(),
@@ -308,9 +303,9 @@ async fn reset_policy_none_on_a_fresh_group_ends_the_member_and_not_the_group() 
 
     token.cancel();
     let outcome = run.await;
-    assert_eq!(
-        outcome.errors, 1,
-        "the member's error is reported once at shutdown: {outcome:?}"
+    assert!(
+        outcome.errors >= 1,
+        "each member's error is reported at shutdown: {outcome:?}"
     );
     assert_eq!(outcome.panics, 0, "{outcome:?}");
     assert!(!outcome.timed_out, "{outcome:?}");

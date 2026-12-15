@@ -8,7 +8,6 @@
 //! `kafka` feature at the parent (`crate::backends`); no per-file cfg
 //! is needed here.
 
-use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -353,25 +352,7 @@ impl RegistryImpl for KafkaConsumerGroupRegistry {
         }
     }
 
-    async fn run_until_timeout<S>(mut self, signal: S, drain_timeout: Duration) -> SupervisorOutcome
-    where
-        S: Future<Output = ()> + Send + 'static,
-    {
-        self.start_all();
-
-        let broker_token = self.client_shutdown_token();
-        let mut signal_handle = tokio::spawn(signal);
-        tokio::select! {
-            _ = broker_token.cancelled() => {
-                signal_handle.abort();
-                let _ = signal_handle.await;
-            }
-            res = &mut signal_handle => {
-                let _ = res;
-                broker_token.cancel();
-            }
-        }
-
-        self.drain_until_timeout(drain_timeout).await
+    fn respawn_dead_members(&mut self) -> bool {
+        Self::respawn_dead_members(self)
     }
 }
