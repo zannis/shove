@@ -188,8 +188,8 @@ pub const SCHEMA_DEVIATIONS: &[&str] = &[DEVIATION_NULLABLE_SCALING_EFFICIENCY];
 /// from merging into runs measured under another. A document that also
 /// deviates from its version's *field* contract — because a cell was withheld
 /// by hand after the run, so the derivations off its baseline are nulled —
-/// cannot say so by moving the version, since moving it releases that
-/// interlock.
+/// cannot say so by moving the version, since moving it trips that
+/// interlock: the merge would refuse every later refresh of the document.
 ///
 /// So it carries a second, independently versioned declaration instead, and
 /// the two answer the two different questions: `schema_version` says which
@@ -5385,8 +5385,8 @@ struct ScenarioResult {
     /// `null` when that baseline is not published: a withheld cell
     /// (`BackendRun::withheld`) is a measurement the document declines to
     /// stand behind, and a quotient of a disclaimed number is disclaimed too.
-    /// Relocating the source row while still publishing `5.4904…` — which is
-    /// exactly `726,872 / 132,388` — would let a reader present a conclusion
+    /// Relocating the source row while still publishing `6.8419…` — which is
+    /// exactly `1,132,925 / 165,584` — would let a reader present a conclusion
     /// computed from the number it was denied, which is the same failure as
     /// publishing the number. [`validate_run`] enforces both directions: null
     /// iff the family's baseline is withheld.
@@ -5399,11 +5399,11 @@ struct ScenarioResult {
     /// on a document that withholds nothing, where every row still carries a
     /// number.
     ///
-    /// The bump itself is not available on the committed document, and not as
-    /// a matter of taste: its declared version is an interlock this file
-    /// enforces, not a label — see
-    /// `the_committed_document_is_one_no_v7_producer_could_have_written` and
-    /// the `schema_version` paragraph in `benches/README.md`. Absent would
+    /// The bump itself is not available to a withholding, and not as a matter
+    /// of taste: the declared version is an interlock this file enforces, not
+    /// a label, and a document declaring a version this harness does not write
+    /// could no longer be refreshed one backend at a time — see the
+    /// `schema_version` paragraph in `benches/README.md`. Absent would
     /// buy nothing over `null` either: against a non-`default` `f64` they are
     /// the same parse failure.
     scaling_efficiency: Option<f64>,
@@ -6203,8 +6203,8 @@ fn validate_run(run: &BackendRun) -> Result<(), String> {
     // Withholding a row withholds what was derived from it. `scaling_efficiency`
     // is each family's throughput over its lowest-consumer row, so withholding
     // that row and leaving the quotient published hands a reader the disclaimed
-    // number back in derived form — 64 B / 2c publishing 5.4904… is exactly
-    // 726,872 / 132,388, the withheld 1c measurement. Moving a row out of
+    // number back in derived form — 64 B / 2c publishing 6.8419… is exactly
+    // 1,132,925 / 165,584, the withheld 1c measurement. Moving a row out of
     // `results[]` is therefore only half of withholding it; the other half is
     // this.
     //
@@ -11159,55 +11159,58 @@ mod tests {
     }
 
     #[test]
-    fn the_committed_document_is_one_no_v7_producer_could_have_written() {
-        // The declared `schema_version` on the committed document is an
-        // interlock, not a label — which is what makes a bump the wrong
-        // instrument for buying an old reader's refusal there.
+    fn the_committed_document_is_one_this_producer_would_write() {
+        // The committed document is a hand-annotated v7 artifact: the harness
+        // wrote every row, and two Redis cells were then moved to `withheld[]`
+        // with their six derived scaling values nulled and the departure
+        // declared in `document_contract`. A hand edit is only safe if the
+        // producer that guards every merge would still take the result, so
+        // this holds the real artifact to that producer: its version gates,
+        // every run's row rules, and the declaration against the rows.
         //
-        // Every one of its `dlq_drain` rows carries the pre-barrier shape
-        // (`setup_secs: null`), which the test above shows this harness
-        // refuses outright, at every marker and at every version: the shape
-        // left the contract when the barrier landed. Today that never
-        // surfaces, because [`merge_results_file`] reaches the version gate
-        // first and refuses a v6 file with one legible "move it aside"
-        // message — and `refused_results_file_version` raises the same
-        // refusal before the sweep rather than after it.
-        //
-        // Re-declare the same bytes v7 and the gate opens: the file reaches
-        // the preserved-run check below and is refused per row as an invalid
-        // v7 document. So the bump does not restate how those rows were
-        // measured, it releases the interlock that currently keeps a
-        // barriered leg from merging into five pre-barrier ones.
-        //
-        // When the six-backend re-measure lands, the fresh document is v7 and
-        // every row here becomes valid: this test then fails, and the
-        // `benches/README.md` paragraph it pins is rewritten with it rather
-        // than left standing on a premise that has expired.
+        // Any of them failing means the next single-backend refresh would be
+        // refused at the merge after hours of broker time, or would carry a
+        // preserved run that no longer satisfies the contract it is merged
+        // under.
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("benches/results/bench-results.json");
         let raw = std::fs::read_to_string(&path).expect("the committed results document reads");
         let doc: BenchResults =
             serde_json::from_str(&raw).expect("the committed document parses as a results file");
         assert_eq!(
-            doc.schema_version, 6,
-            "the committed document is no longer v6 — this test's premise, and the runbook \
-             paragraph it pins, both need revisiting"
+            doc.schema_version, RESULTS_SCHEMA_VERSION,
+            "the committed document was produced under another schema version"
         );
-        assert_eq!(doc.runs.len(), 6, "the document publishes six backends");
-        for preserved in &doc.runs {
-            let err = match validate_run(preserved) {
-                Ok(()) => panic!(
-                    "{}: a v{RESULTS_SCHEMA_VERSION} harness now accepts the committed run",
-                    preserved.backend
-                ),
-                Err(e) => e,
-            };
-            assert!(
-                err.contains("setup_secs") && err.contains(Flow::DlqDrain.as_str()),
-                "{}: refused for something other than a pre-barrier `dlq_drain` window: {err}",
-                preserved.backend
-            );
+        assert_eq!(
+            refused_results_file_version(&path.to_string_lossy()),
+            None,
+            "the sweep's fast-fail refuses the committed document"
+        );
+        assert_eq!(
+            doc.runs
+                .iter()
+                .map(|r| r.backend.as_str())
+                .collect::<Vec<_>>(),
+            ["inmemory", "nats", "nats-core", "rabbitmq", "redis", "sqs"],
+            "the document publishes these six backends; Kafka returns with its re-measure"
+        );
+        for run in &doc.runs {
+            validate_run(run).unwrap_or_else(|e| {
+                panic!(
+                    "{}: the harness refuses the committed run: {e}",
+                    run.backend
+                )
+            });
         }
+        validate_document_contract(&doc.runs, doc.document_contract.as_ref())
+            .expect("the declared document contract matches the rows");
+        assert_eq!(
+            document_contract_for(&doc.runs)
+                .expect("the rows name a known contract")
+                .map(|c| c.version),
+            doc.document_contract.as_ref().map(|c| c.version),
+            "the harness would derive a different declaration from these rows"
+        );
     }
 
     #[test]

@@ -95,8 +95,8 @@ One class of row on the current host is the opposite of that, and it is not
 comparable with anything: a **single-consumer** drain whose loop spends most
 of each cycle waiting on the Docker VM is measured at a reduced CPU clock, so
 that row is a floor rather than a ceiling. In the committed document it is
-Redis `consume_batch` at 64 B and 1 KiB with one consumer, published at
-0.457x and 0.439x their `consume_parallel` cells — where an unrelated busy
+Redis `consume_batch` at 64 B and 1 KiB with one consumer, measured at
+0.554x and 0.624x their `consume_parallel` cells — where an unrelated busy
 process on the host takes the same cell *above* that comparator. Do not
 quote, chart or diff a 1c drain rate from this host as a backend or version
 result without reading **A lone consumer on the macOS host clocks down**
@@ -104,7 +104,7 @@ below; on those flows the multi-consumer cells of the same row are the
 comparable ones. The document says so as well as this file: those two cells
 are not in `results[]` at all but in `withheld[]`, carrying
 `comparability: "host_clock_floor"`, so a reader that only parses the JSON
-finds no row to derive 0.457 and 0.439 from — see **`withheld[]`: the cells
+finds no row to derive 0.554 and 0.624 from — see **`withheld[]`: the cells
 the document declines to publish**.
 
 ## The offered-load ladder
@@ -148,8 +148,9 @@ Reading the verdicts:
 
 The ladder's producer runs inside the harness process and contends with the
 consumers for the host, so a rung it cannot hold says nothing about the
-consumers: on this host every Kafka cell topped out producer-bound, which is
-why the ceiling comes from the drain. A rung never supplies a throughput
+consumers: on this host every Kafka cell of the pass that introduced the
+drain topped out producer-bound, which is why the ceiling comes from the
+drain. A rung never supplies a throughput
 point: the throughput charts publish the consume flows from drain rows only,
 and a cell with rungs but no drain row is withheld and captioned as such.
 The ladder feeds the dispatch-latency chart alone, and only through rungs
@@ -171,7 +172,7 @@ scripts/bench.sh kafka
 | `inmemory` | `inmemory_stress` | `inmemory` | nothing |
 | `kafka` | `kafka_stress` | `kafka` | Docker |
 | `nats` | `nats_stress` | `nats` | Docker |
-| `nats-core` | `nats_core_stress` | `nats-core` | Docker (supported by the harness, not yet in the published results document) |
+| `nats-core` | `nats_core_stress` | `nats-core` | Docker |
 | `rabbitmq` | `rabbitmq_stress` | `rabbitmq` | Docker |
 | `redis` | `redis_stress` | `redis-streams` | Docker |
 | `sqs` | `sqs_stress` | `aws-sns-sqs` | Docker and `LOCALSTACK_AUTH_TOKEN` |
@@ -225,12 +226,17 @@ effect survives `pmset -g` reading `powermode 0`. A cell that runs **one**
 consumer whose loop spends most of each cycle waiting on the Docker VM is
 measured at a reduced clock, and the rate it publishes is a floor for that
 flow rather than its ceiling. Where the current document shows it is Redis
-`consume_batch` at 64 B and 1 KiB: one consumer draws 132 388 msg/s where
-`consume_parallel` at the same cell draws 289 728, while two consumers draw
-726 872 — 363k each, 2.7x the per-consumer rate at one. Measured 2026-09-11
-on the host this document was measured on, Low Power Mode off, one consumer,
-`--concurrent --handler zero`, the matrix's six-million-message drain.
+`consume_batch` at 64 B and 1 KiB. At 64 B one consumer draws 165 584 msg/s
+where `consume_parallel` at the same cell draws 299 051 (0.554x), while two
+consumers draw 1 132 925 — 566k each, 3.4x the per-consumer rate at one. At
+1 KiB one consumer draws 147 625 against 236 646 (0.624x). At 64 KiB the
+effect is absent: the one-consumer batch drain runs 1.23x its
+`consume_parallel` cell. Measured 2026-12-15 on shove 0.18.0, Low Power Mode
+off, on the matrix's drain corpus: 6 000 000 messages at 64 B, 3 145 728 at
+1 KiB and 49 152 at 64 KiB.
 
+The 0.14.0 document showed the same two cells at 0.457x and 0.439x, and the
+investigation below was run against that one on 2026-09-11, on the same host.
 The clock is the cause rather than the loop, and each of the three
 measurements that say so excludes something else:
 
@@ -270,9 +276,9 @@ across the multi-consumer cells on the same row. Repeated quiet-host runs of
 that Redis cell draw from a 130-270k band, which is why the deficit is not a
 stable rate to reason from. The effect needs a loop that is both
 single-threaded and mostly idle: it is absent at 64 KiB, where 32 MB of reply
-per cycle keeps the core busy and that 1c row runs 1.17x its `consume_parallel`
-instead; absent on Kafka, whose per-cycle client work is heavier; and absent
-in-process, with no broker and no VM in the cycle.
+per cycle keeps the core busy and that 1c row runs 1.23x its `consume_parallel`
+instead; absent on Kafka in the 0.14.0 document, whose per-cycle client work
+is heavier; and absent in-process, with no broker and no VM in the cycle.
 
 Nothing in the harness compensates for it. A keep-awake companion would make
 every cell measure a host state the published rows do not have, so the choice
@@ -332,8 +338,9 @@ offered-load ladder alone: no drain row is written, and the matrix's
 them, so the one pinned matrix still runs). The script prints a `deviation:`
 line at the top of the log.
 
-NatsCore is not yet in the published results document: the committed document
-predates it, and adding it needs a fresh re-measure of every backend.
+NatsCore is in the published results document from the 0.18.0 re-measure on,
+with ladder rows for `consume_parallel` and `consume_batch`, rows for
+`publish_single`, `publish_batch` and `broadcast`, and no drain row by design.
 
 The charts follow from that. A `nats-core` consume cell holds rungs only, so
 the throughput charts caption it as ladder-only by design (the legend reads
@@ -384,6 +391,23 @@ as `SQS_FIFO_MESSAGES` in `scripts/bench.sh` and passed as `--fifo-messages`,
 which replaces the tier's per-consumer count in the same unit; every other
 backend runs the tier's count. The row records the corpus it ran in
 `messages`.
+
+**Kafka is not in the 0.18.0 document.** shove's Kafka client builds its
+producer at the first publish, so a measured cell pays that one-off setup
+inside its own window, which skews the short publish cells and the ladder's
+p99. The harness is getting a producer warm-up, and Kafka will be re-measured
+with it in 0.18.1.
+
+The 0.18.0 document has other gaps a reader comparing versions should know
+about, each explained on the performance page's "What the 0.18.0 document does
+not show":
+
+- NATS JetStream failed `consume_batch` at 64 KiB with four and eight
+  consumers on the 25 000 msg/s rung, and `broadcast` at 64 KiB with eight
+  consumers, all on the producer's publish-ack timeout.
+- RabbitMQ failed `consumer_group` at 64 KiB with eight consumers as consumed
+  before assembly (see "The in-process byte cap deviation").
+- SQS drains the reduced corpus described above.
 
 Kafka is the reference backend for the batched-consume flow. Its batch and
 parallel scenarios declare one partition per consumer so every group member
@@ -443,11 +467,11 @@ container, so it is the one backend whose cap can rise without touching the VM.
 The published in-process leg carries the cap, so the paragraphs below are
 measured rows rather than a forecast. At 32 GiB the 64 KiB leg drains 524 288
 messages — 32 GiB of payload staged in the harness process, which is the cap
-doing exactly what it says. All twelve 64 KiB drain rows land in 3.4-9.1 s,
+doing exactly what it says. All twelve 64 KiB drain rows land in 3.1-10.8 s,
 every one of them clears the floor as `framework`, and the leg publishes whole
 where it was withheld whole.
 
-Rates at that corpus are 52 k-139 k msg/s, well below the 95 k-514 k the same
+Rates at that corpus are 43 k-147 k msg/s, well below the 95 k-514 k the same
 cells reported at 49 152. A rate measured over a 0.1 s window does not predict
 the rate over a 5 s one, so size the corpus from the window you want, not from
 the throughput a sub-floor cell happened to report. `MIN_FRAMEWORK_CORPUS_MESSAGES`'s
@@ -458,23 +482,23 @@ than the pass.
 It moves the 1 KiB leg too, by design: at 3 GiB that leg was byte-bound at
 3 145 728, and 32 GiB puts it back on the pinned count of 6 000 000 where the
 64 B leg already sits. In-process now runs two of its three legs on the matrix's
-own corpus rather than one, in 4.9-15.1 s per cell, and the 1 KiB cell that
+own corpus rather than one, in 2.1-9.8 s per 1 KiB cell, and the 1 KiB cell that
 previously drained in 0.95 s clears the floor with the rest: the leg has no
 `setup_bound` drain row at either payload.
 
 As with the SQS deviation it is recorded on the rows, not only here: every
 drain row carries `drain.corpus`, and where a slice's backends disagree the
 charts name them — today "corpus differs by backend: inmemory 524k / 6.0M;
-kafka, nats, rabbitmq, redis 49k / 3.1M / 6.0M; sqs 49k / 60k" — rather than
+nats, rabbitmq, redis 49k / 3.1M / 6.0M; sqs 49k / 60k" — rather than
 listing sizes unattributed.
 
 One thing it does **not** fix, so the rerun is not read as fixing it: two cells
 failed "consumed before assembly" at 64 KiB with eight consumers, and the cap
-clears only one. In-process cleared — its batch drain assembled at 30 500 of
+clears only one. In-process cleared — its batch drain assembled at 55 000 of
 524 288, comfortably inside the first half — and it has no failures left. The
-other is RabbitMQ, whose eight-consumer drain ran through 46 467 of 49 152
-messages before the last worker was assigned. That leg was not re-measured and
-the cap cannot reach it anyway: RabbitMQ stages inside the 8 GB VM at the pinned
+other is RabbitMQ's `consumer_group`, whose eight-consumer drain ran through
+47 950 of 49 152 messages before the last worker was assigned on the 0.18.0
+re-measure. The cap cannot reach it: RabbitMQ stages inside the 8 GB VM at the pinned
 3 GiB, and putting the assembly well under half a corpus needs ~196 k messages,
 or 12 GiB inside that VM. That one is a worker-assembly cost rather than a
 corpus size, and it is still the document's one drain failure.
@@ -482,7 +506,7 @@ corpus size, and it is still the document's one drain failure.
 ## Results document and provenance
 
 The harness merges each backend's run into the results document by backend
-key, so running the six backends in sequence against one path accumulates a
+key, so running the seven backends in sequence against one path accumulates a
 single cross-backend document.
 
 The document carries one provenance block, host, OS, core count, RAM, Rust
@@ -537,41 +561,25 @@ number it may.
 
 A `schema_version` bump is the usual way to make an old reader refuse a
 document it can no longer read correctly, and it is the wrong instrument here —
-not because the declaration would merely read oddly, but because on this
-document the version field is a **live interlock**. Its `dlq_drain` rows are
-v6-shaped on all six backends (`setup_secs: null`, `handler_cost:
-setup_bound`), the shape that left the contract when that flow gained its
-readiness barrier: `validate_run` refuses it outright, under either marker,
-at any version. What keeps that from ever surfacing is the v6 declaration
-itself — `merge_results_file` reaches the version gate first and refuses the
-file with one legible *move it aside* message, and the harness raises the same
-refusal before the sweep rather than after hours of broker time. Re-declare the
-same bytes v7 and that gate opens: the file clears it, reaches the
-preserved-run check, and is refused there per row instead. So the bump does not
-relabel how those rows were measured — it releases the interlock that today
-keeps a barriered leg from merging into five pre-barrier ones.
-
-Both halves of that are pinned, because they sit in different crates' readers.
-`the_committed_document_is_one_no_v7_producer_could_have_written` (the
-harness's own tests, run by `tests/bench_harness.rs`) asserts the per-row
-refusal against the committed artifact. `a_v7_declaration_of_the_committed_document_is_not_refused`
-(`tests/chartgen.rs`) records the other side: the **chart generator** does not
-refuse the mislabelled file, because from v7 `dlq_drain` only *leaves* the
-barrierless set, which permits a recorded setup window without requiring one.
-The reader has nothing to object to; the producer does. Withholding by
-placement needs no version at all.
+not because the declaration would merely read oddly, but because the version
+field is a **live interlock**. `merge_results_file` refuses to merge a run into
+a document whose version is not the one this harness writes, and the harness
+raises the same refusal before the sweep rather than after hours of broker
+time. Bump the committed document past 7 to retract two cells and every later
+single-backend refresh of it is refused: the only way to refresh one backend
+would be to re-measure every backend. Withholding by placement needs no version at
+all.
 
 #### `document_contract`: the contract these bytes conform to, versioned in the file
 
 What the paragraph above establishes is that the bump is unavailable. It does
 not make the declaration true, and stating only the first invites reading the
-second. So, plainly: **no schema version describes
-`benches/results/bench-results.json` as it stands.** Its `dlq_drain` rows are
-v6-shaped, which no v7 producer could have written; six of its `results[]` rows
-null `scaling_efficiency`, which no v6 producer could have written. The `6` it
-declares is the producer interlock described above — the thing that keeps those
-pre-barrier rows from merging into a barriered leg — and it is not, on this
-artifact, a description of the field contract.
+second. So, plainly: **`schema_version` alone does not describe
+`benches/results/bench-results.json` as it stands.** The v7 field contract
+types `scaling_efficiency` as a plain `f64`, and six of the document's
+`results[]` rows null it. The `7` it declares is the contract every row was
+**produced** under, and the producer interlock described above; it is not, on
+this artifact, a complete description of the field contract.
 
 That leaves a real gap, and this section closed it twice without closing it:
 first with prose — a read rule stated here, that a reader holding the JSON has
@@ -588,7 +596,7 @@ So the document carries a contract of its own, versioned independently of
 
 ```json
 {
-  "schema_version": 6,
+  "schema_version": 7,
   "document_contract": {
     "version": 1,
     "deviations": ["nullable_scaling_efficiency"]
@@ -596,12 +604,12 @@ So the document carries a contract of its own, versioned independently of
 ```
 
 Two version numbers, because there are two questions and the interlock forbids
-answering them with one field. `schema_version: 6` says which contract the rows
+answering them with one field. `schema_version: 7` says which contract the rows
 were **produced** under, and is the producer interlock described above.
 `document_contract.version: 1` says which field contract these bytes actually
 **conform to**, and is what a reader keys on. A document that conforms to its
 `schema_version`'s field contract carries no `document_contract` key at all —
-which is every document a clean six-backend run writes.
+which is every document a clean run of the harness writes.
 
 Contract 1 is defined in one place per reader — `DOCUMENT_CONTRACTS` in
 `examples/common/stress_test.rs`, mirrored in `examples/common/chartgen.rs` —
@@ -636,7 +644,7 @@ what was derived from it* below.
 That distinction is the whole difference between this and the
 ignorable-disclaimer mistake this section elsewhere is the repair of. That
 mistake was to make an additive key carry the **retraction** — an old reader
-skips the key and republishes `5.4904…`, the withheld measurement in quotient
+skips the key and republishes `6.8419…`, the withheld measurement in quotient
 form. Here the retraction is the `null`, which no reader can skip; the contract
 states which contract moved, for a reader that has already been stopped by it,
 or refuses one that knows the key and not the version.
@@ -657,12 +665,12 @@ document the moment the nulls do, and a future deviation with no contract
 naming it stops the merge rather than being written undeclared.
 
 The deviation is bounded and pinned as well as declared.
-`the_committed_documents_only_v6_deviation_is_the_withheld_derivations`
+`the_committed_documents_only_deviation_is_the_withheld_derivations`
 (`tests/chartgen.rs`) asserts its exact extent against the real artifact: the
 document nulls that field on exactly six rows, all of them Redis
 `consume_batch` drains at 64 B and 1 KiB with two, four and eight consumers,
 each in a family whose one-consumer row is withheld — and on no other row, of
-any backend or flow. A seventh null cannot arrive quietly under the v6 label.
+any backend or flow. A seventh null cannot arrive quietly under the v7 label.
 `the_committed_document_declares_the_deviation_it_carries` pins the
 declaration itself, and
 `a_document_that_nulls_a_derivation_without_declaring_it_is_refused` pins both
@@ -674,11 +682,20 @@ asserts the refusal names the contract even when the rows could not
 deserialise at all, and
 `a_document_contract_this_harness_does_not_know_is_refused_at_the_declaration`
 (the harness's own tests) asserts the same on both of the harness's refusal
-points, plus the version-against-expansion check. All of it expires together:
-the next six-backend re-measure writes a genuine v7 document with no withheld
-cells, no nulls and no `document_contract` key, at which point those tests and
-`the_committed_document_is_one_no_v7_producer_could_have_written` fail by
-design and this section is rewritten with them.
+points, plus the version-against-expansion check. And
+`the_committed_document_is_one_this_producer_would_write` (the harness's own
+tests) holds the hand-edited artifact to the producer that guards every merge:
+its version gates, every run's row rules, and the declaration it would derive
+from those rows.
+
+All of it expires together, and has once already. The harness never writes a
+`withheld[]` entry, so a re-measure of Redis writes ordinary rows, no nulls and
+no `document_contract` key, and those tests fail by design. The 0.18.0
+re-measure did exactly that; the same two cells showed the same signature
+against the new numbers (see **A lone consumer on the macOS host clocks
+down**), so they were withheld again by hand, with their six derivations nulled
+and the declaration restored. A re-measure where the cells no longer show it
+retires the withholding, and this section is rewritten with the tests.
 
 The rest of what makes a hand-added claim safe in a generated document:
 
@@ -695,14 +712,15 @@ The rest of what makes a hand-added claim safe in a generated document:
   only half the job. `scaling_efficiency` is each family's throughput over its
   *one-consumer* row, so withholding that row while leaving the quotient
   published hands a reader the disclaimed number back in derived form: Redis
-  `consume_batch` at 64 B / 2c published `5.490446860977596`, which is exactly
-  `726,872 / 132,388` — the withheld measurement. Those rows now publish
+  `consume_batch` at 64 B / 2c would publish `6.841980369526968`, which is
+  exactly `1,132,925 / 165,584` — the withheld measurement. Those rows now publish
   `scaling_efficiency: null`, and the harness refuses both mistakes: a
   quotient over a withheld baseline, and a `null` where the baseline *is*
   published (which would claim a withholding the document never declared).
 
-  This is also where an old reader is made to **refuse**. `scaling_efficiency`
-  was a plain `f64`, so a reader built against that contract fails to parse a
+  This is also where a reader of the declared contract is made to **refuse**.
+  `scaling_efficiency` is a plain `f64` in the v7 field contract, so a reader
+  built against that contract fails to parse a
   nulled row instead of quietly republishing a stale derivation — the refusal
   a `schema_version` bump would normally buy, on the one field whose meaning
   actually changed, and at no cost to a document that withholds nothing, where
@@ -722,17 +740,15 @@ The rest of what makes a hand-added claim safe in a generated document:
   page to learn which contract moved.
 
   That cost is asserted, not merely conceded.
-  `a_v6_document_reader_clears_the_version_gate_and_then_keeps_no_row_at_all`
-  (`tests/chartgen.rs`) runs the most permissive v6 reader there can be — the
-  changed field typed `f64`, every other key ignored, nothing denied — over
-  the real artifact: it clears the version gate the document still advertises,
+  `a_v7_field_contract_reader_clears_the_version_gate_and_then_keeps_no_row_at_all`
+  (`tests/chartgen.rs`) runs the most permissive v7 reader there can be — the
+  nulled field typed `f64`, every other key ignored, nothing denied — over
+  the real artifact: it clears the version gate the document advertises,
   then refuses the file with `invalid type: null, expected f64`, keeping no
   row of any backend. Its control fills in exactly those six cells, touches
   nothing else, and the same reader then takes every published row. So the
-  nullability is the whole of what a v6 reader cannot take from this file, and
-  the `dlq_drain` rows the version field interlocks against are no part of it
-  — which is the other reason relabelling these bytes v7 repairs nothing. The
-  one softening that argument leaves open, dropping the field rather than
+  nullability is the whole of what such a reader cannot take from this file.
+  The one softening that argument leaves open, dropping the field rather than
   nulling it, is caught there too: against a reader carrying
   `#[serde(default)]` it would read as `0.0` for the withheld families, and
   the test fails on the error the document no longer produces.
@@ -807,22 +823,19 @@ check before trusting a document:
   cell-to-cell noise seen on the same host.
 - A **1-consumer** cell far under its own 2-consumer per-consumer rate on the
   macOS host is that host's clock management, not the backend and not the
-  flow: the published Redis `consume_batch` 64 B row draws 132k at one
-  consumer against 363k each at two, and repeated quiet-host runs of it draw
+  flow: the measured Redis `consume_batch` 64 B row draws 166k at one
+  consumer against 566k each at two, and repeated quiet-host runs of it draw
   anywhere in 130-270k. Such a row is a floor, so it is not a rate to reason
   from and not comparable across backends or versions — see **A lone consumer
   on the macOS host clocks down**, and the cell's place in `withheld[]` under
   `comparability: "host_clock_floor"`, which is the same statement in the
   data. The per-consumer rate at two consumers is
   the test, and it isolates the affected rows across the whole document: it is
-  2.75x and 2.37x the 1c rate on those two Redis cells, and **at most 1.08x**
-  on every other 1c `consume_batch` drain cell in the document — the highest of
-  them is Kafka at 1 KiB, 1.07x — which hold flat or fall from one to two
-  consumers the way contention makes them. Every 1c cell has a 2c row to
-  compare against; in-process at 64 B is the only one whose 2c row is
-  `setup_bound` rather than `framework`, and it reads 1.02x either way. So a 1c
-  row under parity with a *flat* 2c per-consumer rate — in-process at 1 KiB and
-  64 KiB, Kafka at 64 B — is a real result and not this effect.
+  3.42x and 2.47x the 1c rate on those two Redis cells, and **at most 1.11x**
+  on every other 1c `consume_batch` drain cell in the document, which hold
+  flat or fall from one to two consumers the way contention makes them. The
+  1.11x is in-process at 64 B, whose 2c row is `setup_bound` rather than
+  `framework`; every other cell is at most 0.91x.
 
 ## Related benchmarks
 

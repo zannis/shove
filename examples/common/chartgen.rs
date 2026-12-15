@@ -106,14 +106,13 @@ pub const SCHEMA_VERSION: u32 = 7;
 /// permits a recorded setup window without requiring one, so a v6-shaped row
 /// stays acceptable here in a v7 document. The harness refuses it
 /// (`validate_run`), which is where that half binds; do not read this list as
-/// the generator rejecting a mislabelled file. The reason both are readable at
-/// once is that the harness's barrier change and the six-backend re-measure
-/// that replaces the committed document do not land together — the
-/// [`SCHEMA_VERSION`] bump is exactly what forces that re-measure to start
-/// from a fresh file — and a chartgen that could read only the newer of the
-/// two would refuse the document in the tree until it did.
+/// the generator rejecting a mislabelled file. Both were readable at once
+/// because the harness's barrier change landed before the re-measure that
+/// replaced the committed v6 document, and a chartgen that could read only the
+/// newer of the two would have refused the document in the tree until then.
 ///
-/// Drop v6 from this list once no committed document declares it.
+/// The committed document is v7 since the 0.18.0 re-measure, so v6 can now be
+/// dropped from this list.
 pub const SCHEMA_VERSIONS: &[u32] = &[6, SCHEMA_VERSION];
 
 /// The flows whose driver measures by method — a drain or the offered-load
@@ -240,15 +239,12 @@ pub const COST_NO_HANDLER: &str = "no_handler";
 /// disclaimer does not withhold anything from a reader that ignores it.
 ///
 /// A `schema_version` bump is the usual way to make an old reader refuse, and
-/// it is the wrong instrument for the committed document: the version it
-/// declares is a live interlock on the *producer* side, where a v6-shaped
-/// `dlq_drain` row is refused outright, and re-declaring the file v7 opens
-/// the merge gate that refusal currently sits behind. It would not be caught
-/// *here*: [`barrierless_flows`] only stops a barrierless flow from claiming
-/// a setup window, and from v7 `dlq_drain` merely leaves that set, so its v6
-/// shape stays legal to this generator. See the `schema_version` paragraph
-/// under *A withheld cell does not sit in `results[]`* in `benches/README.md`
-/// for the whole argument and the tests pinning both halves. Moving the cell
+/// it is the wrong instrument for a withholding: the version a document
+/// declares is a live interlock on the *producer* side, which refuses to merge
+/// into a document whose version it does not write, so bumping it to retract
+/// two cells would stop every later single-backend refresh of the file. See
+/// the `schema_version` paragraph under *A withheld cell does not sit in
+/// `results[]`* in `benches/README.md`. Moving the cell
 /// out of `results[]` needs no version at all — a reader that does not know
 /// `withheld[]` finds no row for the cell, and cannot derive a ratio from a
 /// row it does not have. Old readers lose exactly the two numbers they must

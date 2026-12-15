@@ -1,5 +1,5 @@
 ---
-description: "Tune Rust pub/sub throughput with shove: prefetch, worker count and concurrency, with benchmark charts for Kafka, RabbitMQ, NATS, SQS and Redis."
+description: "Tune Rust pub/sub throughput with shove: prefetch, worker count and concurrency, with benchmark charts for RabbitMQ, NATS, SQS and Redis."
 ---
 
 # Performance Tuning
@@ -17,20 +17,37 @@ time). So `n/s` on its own does not mean "not supported"; the note beside it say
 which of those it is. And a backend the results document does not contain is
 never plotted, so absence from a chart means "not measured here", not "slow".
 
-The document these charts render from measures all six backends: **in-process**,
-**Kafka**, **NATS**, **RabbitMQ**, **Redis** and **SQS**. The SQS rows measure
-LocalStack, which is non-representative of the AWS service by design, and run a
-smaller corpus than the other backends; the rows and the charts record both
-(see the benchmark runbook's "The SQS corpus deviation"). Every run was measured
-on the same host: the harness refuses to merge runs from different hosts into
-one document.
+The document these charts render from measures six backends: **in-process**,
+**NATS JetStream**, **core NATS**, **RabbitMQ**, **Redis** and **SQS**. It was measured on shove 0.18.0 on 2026-12-15, on an
+Apple M4 Max (16 cores, 64 GB) running macOS 26.6.2, in one overnight pass on
+AC power with Low Power Mode off. Every run was measured on the same host: the
+harness refuses to merge runs from different hosts into one document.
 
-**NatsCore** (core NATS, no JetStream) is supported by the harness
-(`scripts/bench.sh nats-core`) but is not yet in the published results
-document, so no chart below carries a NatsCore number. Core NATS keeps nothing
-for a consumer that is not yet listening, so its consume flows are measured on
-the offered-load ladder only: once measured, it appears in the dispatch-latency
-chart and is captioned, not plotted, on the throughput charts.
+**Kafka is not in the 0.18.0 document.** shove's Kafka client builds its
+producer at the first publish, so a measured cell pays that one-off setup
+inside its own window. That skews the short publish cells and the ladder's
+p99. The harness is getting a producer warm-up, and Kafka will be re-measured
+with it in 0.18.1.
+
+The SQS rows measure LocalStack, which is non-representative of the AWS service
+by design, and run a reduced corpus: 60,000 messages per drain at 64 B and
+1 KiB, where the other drain-capable backends drain six million at 64 B and,
+under the 3 GiB byte cap, 3,145,728 at 1 KiB (six million in-process, whose
+cap is 32 GiB). At 64 KiB SQS drains the same 49,152 as every containerised
+backend, against 524,288 in-process. Its sequenced cells run 100 messages per
+worker instead of 5,000. The rows and the charts record both (see the benchmark
+runbook's "The SQS corpus deviation"). A smaller corpus is a shorter window and
+a noisier estimate, not a different measurement.
+
+**Core NATS** (`NatsCore`) keeps nothing for a consumer that is not yet
+listening, so a corpus published before the consumers start is never delivered
+and a drain would measure nothing. Its consume flows are measured on the
+offered-load ladder only, by design: it has ladder rows for `consume_parallel`
+and `consume_batch`, plus `publish_single`, `publish_batch` and `broadcast`
+rows, and no drain rows. It appears in the dispatch-latency chart like every
+other backend, and the throughput charts caption it as `nats-core (no drain)`
+rather than plotting it. It has no consumer-group, sequenced or DLQ-drain row,
+because core NATS cannot run those flows.
 
 ### Throughput vs consumer count
 
@@ -90,12 +107,13 @@ In order of impact:
 `max_batch_size` messages, and that pays when the per-message cost is the
 handler call itself. It stops paying as the payload grows. Comparing the
 in-process batch drain against the plain parallel drain at the same cell, the
-committed document has the batch flow at **3.6-9.7x** the parallel rate at 64 B,
-**0.9-3.1x** at 1 KiB and **0.5-1.2x** at 64 KiB — so what turns the comparison
-around is payload size, and by 64 KiB batching is a wash at best: only the
-eight-consumer cell is above parity there, and the single-consumer one runs at
-about half the parallel rate. Every bound is rounded outward, so no drain row
-falls outside a range stated here. One cell behind these ranges is in the
+committed document has the batch flow at **1.5-5.2x** the parallel rate at 64 B,
+**0.3-1.7x** at 1 KiB and **0.4-1.1x** at 64 KiB. At 64 B batching is ahead in
+every cell. At 1 KiB it is ahead with one, two and four consumers and falls to
+0.36x with eight. By 64 KiB it is a wash at best: only the two-consumer cell is
+above parity, and the single-consumer one runs at about half the parallel rate.
+Every bound is rounded outward, so no drain row falls outside a range stated
+here. One cell behind these ranges is in the
 document but not on the charts — the 64 B two-consumer batch drain finished
 under the harness's reliability floor and is withheld with an `n/s` marker;
 every 64 KiB drain row publishes. Batch small messages; consume large ones one
@@ -111,41 +129,71 @@ rather than pooled.
 The comparison throughout is a **paired offered-load rung**: one `consume_batch`
 row against the plain parallel consumer at the same backend, payload, consumer
 count and offered rate, both arms sustaining the rate, every batch row at the
-defaults (`max_batch_size` 500, `max_batch_age` 250 ms). The document has 120 of
+defaults (`max_batch_size` 500, `max_batch_age` 250 ms). The document has 118 of
 them, across five backends.
 
 **When the batch cannot fill, the age bound is the whole cost.** A consumer has
 to see 2,000 msg/s to collect 500 messages inside 250 ms. In the **30** rungs
 below that — 625 to 1,250 msg/s per consumer, six on every backend — batch
-dispatch p99 is **250-262 ms in all 30**, against **0.14-144 ms** for the
+dispatch p99 is **250-265 ms in all 30**, against **0.18-95 ms** for the
 comparator, and batch is the slower arm in **30 of 30**. By backend the ratio is
-**145x-1744x** in-process, **14.7x-22.2x** on Kafka, **1.7x-97.7x** on NATS,
-**4x-98.9x** on RabbitMQ and **66x-97x** on Redis, six rungs each. That spread
-is the comparator's, not the batch side's: batch p99 sits within 12 ms of the
-age bound in every one of the 30, while the parallel consumer ranges from
-0.14 ms in-process at 64 B to 143.74 ms on NATS at 64 KiB. Read the absolute
-number, not the multiple — if a consumer is not fed 2,000 msg/s, batching costs
-it about a quarter of a second at p99, whatever the backend.
+**23.8x-1341x** in-process, **2.6x-113x** on NATS, **24.4x-196x** on core NATS,
+**7.8x-49.5x** on RabbitMQ and **93x-103x** on Redis. That spread is the
+comparator's, not the batch side's: batch p99 sits within 15 ms of the age
+bound in every one of the 30, while the parallel
+consumer ranges from 0.19 ms in-process at 64 B to 94.88 ms on NATS at 64 KiB.
+Read the absolute number, not the multiple — if a consumer is not fed
+2,000 msg/s, batching costs it about a quarter of a second at p99, whatever the
+backend.
 
 **When the batch can fill, the wait shrinks with the fill.** Across the other
-**90** rungs batch p99 runs **6.1-251 ms** and batch is the slower arm in
-**85 of 90**; at 100,000 msg/s, where a consumer fills 500 messages in 5 ms to
-40 ms, it is down to **6.1-104 ms** over sixteen rungs. The five rungs where
-batch is *not* slower are all in-process, and all of them are cases where the
-parallel consumer was itself the slower arm — its own p99 reaches 339.2 ms at
-64 KiB, against batch's 234.7 ms at the same cell. Pooled over all 120 rungs
-batch loses 115, but that pooled figure is the weakest way to read the trade: it
-mixes a regime where the cost is fixed at the age bound with one where it tracks
-the arrival rate.
+**88** rungs batch p99 runs **6.2-224 ms** and batch is the slower arm in
+**86 of 88**; at 100,000 msg/s, where a consumer fills 500 messages in 5 ms
+to 40 ms, it is down to **6.2-52 ms** over 15 rungs. The two rungs where batch
+is *not* slower are both in-process, with one and two consumers, and on each
+of them the parallel consumer's own p99 was the higher one: it reaches
+400.97 ms at 64 B with two consumers at 100,000 msg/s, against batch's
+15.65 ms at the same cell. Pooled over all 118 rungs batch loses 116, but that pooled figure is the weakest way to read the
+trade: it mixes a regime where the cost is fixed at the age bound with one
+where it tracks the arrival rate.
 
 So the lever is `max_batch_age` — lower it to shorten the wait, and pay for it
 in smaller average batches and less amortisation. Every bound here is rounded
 outward, so no rung falls outside a range stated; note that the largest measured
-p99 is 261.85 ms, *above* the 250 ms age bound, so read 250 ms as the wait a
+p99 is 264.69 ms, *above* the 250 ms age bound, so read 250 ms as the wait a
 message can accrue before a flush is triggered and not as a cap on the
 percentile. SQS contributes no rung: all twelve of its batch offered-load rows
 are `sustained: false`, so their percentiles are backlog residency and not
 dispatch, and the harness withholds them.
+
+## What the 0.18.0 document does not show
+
+Some cells in the current document are missing, withheld or misleading, and
+each has a reason worth knowing before you compare numbers across versions.
+
+**Two Redis cells are withheld.** Redis `consume_batch` with one consumer, at
+64 B and 1 KiB, drains at 0.554x and 0.624x its `consume_parallel` cell, while
+at 64 B two consumers drain at 3.4x the one-consumer rate each. That is the
+macOS host clocking down a single mostly idle consumer loop, not Redis or
+shove, and the same two cells showed it on 0.14.0. The document holds them in
+`withheld[]` rather than `results[]`, and the six scaling values derived from
+them are `null` (see the runbook's "A lone consumer on the macOS host clocks
+down").
+
+**Four cells failed and have no row.** Each is recorded in `failures[]` with
+its error:
+
+- NATS JetStream `consume_batch` at 64 KiB with four and eight consumers, on
+  the 25,000 msg/s offered-load rung: the harness's producer timed out waiting
+  for JetStream's publish acks, which is that rung overloading the broker at
+  1.6 GB/s.
+- NATS JetStream `broadcast` at 64 KiB with eight consumers: the same publish
+  ack timeout, with 929 of 1,000 records published.
+- RabbitMQ `consumer_group` drain at 64 KiB with eight consumers: 47,950 of
+  the 49,152 messages were consumed before the last group member was
+  assigned, so there was no steady-state window left to measure. The 64 KiB
+  corpus is capped by the 8 GB Docker VM, so a larger corpus is not available
+  for this cell.
 
 ## prefetch_count deep-dive
 
