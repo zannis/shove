@@ -102,6 +102,7 @@
 //! which is why the guard errs toward the duplicate whenever ownership cannot
 //! be established, rather than toward dropping or stranding the entry.
 
+use crate::backend::handler_guard::{panic_message, timeout_lazy};
 use std::future::Future;
 use std::time::Duration;
 
@@ -195,8 +196,9 @@ where
 
     match AssertUnwindSafe(fut).catch_unwind().await {
         Ok(outcome) => outcome,
-        Err(_panic) => {
-            tracing::warn!("handler panicked, retrying message");
+        Err(payload) => {
+            let panic = panic_message(payload.as_ref());
+            tracing::warn!(%panic, "handler panicked, retrying message");
             Outcome::Retry
         }
     }
@@ -230,10 +232,7 @@ pub(super) async fn run_under_lease<F>(
 where
     F: Future<Output = Outcome>,
 {
-    let mut fut = std::pin::pin!(tokio::time::timeout(
-        handler_timeout,
-        catch_handler_panic(fut)
-    ));
+    let mut fut = std::pin::pin!(timeout_lazy(handler_timeout, catch_handler_panic(fut)));
 
     let Some(lease) = lease else {
         return fut.await;

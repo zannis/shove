@@ -1,10 +1,10 @@
-use std::any::Any;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::time::Duration;
 
 use futures_util::FutureExt;
 
+use crate::backend::handler_guard::{panic_message, timeout_lazy};
 use crate::metrics;
 use crate::outcome::Outcome;
 use crate::routing::handler_timeout_outcome;
@@ -16,16 +16,6 @@ pub(crate) enum Guarded<T> {
     Panicked(String),
     /// The call outlasted this limit and was dropped.
     TimedOut(Duration),
-}
-
-/// The text a panic was raised with, whether it was given a literal or a
-/// formatted string.
-pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
-    payload
-        .downcast_ref::<&str>()
-        .map(|text| (*text).to_string())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "a panic payload that is no text".to_string())
 }
 
 /// Polls `fut` on the caller's own task, so a panic inside it is caught while
@@ -48,7 +38,7 @@ pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
 pub(crate) async fn guarded<F: Future>(fut: F, timeout: Option<Duration>) -> Guarded<F::Output> {
     let caught = AssertUnwindSafe(fut).catch_unwind();
     let caught = match timeout {
-        Some(limit) => match tokio::time::timeout(limit, caught).await {
+        Some(limit) => match timeout_lazy(limit, caught).await {
             Ok(caught) => caught,
             Err(_) => return Guarded::TimedOut(limit),
         },

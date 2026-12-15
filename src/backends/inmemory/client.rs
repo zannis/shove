@@ -1,9 +1,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroUsize;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as SyncMutex, MutexGuard, PoisonError};
 
 use dashmap::DashMap;
+
 use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 
@@ -60,7 +61,11 @@ impl Envelope {
 /// State of a single declared queue: main, DLQ, hold queue, or FIFO shard.
 #[derive(Debug)]
 pub(super) struct QueueState {
-    pub buffer: Mutex<VecDeque<Envelope>>,
+    /// Held only for short, await-free sections. A blocking lock keeps a
+    /// waiting consumer on its own thread; an async lock hands off by waking
+    /// the next waiter on the releasing thread, which piles consumers onto
+    /// one worker.
+    buffer: SyncMutex<VecDeque<Envelope>>,
     pub ready: Notify,
     pub space: Notify,
     pub capacity: usize,
@@ -71,9 +76,15 @@ pub(super) struct QueueState {
 }
 
 impl QueueState {
+    /// Lock the buffer. Every critical section leaves the deque consistent,
+    /// so a guard poisoned by a panicking holder is still sound to use.
+    pub(super) fn buffer(&self) -> MutexGuard<'_, VecDeque<Envelope>> {
+        self.buffer.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn new(capacity: usize) -> Self {
         Self {
-            buffer: Mutex::new(VecDeque::new()),
+            buffer: SyncMutex::new(VecDeque::new()),
             ready: Notify::new(),
             space: Notify::new(),
             capacity,
@@ -354,7 +365,7 @@ impl InMemoryBroker {
             let notified = queue.space.notified();
             tokio::pin!(notified);
             {
-                let mut buf = queue.buffer.lock().await;
+                let mut buf = queue.buffer();
                 if buf.len() < queue.capacity {
                     buf.push_back(env.take().expect("env consumed only on push"));
                     drop(buf);
@@ -395,7 +406,7 @@ impl InMemoryBroker {
     /// down, and it would be blocked waiting on itself to do it.
     pub(super) async fn requeue_front(&self, queue: &QueueState, envs: Vec<Envelope>) {
         {
-            let mut buf = queue.buffer.lock().await;
+            let mut buf = queue.buffer();
             for env in envs.into_iter().rev() {
                 buf.push_front(env);
             }
@@ -426,12 +437,11 @@ impl QueueState {
     /// Returns an empty `Vec` (no allocation) when the buffer is empty or
     /// `max` is zero; never waits. Callers are the concurrent loop's refill
     /// and the batch consumer's opportunistic drain; the batch consumer's
-    /// awaiting single-pop loop (`pop_one` in `consumer.rs`) keeps the same triple inline for the one-envelope case
-    /// because its no-await-after-lock tail is load-bearing inside a
-    /// `select!` arm — the two sites cross-reference each other.
-    pub(super) async fn drain_up_to(&self, max: usize) -> Vec<Envelope> {
+    /// single-pop loop (`pop_one` in `consumer.rs`) applies the same
+    /// accounting inline.
+    pub(super) fn drain_up_to(&self, max: usize) -> Vec<Envelope> {
         let out = {
-            let mut buf = self.buffer.lock().await;
+            let mut buf = self.buffer();
             let n = buf.len().min(max);
             let mut out = Vec::with_capacity(n);
             for _ in 0..n {
@@ -455,8 +465,8 @@ impl QueueState {
     /// `(ready, in_flight)` as one consistent snapshot. Pops move envelopes
     /// into `in_flight` while holding the buffer lock, so both are read under
     /// it.
-    pub(super) async fn snapshot(&self) -> (u64, u64) {
-        let buf = self.buffer.lock().await;
+    pub(super) fn snapshot(&self) -> (u64, u64) {
+        let buf = self.buffer();
         (buf.len() as u64, self.in_flight.load(Ordering::Acquire))
     }
 }
@@ -496,7 +506,7 @@ mod tests {
 
         // Make room in the live subscriber only, so the publish below can be
         // blocked by `doomed` and nothing else.
-        live.queue().buffer.lock().await.pop_front();
+        live.queue().buffer().pop_front();
         live.queue().space.notify_one();
 
         let publishing = tokio::spawn({
@@ -533,7 +543,7 @@ mod tests {
             .expect("delivery to the live subscriber must succeed");
 
         assert_eq!(
-            live.queue().buffer.lock().await.len(),
+            live.queue().buffer().len(),
             1,
             "the subscriber behind the departed one still receives the message"
         );
@@ -556,7 +566,7 @@ mod tests {
             .broadcast_publish("signals", env(b"x"))
             .await
             .unwrap();
-        assert_eq!(second.queue().buffer.lock().await.len(), 1);
+        assert_eq!(second.queue().buffer().len(), 1);
 
         drop(second);
         assert_eq!(broker.broadcast_subscriber_count("signals"), 0);
@@ -583,7 +593,7 @@ mod tests {
         let queue = broker.declare("t");
         let env = Envelope::new(bytes::Bytes::from_static(b"hello"), HashMap::new());
         broker.enqueue(&queue, env).await.unwrap();
-        let popped = queue.buffer.lock().await.pop_front().unwrap();
+        let popped = queue.buffer().pop_front().unwrap();
         assert_eq!(&popped.payload[..], b"hello");
     }
 
@@ -621,7 +631,7 @@ mod tests {
         assert!(!publish_task.is_finished(), "publisher should be blocked");
 
         // Drain one — publisher must unblock.
-        let _ = queue.buffer.lock().await.pop_front();
+        let _ = queue.buffer().pop_front();
         queue.space.notify_one();
 
         publish_task.await.unwrap().unwrap();

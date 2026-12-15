@@ -227,7 +227,7 @@ mod tests {
             .unwrap();
 
         let queue = broker.lookup("simple-pub").unwrap();
-        let env = queue.buffer.lock().await.pop_front().unwrap();
+        let env = queue.buffer().pop_front().unwrap();
         let decoded: Msg = serde_json::from_slice(&env.payload).unwrap();
         assert_eq!(decoded.id, 7);
         assert!(env.headers.contains_key(X_MESSAGE_ID));
@@ -247,7 +247,7 @@ mod tests {
         let shard_queue = broker
             .lookup(&format!("seq-pub-seq-{expected_shard}"))
             .unwrap();
-        let env = shard_queue.buffer.lock().await.pop_front().unwrap();
+        let env = shard_queue.buffer().pop_front().unwrap();
         assert_eq!(env.headers.get(X_SEQUENCE_KEY).unwrap(), &key);
     }
 
@@ -305,7 +305,7 @@ mod tests {
         assert_eq!(outcome.failed, 0);
 
         let queue = broker.lookup("simple-pub").unwrap();
-        assert_eq!(queue.buffer.lock().await.len(), 5);
+        assert_eq!(queue.buffer().len(), 5);
     }
 
     /// A batch that stops partway reports the failing index and the tail it
@@ -346,7 +346,7 @@ mod tests {
         assert_eq!(f.succeeded() + f.to_republish().len(), messages.len());
 
         let queue = broker.lookup("simple-pub").unwrap();
-        assert_eq!(queue.buffer.lock().await.len(), 2);
+        assert_eq!(queue.buffer().len(), 2);
     }
 
     /// A batch where *nothing* landed is not partial, so it keeps returning
