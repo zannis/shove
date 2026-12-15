@@ -76,6 +76,14 @@ pub(super) struct QueueState {
 }
 
 impl QueueState {
+    /// Wake every consumer parked on `ready`, and leave a permit for one that
+    /// checked the (then-empty) buffer and is about to register as a waiter:
+    /// the check-then-register race `pop_one`'s doc describes.
+    pub(super) fn wake_all(&self) {
+        self.ready.notify_waiters();
+        self.ready.notify_one();
+    }
+
     /// Lock the buffer. Every critical section leaves the deque consistent,
     /// so a guard poisoned by a panicking holder is still sound to use.
     pub(super) fn buffer(&self) -> MutexGuard<'_, VecDeque<Envelope>> {
@@ -359,29 +367,77 @@ impl InMemoryBroker {
     /// Enqueue `env` into `queue`, awaiting space when at capacity. Returns
     /// `Err(ShoveError::Connection)` if the broker's shutdown token fires
     /// before space is available.
+    /// The error a publish waiting for room returns once the broker shuts
+    /// down, counted as a connection error.
+    fn shutdown_error(&self) -> ShoveError {
+        metrics::record_backend_error(
+            metrics::BackendLabel::InMemory,
+            metrics::BackendErrorKind::Connection,
+        );
+        ShoveError::Connection("broker shutdown".into())
+    }
+
     pub(super) async fn enqueue(&self, queue: &QueueState, env: Envelope) -> Result<()> {
+        // Kept apart from `enqueue_many`: a dedicated loop is measurably
+        // cheaper on the single-publish path.
         let mut env = Some(env);
         loop {
             let notified = queue.space.notified();
             tokio::pin!(notified);
             {
                 let mut buf = queue.buffer();
-                if buf.len() < queue.capacity {
-                    buf.push_back(env.take().expect("env consumed only on push"));
+                if buf.len() < queue.capacity
+                    && let Some(env) = env.take()
+                {
+                    buf.push_back(env);
                     drop(buf);
                     queue.ready.notify_one();
                     return Ok(());
                 }
             }
             tokio::select! {
-                _ = &mut notified => continue,
-                _ = self.inner.shutdown.cancelled() => {
-                    metrics::record_backend_error(
-                        metrics::BackendLabel::InMemory,
-                        metrics::BackendErrorKind::Connection,
-                    );
-                    return Err(ShoveError::Connection("broker shutdown".into()));
-                }
+                _ = &mut notified => {}
+                _ = self.inner.shutdown.cancelled() => return Err(self.shutdown_error()),
+            }
+        }
+    }
+
+    /// Append `envs` to `queue` in order, as many per buffer-lock acquisition
+    /// as there is room for, awaiting space only when the queue is full.
+    ///
+    /// One lock and one wake per fill instead of per envelope: with several
+    /// publishers, a lock taken per message is what they contend on. When
+    /// broker shutdown cuts a batch that is waiting for room, the error carries
+    /// how many envelopes landed before it, so a caller can report the rest.
+    pub(super) async fn enqueue_many(
+        &self,
+        queue: &QueueState,
+        envs: impl IntoIterator<Item = Envelope>,
+    ) -> std::result::Result<(), (usize, ShoveError)> {
+        let mut rest = envs.into_iter().peekable();
+        let mut landed: usize = 0;
+        loop {
+            let notified = queue.space.notified();
+            tokio::pin!(notified);
+            let added = {
+                let mut buf = queue.buffer();
+                let room = queue.capacity.saturating_sub(buf.len());
+                let before = buf.len();
+                buf.extend(rest.by_ref().take(room));
+                buf.len().saturating_sub(before)
+            };
+            landed = landed.saturating_add(added);
+            match added {
+                0 => {}
+                1 => queue.ready.notify_one(),
+                _ => queue.wake_all(),
+            }
+            if rest.peek().is_none() {
+                return Ok(());
+            }
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = self.inner.shutdown.cancelled() => return Err((landed, self.shutdown_error())),
             }
         }
     }
@@ -411,16 +467,7 @@ impl InMemoryBroker {
                 buf.push_front(env);
             }
         }
-        // One wake is enough regardless of how many envelopes came back:
-        // `pop_one` loops and re-checks the buffer directly after each pop,
-        // so it drains the rest without needing a notification per envelope.
-        // `notify_waiters` covers a task already parked in
-        // `notified().await`; the extra `notify_one` leaves a stored permit
-        // for one that checked the (then-empty) buffer and is about to
-        // register as a waiter — the same check-then-register race
-        // `pop_one`'s own doc describes.
-        queue.ready.notify_waiters();
-        queue.ready.notify_one();
+        queue.wake_all();
     }
 }
 
@@ -661,5 +708,103 @@ mod tests {
         broker.shutdown();
         let res = publish_task.await.unwrap();
         assert!(matches!(res, Err(ShoveError::Connection(_))));
+    }
+
+    fn numbered(n: u8) -> Vec<Envelope> {
+        (0..n)
+            .map(|i| Envelope::new(bytes::Bytes::from(vec![i]), HashMap::new()))
+            .collect()
+    }
+
+    fn bodies(envs: &[Envelope]) -> Vec<u8> {
+        envs.iter()
+            .filter_map(|e| e.payload.first().copied())
+            .collect()
+    }
+
+    fn broker_with_capacity(capacity: usize) -> InMemoryBroker {
+        InMemoryBroker::with_config(InMemoryConfig {
+            default_capacity: capacity,
+        })
+    }
+
+    #[tokio::test]
+    async fn enqueue_many_appends_every_envelope_in_order() {
+        let broker = broker_with_capacity(16);
+        let queue = broker.declare("many");
+        broker
+            .enqueue_many(&queue, numbered(5))
+            .await
+            .expect("enqueue_many");
+        let drained = queue.drain_up_to(16);
+        assert_eq!(bodies(&drained), vec![0, 1, 2, 3, 4]);
+    }
+
+    /// A batch larger than the free space waits for room and still lands in
+    /// order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn enqueue_many_waits_for_space_and_keeps_order() {
+        let broker = broker_with_capacity(2);
+        let queue = broker.declare("many");
+        let publish = tokio::spawn({
+            let broker = broker.clone();
+            let queue = Arc::clone(&queue);
+            async move { broker.enqueue_many(&queue, numbered(5)).await }
+        });
+        let mut got = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while got.len() < 5 && tokio::time::Instant::now() < deadline {
+            let popped = queue.drain_up_to(1);
+            got.extend(bodies(&popped));
+            for _ in &popped {
+                queue.in_flight.fetch_sub(1, Ordering::Release);
+            }
+            tokio::task::yield_now().await;
+        }
+        publish.await.expect("join").expect("enqueue_many");
+        assert_eq!(got, vec![0, 1, 2, 3, 4]);
+    }
+
+    /// Broker shutdown cuts a batch that is waiting for room; the error says
+    /// how many envelopes landed before it.
+    #[tokio::test]
+    async fn enqueue_many_reports_how_many_landed_when_shutdown_cuts_it() {
+        let broker = broker_with_capacity(2);
+        let queue = broker.declare("many");
+        broker.shutdown();
+        let err = broker
+            .enqueue_many(&queue, numbered(5))
+            .await
+            .expect_err("a shut-down broker cannot take the whole batch");
+        assert_eq!(err.0, 2);
+        assert!(matches!(err.1, ShoveError::Connection(_)));
+        assert_eq!(queue.buffer().len(), 2);
+    }
+
+    /// Every consumer waiting on the queue is woken by a multi-envelope
+    /// batch, as one wake per envelope did before.
+    #[tokio::test]
+    async fn enqueue_many_wakes_every_waiting_consumer() {
+        let broker = broker_with_capacity(16);
+        let queue = broker.declare("many");
+        let first = queue.ready.notified();
+        let second = queue.ready.notified();
+        tokio::pin!(first);
+        tokio::pin!(second);
+        first.as_mut().enable();
+        second.as_mut().enable();
+
+        broker
+            .enqueue_many(&queue, numbered(3))
+            .await
+            .expect("enqueue_many");
+
+        let both = async {
+            first.await;
+            second.await;
+        };
+        tokio::time::timeout(Duration::from_secs(1), both)
+            .await
+            .expect("both waiting consumers must be woken");
     }
 }

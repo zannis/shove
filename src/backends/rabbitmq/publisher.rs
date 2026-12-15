@@ -9,7 +9,6 @@ use lapin::{BasicProperties, Channel};
 use tokio::sync::Mutex;
 
 use tracing::{debug, warn};
-use uuid::Uuid;
 
 use crate::backend::PublisherImpl;
 use crate::backends::rabbitmq::client::RabbitMqClient;
@@ -19,6 +18,7 @@ use crate::backends::rabbitmq::topology::broadcast_exchange;
 use crate::batch::BatchReport;
 use crate::error::{Result, ShoveError};
 use crate::metrics;
+use crate::publisher_internal::new_message_id;
 use crate::publisher_internal::validate_headers;
 use crate::retry::Backoff;
 use crate::topic::Topic;
@@ -87,7 +87,7 @@ impl RabbitMqPublisher {
         let mut headers = headers.unwrap_or_default();
         if !headers.inner().contains_key(MESSAGE_ID_KEY) {
             let mut buf = [0u8; 36];
-            let id = Uuid::new_v4().hyphenated().encode_lower(&mut buf);
+            let id = new_message_id().hyphenated().encode_lower(&mut buf);
             headers.insert(
                 MESSAGE_ID_KEY.into(),
                 AMQPValue::LongString(id.as_bytes().into()),

@@ -10,12 +10,13 @@ use rdkafka::client::ClientContext;
 use rdkafka::error::{KafkaError, KafkaResult, RDKafkaErrorCode};
 use rdkafka::message::{Header, OwnedHeaders};
 use rdkafka::producer::{DeliveryFuture, FutureProducer, FutureRecord, Producer as _};
-use uuid::{Builder, Uuid};
+use uuid::Uuid;
 
 use crate::backend::PublisherImpl;
 use crate::batch::BatchReport;
 use crate::error::Result;
 use crate::metrics;
+use crate::publisher_internal::new_message_id;
 use crate::publisher_internal::validate_headers;
 use crate::retry::Backoff;
 use crate::topic::Topic;
@@ -419,8 +420,7 @@ impl KafkaPublisher {
     }
 
     fn build_headers(extra: Option<&HashMap<String, String>>) -> OwnedHeaders {
-        // rand's thread RNG calls the OS only to reseed, once per 64 KiB of output.
-        let id = Builder::from_random_bytes(rand::random()).into_uuid();
+        let id = new_message_id();
         // perf-K-2: encode UUID into a stack buffer — no heap alloc
         let mut uuid_buf = Uuid::encode_buffer();
         let uuid_str = id.hyphenated().encode_lower(&mut uuid_buf);

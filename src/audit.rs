@@ -7,10 +7,10 @@ use crate::error::ShoveError;
 use crate::handler::MessageHandler;
 use crate::metadata::{DeadMessageMetadata, MessageMetadata};
 use crate::outcome::Outcome;
+use crate::publisher_internal::new_message_id;
 use crate::topic::Topic;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 /// A single audit record capturing one delivery attempt.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,7 +110,7 @@ where
             .headers
             .get("x-trace-id")
             .cloned()
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
+            .unwrap_or_else(|| new_message_id().to_string());
 
         let topic = T::topology().queue().to_owned();
         let payload_clone = message.clone();
@@ -242,6 +242,8 @@ pub use shove_backend::{AuditLog, ShoveAuditHandler};
 
 #[cfg(test)]
 mod tests {
+    use uuid::Uuid;
+
     use super::*;
     use crate::QueueTopology;
     use crate::topology::TopologyBuilder;

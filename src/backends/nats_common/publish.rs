@@ -1,36 +1,20 @@
 use std::collections::HashMap;
 
+use uuid::Uuid;
+
 use async_nats::HeaderMap;
 use async_nats::header::NATS_MESSAGE_ID;
-use uuid::{Builder, Uuid};
 
 #[cfg(feature = "nats")]
 use crate::QueueTopology;
 use crate::error::Result;
+use crate::publisher_internal::new_message_id;
 #[cfg(feature = "nats")]
 use crate::publisher_internal::shard_for_key;
 #[cfg(feature = "nats")]
 use crate::topic::Topic;
 
 use super::headers::{SEQUENCE_KEY_HEADER, header_name, header_value};
-
-/// The `Nats-Msg-Id` of a fresh publish: a version 4 UUID built from random
-/// bytes the thread-local CSPRNG draws.
-///
-/// JetStream de-duplicates on the id, so a party that can publish to the stream
-/// and predict an id could publish it ahead of the message and have the message
-/// dropped as a duplicate. A CSPRNG draw gives away nothing about the next one,
-/// and the generator reseeds from the OS now and then, so a publish makes no
-/// call to the OS of its own. The id is a plain string, so a retry copy's
-/// `-r{n}` and a dead letter's `-dlq` extend it as they extend any id.
-///
-/// `rand`'s `ThreadRng` is not reseeded on `fork`, so a child process forked
-/// from a thread that has drawn ids repeats the ids that thread draws next,
-/// and JetStream drops the later publish of a pair inside its duplicate
-/// window.
-fn new_message_id() -> Uuid {
-    Builder::from_random_bytes(rand::random()).into_uuid()
-}
 
 /// Resolve the publish subject and, on a sequenced topic, the sequence key.
 ///

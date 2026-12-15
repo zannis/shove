@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use uuid::Uuid;
@@ -6,7 +7,7 @@ use crate::Topic;
 use crate::backend::PublisherImpl;
 use crate::batch::BatchReport;
 use crate::error::{Result, ShoveError};
-use crate::publisher_internal::{shard_for_key, validate_headers};
+use crate::publisher_internal::{new_message_id, shard_for_key, validate_headers};
 
 use super::client::{Envelope, InMemoryBroker};
 use super::constants::{X_MESSAGE_ID, X_SEQUENCE_KEY};
@@ -36,11 +37,8 @@ impl InMemoryPublisher {
             // to each live subscriber's own buffer, or nowhere if there are
             // none. `.broadcast()` forbids sequencing and a DLQ at build time,
             // so neither branch below can apply.
-            headers
-                .entry(X_MESSAGE_ID.to_string())
-                .or_insert_with(|| Uuid::new_v4().to_string());
             self.broker
-                .broadcast_publish(topology.queue(), Envelope::new(payload, headers))
+                .broadcast_publish(topology.queue(), stamped(payload, headers))
                 .await?;
             return Ok(());
         }
@@ -56,20 +54,16 @@ impl InMemoryPublisher {
             let key = key_fn(message);
             let shard = shard_index(&key, seq.routing_shards());
             headers.insert(X_SEQUENCE_KEY.to_string(), key);
-            InMemoryTopologyDeclarer::shard_queue_name(topology.queue(), shard)
+            Cow::Owned(InMemoryTopologyDeclarer::shard_queue_name(
+                topology.queue(),
+                shard,
+            ))
         } else {
-            topology.queue().to_string()
+            Cow::Borrowed(topology.queue())
         };
 
         let queue = self.broker.lookup(&queue_name)?;
-
-        headers
-            .entry(X_MESSAGE_ID.to_string())
-            .or_insert_with(|| Uuid::new_v4().to_string());
-
-        self.broker
-            .enqueue(&queue, Envelope::new(payload, headers))
-            .await
+        self.broker.enqueue(&queue, stamped(payload, headers)).await
     }
 }
 
@@ -107,13 +101,62 @@ impl InMemoryPublisher {
         &self,
         messages: &[T::Message],
     ) -> BatchReport {
-        for (i, message) in messages.iter().enumerate() {
-            if let Err(e) = self.publish_one::<T>(message, HashMap::new()).await {
-                return BatchReport::prefix(i, messages.len(), e);
+        let topology = T::topology();
+        // Sequenced messages route to per-key shards and broadcast ones to
+        // each subscriber, so only a plain queue takes the whole batch at once.
+        if topology.broadcast() || topology.sequencing().is_some() {
+            for (i, message) in messages.iter().enumerate() {
+                if let Err(e) = self.publish_one::<T>(message, HashMap::new()).await {
+                    return BatchReport::prefix(i, messages.len(), e);
+                }
+            }
+            return BatchReport::all_succeeded();
+        }
+
+        let queue = match self.broker.lookup(topology.queue()) {
+            Ok(queue) => queue,
+            Err(e) => return BatchReport::prefix(0, messages.len(), e),
+        };
+        // Encoded a chunk at a time, so a batch waiting on a full queue holds
+        // one chunk of encoded messages rather than all of them.
+        let mut landed: usize = 0;
+        for chunk in messages.chunks(ENCODE_CHUNK) {
+            let mut envs = Vec::with_capacity(chunk.len());
+            let mut encode_err = None;
+            for message in chunk {
+                match <T::Codec as crate::Codec<T::Message>>::encode_bytes(message) {
+                    Ok(payload) => envs.push(stamped(payload, HashMap::new())),
+                    Err(e) => {
+                        encode_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            let encoded = envs.len();
+            if let Err((in_chunk, e)) = self.broker.enqueue_many(&queue, envs).await {
+                return BatchReport::prefix(landed.saturating_add(in_chunk), messages.len(), e);
+            }
+            landed = landed.saturating_add(encoded);
+            if let Some(e) = encode_err {
+                return BatchReport::prefix(landed, messages.len(), e);
             }
         }
         BatchReport::all_succeeded()
     }
+}
+
+/// Messages encoded per `enqueue_many` call in a batch publish.
+const ENCODE_CHUNK: usize = 256;
+
+/// An envelope for `payload`, stamped with a fresh message id unless the
+/// caller supplied one.
+fn stamped(payload: bytes::Bytes, mut headers: HashMap<String, String>) -> Envelope {
+    if !headers.contains_key(X_MESSAGE_ID) {
+        let mut buf = Uuid::encode_buffer();
+        let id = new_message_id().hyphenated().encode_lower(&mut buf);
+        headers.insert(X_MESSAGE_ID.to_string(), id.to_owned());
+    }
+    Envelope::new(payload, headers)
 }
 
 impl PublisherImpl for InMemoryPublisher {
@@ -372,5 +415,87 @@ mod tests {
         let a1 = shard_index("hello", 16);
         let a2 = shard_index("hello", 16);
         assert_eq!(a1, a2);
+    }
+
+    /// JSON, except that message 300 refuses to encode.
+    struct FailsAt300;
+    impl crate::Codec<Msg> for FailsAt300 {
+        const NAME: &'static str = "fails-at-300";
+        fn encode(value: &Msg) -> Result<Vec<u8>> {
+            if value.id == 300 {
+                return Err(ShoveError::Codec {
+                    codec: Self::NAME,
+                    source: "message 300 does not encode".into(),
+                });
+            }
+            <crate::JsonCodec as crate::Codec<Msg>>::encode(value)
+        }
+        fn decode(bytes: &[u8]) -> Result<Msg> {
+            <crate::JsonCodec as crate::Codec<Msg>>::decode(bytes)
+        }
+    }
+
+    struct FailsAt300Topic;
+    impl TopicTrait for FailsAt300Topic {
+        type Message = Msg;
+        type Codec = FailsAt300;
+        fn topology() -> &'static QueueTopology {
+            static T: OnceLock<QueueTopology> = OnceLock::new();
+            T.get_or_init(|| TopologyBuilder::new("fails-at-300").build())
+        }
+    }
+
+    /// An encode failure deep in a large batch still reports exactly the
+    /// messages before it as published, and leaves only those on the queue.
+    #[tokio::test]
+    async fn publish_batch_reports_an_encode_failure_at_its_index() {
+        let broker = InMemoryBroker::new();
+        setup::<FailsAt300Topic>(&broker).await;
+        let publisher = InMemoryPublisher::new(broker.clone());
+        let messages: Vec<Msg> = (0..1000).map(|id| Msg { id }).collect();
+        let outcome = publisher
+            .publish_batch_report::<FailsAt300Topic>(&messages)
+            .await
+            .resolve(messages.len());
+
+        assert_eq!(outcome.succeeded, 300);
+        let Err(ShoveError::PartialBatch(f)) = outcome.result else {
+            panic!("expected a PartialBatch");
+        };
+        assert_eq!(f.failed(), &[300]);
+        assert_eq!(f.unattempted().len(), 699);
+        assert!(matches!(f.source(), ShoveError::Codec { .. }));
+        let queue = broker.lookup("fails-at-300").unwrap();
+        assert_eq!(queue.buffer().len(), 300);
+    }
+
+    /// A batch far larger than the queue lands whole and in order while a
+    /// consumer drains it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn publish_batch_larger_than_the_queue_lands_in_order() {
+        let capacity = NonZeroUsize::new(8).expect("8 is non-zero");
+        let broker =
+            InMemoryBroker::with_config(InMemoryConfig::default().with_default_capacity(capacity));
+        setup::<SimpleTopic>(&broker).await;
+        let queue = broker.lookup("simple-pub").unwrap();
+        let publisher = InMemoryPublisher::new(broker.clone());
+        let publish = tokio::spawn(async move {
+            let messages: Vec<Msg> = (0..1000).map(|id| Msg { id }).collect();
+            publisher.publish_batch::<SimpleTopic>(&messages).await
+        });
+        let mut got = Vec::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while got.len() < 1000 && tokio::time::Instant::now() < deadline {
+            for env in queue.drain_up_to(8) {
+                let msg: Msg = serde_json::from_slice(&env.payload).unwrap();
+                got.push(msg.id);
+                queue
+                    .in_flight
+                    .fetch_sub(1, std::sync::atomic::Ordering::Release);
+            }
+            tokio::task::yield_now().await;
+        }
+        publish.await.unwrap().unwrap();
+        assert_eq!(got, (0..1000).collect::<Vec<_>>());
     }
 }
