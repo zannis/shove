@@ -29,7 +29,7 @@ use rdkafka::{ClientConfig, ClientContext, Offset, Statistics, TopicPartitionLis
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use uuid::{Builder, Uuid};
+use uuid::Uuid;
 
 use crate::backend::ConsumerOptionsInner as ConsumerOptions;
 use crate::backend::batch_consumer::settling::{
@@ -51,6 +51,7 @@ use crate::handler::{BatchMessageHandler, MessageHandler};
 use crate::metadata::{DeadMessageMetadata, MessageMetadata};
 use crate::metrics;
 use crate::outcome::Outcome;
+use crate::publisher_internal::new_message_id;
 use crate::retry::Backoff;
 use crate::routing::{PoisonedKeys, RetryDecision, decide_retry};
 use crate::topic::{NotSequenced, SequencedTopic, Topic};
@@ -1367,8 +1368,7 @@ fn copy_message_id(base: &str, hop: Hop) -> String {
     match hop {
         Hop::Retry(attempt) => format!("{base}-r{attempt}"),
         Hop::Defer => {
-            // rand's thread RNG calls the OS only to reseed, once per 64 KiB of output.
-            let id = Builder::from_random_bytes(rand::random()).into_uuid();
+            let id = new_message_id();
             let mut buf = Uuid::encode_buffer();
             let uuid = id.hyphenated().encode_lower(&mut buf);
             format!("{base}-d{uuid}")

@@ -2,13 +2,13 @@ use std::collections::HashMap;
 
 use uuid::Uuid;
 
-use crate::publisher_internal::new_message_id;
 use async_nats::HeaderMap;
 use async_nats::header::NATS_MESSAGE_ID;
 
 #[cfg(feature = "nats")]
 use crate::QueueTopology;
 use crate::error::Result;
+use crate::publisher_internal::new_message_id;
 #[cfg(feature = "nats")]
 use crate::publisher_internal::shard_for_key;
 #[cfg(feature = "nats")]

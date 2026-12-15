@@ -76,6 +76,14 @@ pub(super) struct QueueState {
 }
 
 impl QueueState {
+    /// Wake every consumer parked on `ready`, and leave a permit for one that
+    /// checked the (then-empty) buffer and is about to register as a waiter:
+    /// the check-then-register race `pop_one`'s doc describes.
+    pub(super) fn wake_all(&self) {
+        self.ready.notify_waiters();
+        self.ready.notify_one();
+    }
+
     /// Lock the buffer. Every critical section leaves the deque consistent,
     /// so a guard poisoned by a panicking holder is still sound to use.
     pub(super) fn buffer(&self) -> MutexGuard<'_, VecDeque<Envelope>> {
@@ -359,7 +367,19 @@ impl InMemoryBroker {
     /// Enqueue `env` into `queue`, awaiting space when at capacity. Returns
     /// `Err(ShoveError::Connection)` if the broker's shutdown token fires
     /// before space is available.
+    /// The error a publish waiting for room returns once the broker shuts
+    /// down, counted as a connection error.
+    fn shutdown_error(&self) -> ShoveError {
+        metrics::record_backend_error(
+            metrics::BackendLabel::InMemory,
+            metrics::BackendErrorKind::Connection,
+        );
+        ShoveError::Connection("broker shutdown".into())
+    }
+
     pub(super) async fn enqueue(&self, queue: &QueueState, env: Envelope) -> Result<()> {
+        // Kept apart from `enqueue_many`: a dedicated loop is measurably
+        // cheaper on the single-publish path.
         let mut env = Some(env);
         loop {
             let notified = queue.space.notified();
@@ -376,14 +396,8 @@ impl InMemoryBroker {
                 }
             }
             tokio::select! {
-                _ = &mut notified => continue,
-                _ = self.inner.shutdown.cancelled() => {
-                    metrics::record_backend_error(
-                        metrics::BackendLabel::InMemory,
-                        metrics::BackendErrorKind::Connection,
-                    );
-                    return Err(ShoveError::Connection("broker shutdown".into()));
-                }
+                _ = &mut notified => {}
+                _ = self.inner.shutdown.cancelled() => return Err(self.shutdown_error()),
             }
         }
     }
@@ -398,7 +412,7 @@ impl InMemoryBroker {
     pub(super) async fn enqueue_many(
         &self,
         queue: &QueueState,
-        envs: Vec<Envelope>,
+        envs: impl IntoIterator<Item = Envelope>,
     ) -> std::result::Result<(), (usize, ShoveError)> {
         let mut rest = envs.into_iter().peekable();
         let mut landed: usize = 0;
@@ -416,25 +430,14 @@ impl InMemoryBroker {
             match added {
                 0 => {}
                 1 => queue.ready.notify_one(),
-                // `notify_waiters` wakes every consumer already parked; the
-                // `notify_one` keeps a permit for one about to register.
-                _ => {
-                    queue.ready.notify_waiters();
-                    queue.ready.notify_one();
-                }
+                _ => queue.wake_all(),
             }
             if rest.peek().is_none() {
                 return Ok(());
             }
             tokio::select! {
                 _ = &mut notified => {}
-                _ = self.inner.shutdown.cancelled() => {
-                    metrics::record_backend_error(
-                        metrics::BackendLabel::InMemory,
-                        metrics::BackendErrorKind::Connection,
-                    );
-                    return Err((landed, ShoveError::Connection("broker shutdown".into())));
-                }
+                _ = self.inner.shutdown.cancelled() => return Err((landed, self.shutdown_error())),
             }
         }
     }
@@ -464,16 +467,7 @@ impl InMemoryBroker {
                 buf.push_front(env);
             }
         }
-        // One wake is enough regardless of how many envelopes came back:
-        // `pop_one` loops and re-checks the buffer directly after each pop,
-        // so it drains the rest without needing a notification per envelope.
-        // `notify_waiters` covers a task already parked in
-        // `notified().await`; the extra `notify_one` leaves a stored permit
-        // for one that checked the (then-empty) buffer and is about to
-        // register as a waiter — the same check-then-register race
-        // `pop_one`'s own doc describes.
-        queue.ready.notify_waiters();
-        queue.ready.notify_one();
+        queue.wake_all();
     }
 }
 

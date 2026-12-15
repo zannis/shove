@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+use uuid::Uuid;
+
 use crate::Topic;
 use crate::backend::PublisherImpl;
 use crate::batch::BatchReport;
@@ -140,9 +142,11 @@ impl InMemoryPublisher {
 /// An envelope for `payload`, stamped with a fresh message id unless the
 /// caller supplied one.
 fn stamped(payload: bytes::Bytes, mut headers: HashMap<String, String>) -> Envelope {
-    headers
-        .entry(X_MESSAGE_ID.to_string())
-        .or_insert_with(|| new_message_id().to_string());
+    if !headers.contains_key(X_MESSAGE_ID) {
+        let mut buf = Uuid::encode_buffer();
+        let id = new_message_id().hyphenated().encode_lower(&mut buf);
+        headers.insert(X_MESSAGE_ID.to_string(), id.to_owned());
+    }
     Envelope::new(payload, headers)
 }
 

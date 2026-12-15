@@ -8,7 +8,6 @@ use lapin::types::{AMQPValue, FieldTable};
 use lapin::{BasicProperties, Channel};
 use tokio::sync::Mutex;
 
-use crate::publisher_internal::new_message_id;
 use tracing::{debug, warn};
 
 use crate::backend::PublisherImpl;
@@ -19,6 +18,7 @@ use crate::backends::rabbitmq::topology::broadcast_exchange;
 use crate::batch::BatchReport;
 use crate::error::{Result, ShoveError};
 use crate::metrics;
+use crate::publisher_internal::new_message_id;
 use crate::publisher_internal::validate_headers;
 use crate::retry::Backoff;
 use crate::topic::Topic;

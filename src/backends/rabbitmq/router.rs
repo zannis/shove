@@ -4,12 +4,11 @@ use lapin::options::{BasicAckOptions, BasicNackOptions};
 use lapin::types::{AMQPValue, FieldTable};
 use tracing::{debug, error, warn};
 
-use crate::publisher_internal::new_message_id;
-
 use crate::backends::rabbitmq::headers::{MESSAGE_ID_KEY, RETRY_COUNT_KEY};
 use crate::backends::rabbitmq::publisher::ChannelPublisher;
 use crate::error::{Result, ShoveError};
 use crate::metrics;
+use crate::publisher_internal::new_message_id;
 use crate::routing::hold_index;
 use crate::topology::QueueTopology;
 
