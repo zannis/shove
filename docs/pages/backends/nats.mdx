@@ -1,3 +1,7 @@
+---
+description: "Use NATS JetStream from Rust with shove: durable streams, typed topics, per-key ordering, retries, DLQs and autoscaling consumer groups."
+---
+
 # NATS JetStream
 
 The marker is `NatsJetStream`. It was named `Nats` before 0.18.0; `Nats` remains as a deprecated alias, so existing code compiles with a warning. Replace `Broker::<Nats>`, `ConsumerOptions::<Nats>` and `shove::Nats` with `NatsJetStream`. The plain-NATS backend without JetStream is [Core NATS](/backends/nats-core).

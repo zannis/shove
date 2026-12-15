@@ -1,3 +1,7 @@
+---
+description: "Rust Kafka example: publish and consume typed messages through a shove consumer group, with retry topics and partition assignment."
+---
+
 # Kafka — Basic
 
 Use this as your starting point for Kafka integration. Three `OrderCreated` messages are published and consumed via a coordinated consumer group, showing how `shove`'s generic `Broker\<Kafka\>` API maps to rdkafka producers, consumer groups, and partition assignment — including how hold queues are implemented as separate Kafka topics.

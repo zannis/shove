@@ -1,3 +1,7 @@
+---
+description: "Rust AWS SQS FIFO example: sequenced delivery with shove, comparing the Skip and FailAll failure policies."
+---
+
 # SQS — Sequenced Pubsub
 
 Use this when you need to verify sequenced delivery semantics on SQS: `SequenceFailure::Skip` lets a sequence continue after one bad message; `SequenceFailure::FailAll` quarantines the rest. The example asserts exact totals for both policies, giving you a concrete end-to-end test you can run against LocalStack before deploying to AWS.

@@ -1,3 +1,7 @@
+---
+description: "The Broker<B> pattern: write Rust topics and handlers once, then switch between Kafka, RabbitMQ, NATS, SQS, Redis and in-process by changing one type."
+---
+
 # The Broker\<B\> Pattern
 
 The central value of `shove` is portability: write your topic definitions, handler logic, and consumer registrations once — then run the same code against an in-process broker in tests and a real broker in production. Swapping backends means changing one marker type and one config struct. Nothing else changes.

@@ -1,3 +1,7 @@
+---
+description: "Rust example: decode Confluent Schema Registry messages in a Kafka consumer built with shove."
+---
+
 # Kafka — Schema Registry
 
 Configure a Kafka consumer to decode [Confluent Schema Registry](https://docs.confluent.io/platform/current/schema-registry/index.html)-framed messages, and a publisher to produce them. On each consumed message the consumer strips the wire frame (magic byte `0x00` + big-endian schema id), resolves the schema from the registry (cached in memory), validates the schema subject against the accepted set, then delegates to the topic's `Codec` for the actual payload decode. On the produce side, an opt-in publisher wraps each encoded payload in the same frame — see [Producing SR-framed messages](#producing-sr-framed-messages).

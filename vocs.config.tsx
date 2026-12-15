@@ -2,12 +2,26 @@ import { defineConfig } from 'vocs'
 import { llmsIncludes } from './scripts/llms-includes'
 
 const siteUrl = 'https://shove.rs'
+const description =
+  'Type-safe async pub/sub for Rust on RabbitMQ, AWS SNS+SQS, NATS JetStream, Core NATS, Apache Kafka, Redis/Valkey Streams, or in-process.'
+
+const softwareJsonLd = JSON.stringify({
+  '@context': 'https://schema.org',
+  '@type': 'SoftwareSourceCode',
+  name: 'shove',
+  description,
+  url: siteUrl,
+  codeRepository: 'https://github.com/zannis/shove',
+  programmingLanguage: 'Rust',
+  runtimePlatform: 'Tokio',
+  license: 'https://opensource.org/licenses/MIT',
+  sameAs: ['https://crates.io/crates/shove', 'https://docs.rs/shove'],
+})
 
 export default defineConfig({
   title: 'shove',
-  titleTemplate: '%s · shove',
-  description:
-    'Type-safe async pub/sub for Rust on RabbitMQ, AWS SNS+SQS, NATS JetStream, Core NATS, Apache Kafka, Redis/Valkey Streams, or in-process.',
+  titleTemplate: '%s · shove, Rust pub/sub',
+  description,
   iconUrl: { light: '/shove-icon.svg', dark: '/shove-icon-dark.svg' },
   logoUrl: { light: '/shove-lockup.svg', dark: '/shove-lockup-dark.svg' },
   ogImageUrl: `${siteUrl}/og-image.png`,
@@ -22,6 +36,9 @@ export default defineConfig({
       <>
         <link rel="canonical" href={canonical} />
         <meta property="og:url" content={canonical} />
+        {path === '/' && (
+          <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: softwareJsonLd }} />
+        )}
       </>
     )
   },

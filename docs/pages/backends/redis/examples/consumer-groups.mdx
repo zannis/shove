@@ -1,3 +1,7 @@
+---
+description: "Rust Redis Streams example: a shove consumer group with two to four workers draining a batch of jobs."
+---
+
 # Redis — Consumer Groups
 
 Registers a single coordinated consumer group with `min_consumers=2, max_consumers=4`, publishes a batch of twenty work items, and lets the group drain them on Ctrl-C (or a 30 s timeout). Demonstrates the `RedisConsumerGroupConfig` builder shape that mirrors every other coordinated-group backend in shove.

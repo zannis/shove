@@ -1,7 +1,7 @@
 [package]
 name = "shove"
 version = "0.17.0"
-description = "Async tasks via pubsub on steroids. Comes with built-in support for complex queue configurations, audit logs, autoscaling consumer groups and more."
+description = "Type-safe async pub/sub for Rust: one API over Kafka, RabbitMQ, NATS, AWS SNS+SQS, Redis/Valkey Streams and in-process, with retries, DLQs, ordering and autoscaling."
 edition = "2024"
 rust-version = "1.91"
 authors = ["Zannis Kalampoukis <zkalampoukis@gmail.com>"]
@@ -9,8 +9,8 @@ license = "MIT"
 repository = "https://github.com/zannis/shove"
 homepage = "https://shove.rs"
 documentation = "https://docs.rs/shove"
-keywords = ["messaging", "rabbitmq", "pubsub", "consumer-groups", "autoscaling"]
-categories = ["asynchronous"]
+keywords = ["pubsub", "kafka", "rabbitmq", "nats", "sqs"]
+categories = ["asynchronous", "network-programming"]
 
 # This list must live in [package] to have any packaging effect: it
 # previously sat below the docs.rs metadata table header, where TOML scoped

@@ -1,3 +1,7 @@
+---
+description: "Autoscale Rust message consumers with shove: min/max-bounded consumer groups that grow and shrink with queue depth on Kafka, RabbitMQ, NATS and Redis."
+---
+
 # Consumer Groups & Autoscaling
 
 When your topic fills up faster than one consumer can drain it, you add consumers. When traffic drops off at night and you don't need ten idle workers, the autoscaler removes them. `broker.consumer_group()` is `shove`'s answer to both: a coordinated, min/max-bounded group of consumers that the autoscaler can grow or shrink based on queue depth. Available on RabbitMQ, NATS JetStream, Apache Kafka, Redis Streams, and InMemory.

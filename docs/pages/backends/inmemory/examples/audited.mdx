@@ -1,3 +1,7 @@
+---
+description: "Rust example: add audit logging (trace IDs, outcomes, handler duration) to an existing shove handler on the in-process backend."
+---
+
 # InMemory — Audited Consumer
 
 Use this when you want to add audit logging — trace IDs, outcomes, handler duration — to an existing handler without changing its logic. The `Audited` decorator wraps any `MessageHandler` transparently; this example shows the wiring with no external services required.

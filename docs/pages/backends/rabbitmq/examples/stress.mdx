@@ -1,3 +1,7 @@
+---
+description: "Rust benchmark: measure RabbitMQ consumer throughput with shove on your hardware and compare it to the in-process baseline."
+---
+
 # RabbitMQ — Stress
 
 Use this to measure RabbitMQ throughput on your own hardware and compare it against the [InMemory baseline](/backends/inmemory/examples/stress) to quantify the AMQP round-trip cost. The harness sweeps handler profiles and consumer counts, making it straightforward to find the prefetch and concurrency configuration that maximises throughput for your workload.

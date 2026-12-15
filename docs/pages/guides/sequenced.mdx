@@ -1,3 +1,7 @@
+---
+description: "Strict per-key message ordering in Rust: shove's sequenced topics deliver same-key messages one at a time, in publish order, with failure policies."
+---
+
 # Sequenced Topics
 
 Some messages depend on each other. A ledger entry assumes the previous balance was applied. A state-machine transition assumes the entity is in the right prior state. An audit record references the preceding record's hash. When processing message N assumes message N−1 has already been applied, you need `shove`'s sequenced delivery: messages with the same key arrive one at a time, in strict publish order.

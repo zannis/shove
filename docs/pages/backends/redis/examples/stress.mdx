@@ -1,3 +1,7 @@
+---
+description: "Rust benchmark: measure Redis Streams throughput with shove."
+---
+
 # Redis — Stress
 
 Throughput benchmark for the Redis backend. Publishes a configurable burst of messages on a non-sequenced topic and consumes them through a coordinated consumer group with concurrent processing. Useful for sanity-checking client tuning (`prefetch_count`, `max_consumers`, `response_timeout`) against your Redis or Valkey deployment before rolling production traffic.

@@ -1,3 +1,7 @@
+---
+description: "Add audit logging to Rust message handlers with shove's Audited wrapper: trace IDs, outcomes and durations for every delivery, on any backend."
+---
+
 # Audit Logging
 
 Compliance requirements, fraud investigation, and debugging all share the same need: a durable record of what happened, when, and what the outcome was. `shove` provides a transparent wrapper — `Audited\<H, A\>` — that captures this for every handler invocation, regardless of backend. The wrapper is a drop-in: it implements `MessageHandler\<T\>` with the same associated `Context` type as the inner handler, so it fits anywhere a handler fits.

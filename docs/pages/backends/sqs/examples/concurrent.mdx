@@ -1,3 +1,7 @@
+---
+description: "Rust AWS SQS example: size prefetch and concurrency for I/O-bound SQS handlers with shove."
+---
+
 # SQS — Concurrent Pubsub
 
 Use this when sizing the prefetch and concurrency configuration for SQS I/O-bound handlers. The example shows the throughput improvement from enabling concurrent processing, and highlights the SQS-specific constraint: `ReceiveMessage` returns at most 10 messages per call, so the maximum useful prefetch is lower than for AMQP backends.

@@ -1,3 +1,7 @@
+---
+description: "Rust AWS SQS example: watch a pool of shove poll workers drain an SQS queue over time."
+---
+
 # SQS — Consumer Groups
 
 Use this when you want to observe how a pool of SQS poll workers drains a queue over time. Because SQS has no broker-side coordinated-group primitive, the registry spawns independent consumers; the example shows how to monitor `messages_ready` and `messages_not_visible` as the backlog drains — useful for sizing your worker pool before adding the autoscaler.

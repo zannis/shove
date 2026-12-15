@@ -1,3 +1,7 @@
+---
+description: "How shove encodes messages on the wire: JSON by default, plus protobuf, SBE and custom codecs, chosen per topic as an associated type."
+---
+
 # Codecs
 
 A codec controls how a topic's messages cross the wire. Every topic carries a `Codec` associated type that decides how `T::Message` is encoded on `publish` and decoded on `consume`. The default is JSON, which means existing code keeps working without any changes; opting into a different encoding is a one-line edit on the topic definition.

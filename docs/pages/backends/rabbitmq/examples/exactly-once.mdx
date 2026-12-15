@@ -1,3 +1,7 @@
+---
+description: "Rust RabbitMQ example: exactly-once processing with shove's transactional consumer, for handlers with irreversible side effects."
+---
+
 # RabbitMQ — Exactly-Once
 
 Use this when you need to eliminate duplicate deliveries for handlers with irreversible side effects — payment charges, outbound notifications, external API calls without idempotency tokens. The example shows how a single `with_exactly_once()` call wraps every routing decision in an AMQP transaction, covering all three routing paths: ack, retry-then-ack, and reject-to-DLQ.
