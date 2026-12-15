@@ -66,7 +66,7 @@ MATRIX=(
 # group assembles in the first handful of messages, and the byte cap still
 # binds the 64 KiB leg at 49 152, so that leg is unchanged. The row records
 # `drain.corpus`, so the deviation is in the document rather than only here,
-# and the charts name the backend whose corpus differs.
+# and the performance page names the backend whose corpus differs.
 #
 # This is a per-backend corpus, not a second matrix: every other knob is
 # shared, so the flows and the axes stay comparable.
@@ -104,7 +104,7 @@ SQS_FIFO_MESSAGES=100
 # At 32 GiB the 64 KiB leg is 524 288 messages. The published in-process leg
 # carries the cap: all twelve 64 KiB drain rows land in 3.4-9.1 s and publish.
 # Resident cost is ~34 GB of the 64 GB host. A cell that lands under the floor
-# on faster hardware is withheld and captioned, which loses one bar rather
+# on faster hardware is not plotted, which loses one bar rather
 # than the pass.
 #
 # It moves the 1 KiB leg as well, and that is intended rather than incidental:

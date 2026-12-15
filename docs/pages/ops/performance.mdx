@@ -1,27 +1,47 @@
 ---
-description: "Tune Rust pub/sub throughput with shove: prefetch, worker count and concurrency, with benchmark charts for RabbitMQ, NATS, SQS and Redis."
+description: "Tune Rust pub/sub throughput with shove: prefetch, worker count and concurrency, with benchmark charts for RabbitMQ, NATS and Redis."
 ---
 
 # Performance Tuning
 
-Most `shove` performance questions resolve to four levers: prefetch count, worker count, the concurrent-processing flag, and (negatively) transactional mode. Knowing which lever to pull first — and which to ignore — is what this page is for. The charts below are generated from a committed results document, and each carries its own provenance (shove version, generation date, hardware) in the caption; always measure on your own hardware and workload.
+Most `shove` performance questions resolve to four levers: prefetch count, worker count, the concurrent-processing flag, and (negatively) transactional mode. Knowing which lever to pull first — and which to ignore — is what this page is for. The charts below are generated from a committed results document, and each carries its own provenance (shove version, CPU, measurement date) in its footer; always measure on your own hardware and workload.
 
 ## Benchmarks
 
-Two conventions hold across every chart. A cell with no bar carries an explicit
-`n/s` marker — never a zero, never a silently missing bar — and the chart's own
-caption names why that cell has none: a window too short to publish as a rate, a
-cell that failed to run, or a flow the backend cannot do at all (`HasBroadcast` /
+Each chart carries only its title, a one-line subtitle (the flow, the payload,
+and whether higher or lower is better), its axes and legend, and a footer with
+the shove version, the CPU, the measurement date and a link back to this page.
+Everything else you need to read a chart is stated on this page, under the chart
+it applies to.
+
+A few conventions hold across every chart. A backend with no publishable value
+in a chart is left out of it: a line chart draws no line and no legend entry for
+it, and a bar chart draws no group. A line breaks at a consumer count with no
+publishable value rather than bridging it, and a bar chart marks a missing bar
+with an explicit `n/s`, never a zero. Neither means "not supported" on its own:
+the cell may have run in a window too short to publish as a rate, failed to run,
+or be a flow the backend cannot do at all (`HasBroadcast` /
 `HasCoordinatedGroups` gate SQS's broadcast and consumer-group flows at compile
-time). So `n/s` on its own does not mean "not supported"; the note beside it says
-which of those it is. And a backend the results document does not contain is
-never plotted, so absence from a chart means "not measured here", not "slow".
+time). The notes under each chart say which. A backend the results document
+does not contain is never plotted, so absence from a chart means "not measured
+here", not "slow".
+
+The throughput charts publish drains only. Each point is the processing rate of
+the consumers from the moment every worker was assigned until 90 % of a corpus,
+published before they started, had been consumed; no producer ran in the window.
+A rung of the offered-load ladder contains the harness's own producer, so it
+never supplies a throughput point. A window under 1 s is too short to publish
+as a rate, even a lower bound, so such a cell is not plotted. Redeliveries are
+counted once.
 
 The document these charts render from measures six backends: **in-process**,
-**NATS JetStream**, **core NATS**, **RabbitMQ**, **Redis** and **SQS**. It was measured on shove 0.18.0 on 2026-12-15, on an
-Apple M4 Max (16 cores, 64 GB) running macOS 26.6.2, in one overnight pass on
-AC power with Low Power Mode off. Every run was measured on the same host: the
-harness refuses to merge runs from different hosts into one document.
+**NATS JetStream**, **core NATS**, **RabbitMQ**, **Redis** and **SQS**. It was
+measured on shove 0.18.0 on 2026-12-15, on an Apple M4 Max (16 cores, 64 GB)
+running macOS 26.6.2, built with rustc 1.91.1 (ed61e7d7e 2025-11-07), in one
+overnight pass on AC power with Low Power Mode off. Every run was measured on
+the same host: the harness refuses to merge runs from different hosts into one
+document. Every row ran the `zero (no-op)` handler, so the charts publish
+shove's own ceiling, not handler throughput.
 
 **Kafka is not in the 0.18.0 document.** shove's Kafka client builds its
 producer at the first publish, so a measured cell pays that one-off setup
@@ -35,18 +55,28 @@ by design, and run a reduced corpus: 60,000 messages per drain at 64 B and
 under the 3 GiB byte cap, 3,145,728 at 1 KiB (six million in-process, whose
 cap is 32 GiB). At 64 KiB SQS drains the same 49,152 as every containerised
 backend, against 524,288 in-process. Its sequenced cells run 100 messages per
-worker instead of 5,000. The rows and the charts record both (see the benchmark
-runbook's "The SQS corpus deviation"). A smaller corpus is a shorter window and
-a noisier estimate, not a different measurement.
+worker instead of 5,000. The rows record both (see the benchmark runbook's "The
+SQS corpus deviation"). A smaller corpus is a shorter window and a noisier
+estimate, not a different measurement.
 
-**Core NATS** (`NatsCore`) keeps nothing for a consumer that is not yet
+`sqs` is on no chart. Its numbers describe LocalStack, not the AWS service, so
+they are stated here rather than drawn beside the other backends. SQS has no
+coordinated consumer groups, so its parallel consume is the `supervisor` flow,
+the same `run` primitive every other backend measures as `consume_parallel`.
+LocalStack drains the `supervisor` flow at about 2,300-2,800 msg/s at 64 B and
+1 KiB, at any of one to eight consumers, and 1,400-2,200 msg/s at 64 KiB. The
+`consume_batch` drain, clamped to `ReceiveMessage`'s ten messages per batch,
+runs 2,900-3,800 msg/s at 64 B, 3,000-3,600 at 1 KiB and 1,600-2,600 at 64 KiB.
+That flat profile is LocalStack's own ceiling, not SQS's.
+
+**Core NATS** (`NatsCore`, `nats-core` in the charts) keeps nothing for a consumer that is not yet
 listening, so a corpus published before the consumers start is never delivered
 and a drain would measure nothing. Its consume flows are measured on the
 offered-load ladder only, by design: it has ladder rows for `consume_parallel`
 and `consume_batch`, plus `publish_single`, `publish_batch` and `broadcast`
 rows, and no drain rows. It appears in the dispatch-latency chart like every
-other backend, and the throughput charts caption it as `nats-core (no drain)`
-rather than plotting it. It has no consumer-group, sequenced or DLQ-drain row,
+other backend; with no drain, it is left out of the throughput and
+parallel-vs-batch charts. It has no consumer-group, sequenced or DLQ-drain row,
 because core NATS cannot run those flows.
 
 ### Throughput vs consumer count
@@ -55,27 +85,58 @@ How drain rate scales with consumer count, per backend.
 
 ![Throughput vs consumer count, per backend](/bench/throughput-vs-consumers-dark.svg)
 
-### Throughput vs payload size
+The 1 KiB and 64 KiB variants (`throughput-vs-consumers-1kib.svg`,
+`throughput-vs-consumers-64kib.svg`) follow the same rules. Redis's 64 KiB
+drains with four and eight consumers finished in under 1 s, so its 64 KiB line
+stops at two consumers.
 
-The cost of moving 64 B, 1 KiB and 64 KiB messages through the same flow.
+Payload size is the other axis of the same flow: compare the three variants.
+With one consumer, the in-process drain falls from about 960k msg/s at 64 B to
+551k at 1 KiB and 90k at 64 KiB, NATS JetStream from 108k to 97k and 15k, and
+Redis from 299k to 237k and 20k. RabbitMQ stays near 20k at every size, since
+its single queue process is the ceiling.
 
-![Throughput vs payload size, per backend](/bench/throughput-vs-payload-dark.svg)
+### Parallel vs batch
 
-### Parallel vs sequenced
+What batching buys, and how it scales: the plain parallel consumer (solid)
+against `BatchConsumer` (dashed) in the same hue, drained at one, two, four and
+eight consumers, per backend.
 
-What ordering costs: the same workload consumed in parallel and through
-sequenced (FIFO) delivery.
+![Parallel vs batch throughput, per backend](/bench/parallel-vs-batch-dark.svg)
 
-![Parallel vs sequenced throughput, per backend](/bench/parallel-vs-sequenced-dark.svg)
+The 1 KiB and 64 KiB variants (`parallel-vs-batch-1kib.svg`,
+`parallel-vs-batch-64kib.svg`) follow the same rules. The batch lines ran
+`max_batch_size` 500 and `max_batch_age` 250 ms. Redis's one-consumer batch
+drains at 64 B and 1 KiB are withheld (see
+[What the 0.18.0 document does not show](#what-the-0180-document-does-not-show)),
+so those batch lines start at two consumers and the legend says
+`redis batch: withheld`. The in-process 64 B two-consumer batch drain finished
+under the 1 s floor, so that line has a point at one consumer and resumes at
+four. At 64 KiB Redis's parallel drains with four and eight consumers, and its
+batch drain with eight, finished under the floor too, so its parallel line stops
+at two and its batch line at four. Core NATS has no drain, so it has no lines
+here.
+
+Sequenced (FIFO) throughput has no chart. A sequenced consumer holds no
+readiness barrier, so its window cannot separate setup from drain: its rate is
+only a lower bound, not comparable with these drains. The in-process sequenced
+cells finished in under 1 s, too short to publish even as a bound.
 
 ### Dispatch latency
 
-Per-message dispatch percentiles (p50/p95/p99). When the results document
-cannot support the claim, the chart refuses on its face instead of plotting a
-misleading number — the accounting for each backend is rendered in the chart
-itself.
+Per-message dispatch percentiles (p50/p95/p99). Only a sustained offered-load
+rung supplies them: a backend without one has no bars, and a payload where no
+backend has one renders empty axes rather than a misleading number.
 
 ![Dispatch latency percentiles, per backend](/bench/dispatch-latency-dark.svg)
+
+Dispatch is publish → handler entry, measured while a paced producer held the
+offered rate and the consumers kept up (a sustained offered-load rung), so no
+backlog is in the number. Per backend the bars come from the highest sustained
+rung at the least-parallel worker count that sustained one: one consumer at
+100,000 msg/s in-process and on core NATS, and at 25,000 msg/s on NATS
+JetStream, RabbitMQ and Redis, at 64 B and 1 KiB; at 64 KiB, 25,000 msg/s
+in-process and 5,000 msg/s on the others.
 
 These bars are the plain parallel consumer. `BatchConsumer` is measured in the
 same document and deliberately absent here: its percentiles are set by
@@ -93,6 +154,14 @@ What shove itself costs, in nanoseconds per message per flow — measured on the
 in-process backend so no broker round-trip is included.
 
 ![Framework overhead per flow, nanoseconds per message](/bench/framework-overhead-dark.svg)
+
+Each flow is charted at its least-parallel measurement. The `consume_*` and
+`consumer_group` bars are drains of a six-million-message corpus, and the
+`consume_batch` bar ran 500 messages or 250 ms per batch. Five flows have no
+column, because their in-process windows were under the 1 s floor:
+`publish_single` (0.007 s), `publish_batch` (0.005 s), `consume_fifo`
+(0.088 s), `broadcast` (0.049 s) and `dlq_drain` (0.102 s). `supervisor` has
+no column of its own: it is SQS's name for `consume_parallel`.
 
 ## The throughput levers
 
@@ -115,8 +184,8 @@ above parity, and the single-consumer one runs at about half the parallel rate.
 Every bound is rounded outward, so no drain row falls outside a range stated
 here. One cell behind these ranges is in the
 document but not on the charts — the 64 B two-consumer batch drain finished
-under the harness's reliability floor and is withheld with an `n/s` marker;
-every 64 KiB drain row publishes. Batch small messages; consume large ones one
+under the harness's reliability floor, so the parallel-vs-batch chart's
+in-process batch line skips it; every 64 KiB drain row publishes. Batch small messages; consume large ones one
 at a time.
 
 **What batching costs, and the knob that sets it.** Those ratios are throughput.
@@ -254,7 +323,7 @@ starts, which is the throughput ceiling, and a paced **offered-load ladder**,
 which is where the dispatch-latency percentiles come from. Every row of those
 flows records which under `method`. The harness stamps provenance — shove
 version, generation date, hardware, toolchain — into the document, and every
-chart caption renders it. The per-backend deviations from that matrix, and how
+chart's footer prints the shove version, the CPU and the date. The per-backend deviations from that matrix, and how
 to read a finished run, are in the
 [benchmark runbook](https://github.com/zannis/shove/blob/main/benches/README.md).
 
