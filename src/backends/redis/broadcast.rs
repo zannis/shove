@@ -64,8 +64,6 @@ use crate::error::{Result, ShoveError};
 use crate::handler::MessageHandler;
 use crate::metadata::MessageMetadata;
 use crate::metrics;
-use crate::outcome::Outcome;
-use crate::routing::handler_timeout_outcome;
 use crate::topic::Topic;
 
 use super::client::RedisClient;
