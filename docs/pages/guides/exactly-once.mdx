@@ -110,7 +110,9 @@ Transactional mode and idempotent handlers are complementary, not alternatives. 
 
 ## Full walkthrough
 
-[!include ~/examples/rabbitmq/exactly_once.rs]
+```rust
+// [!include ~/examples/rabbitmq/exactly_once.rs]
+```
 
 The opt-in is on lines where `ConsumerOptions::<RabbitMq>::new().with_exactly_once()` is passed to `supervisor.register`. Three topics demonstrate the three paths: ack, retry-then-ack, and reject-to-DLQ — all under transactional mode. The hold queue on `RetryPaymentTopic` has a 2-second TTL; the example waits 8 seconds to let the retry fire before draining.
 

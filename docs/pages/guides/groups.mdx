@@ -192,7 +192,9 @@ Available on every backend that implements coordinated consumer groups (RabbitMQ
 
 ## Full walkthrough
 
-[!include ~/examples/inmemory/consumer_groups.rs]
+```rust
+// [!include ~/examples/inmemory/consumer_groups.rs]
+```
 
 The key lines are 63–70: `group.register::<WorkTopic, _>(...)` wraps the config in `ConsumerGroupConfig::new(InMemoryConsumerGroupConfig::new(3..=6).with_prefetch_count(4))` — three to six consumers, each with a prefetch of four. The factory closure `move || Worker { count: c.clone() }` runs once per consumer instance, returning a fresh (but `Clone`-cheap) handler each time. Lines 93–99 show the canonical shutdown: a `CancellationToken` flipped by a background waiter task, passed into `run_until_timeout`, followed by `std::process::exit(outcome.exit_code())`.
 

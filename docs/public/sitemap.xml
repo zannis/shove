@@ -16,6 +16,7 @@
   <url><loc>https://shove.rs/backends/kafka/examples/sequenced</loc></url>
   <url><loc>https://shove.rs/backends/kafka/examples/stress</loc></url>
   <url><loc>https://shove.rs/backends/nats</loc></url>
+  <url><loc>https://shove.rs/backends/nats-core</loc></url>
   <url><loc>https://shove.rs/backends/nats/examples/audited</loc></url>
   <url><loc>https://shove.rs/backends/nats/examples/basic</loc></url>
   <url><loc>https://shove.rs/backends/nats/examples/sequenced</loc></url>

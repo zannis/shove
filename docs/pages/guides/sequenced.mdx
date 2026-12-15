@@ -257,7 +257,9 @@ Note also that `Outcome::Defer` is not supported on sequenced consumers. A handl
 
 ## Full walkthrough
 
-[!include ~/examples/inmemory/sequenced.rs]
+```rust
+// [!include ~/examples/inmemory/sequenced.rs]
+```
 
 The example hand-implements `Topic` and `SequencedTopic` directly (instead of using `define_sequenced_topic!`) to show what the macro produces. The handler simply acks every message — the interesting part is the `run_fifo` call on line 88, which selects the sequenced code path, and the four routing shards in the topology that allow `alice`, `bob`, and `carol` to be processed concurrently while their individual sequences remain ordered.
 

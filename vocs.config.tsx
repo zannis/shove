@@ -1,4 +1,5 @@
 import { defineConfig } from 'vocs'
+import { llmsIncludes } from './scripts/llms-includes'
 
 const siteUrl = 'https://shove.rs'
 
@@ -6,11 +7,15 @@ export default defineConfig({
   title: 'shove',
   titleTemplate: '%s · shove',
   description:
-    'Type-safe async pub/sub for Rust on RabbitMQ, AWS SNS+SQS, NATS JetStream, Apache Kafka, or in-process.',
+    'Type-safe async pub/sub for Rust on RabbitMQ, AWS SNS+SQS, NATS JetStream, Core NATS, Apache Kafka, Redis/Valkey Streams, or in-process.',
   iconUrl: { light: '/shove-icon.svg', dark: '/shove-icon-dark.svg' },
   logoUrl: { light: '/shove-lockup.svg', dark: '/shove-lockup-dark.svg' },
   ogImageUrl: `${siteUrl}/og-image.png`,
   rootDir: 'docs',
+  llms: { generateMarkdown: true },
+  vite: {
+    plugins: [llmsIncludes({ rootDir: 'docs' })],
+  },
   head({ path }) {
     const canonical = `${siteUrl}${path}`
     return (

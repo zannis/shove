@@ -185,7 +185,9 @@ The factory closure runs once per consumer instance. If your audit sink is `Clon
 
 ## Full walkthrough
 
-[!include ~/examples/inmemory/audited_consumer.rs]
+```rust
+// [!include ~/examples/inmemory/audited_consumer.rs]
+```
 
 The example wraps `Inner` — a simple handler that increments a counter — with `StdoutAudit`, which prints the trace ID, outcome, and duration on every delivery. The key line is line 80: `Inner { count: c.clone() }.audited(StdoutAudit)`. The resulting `Audited<Inner, StdoutAudit>` is returned from the factory closure and registered directly with the consumer group. No other changes are needed anywhere.
 
