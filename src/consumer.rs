@@ -510,14 +510,14 @@ impl<B: Backend> ConsumerOptions<B> {
     /// chooses. A handler that holds its thread, with blocking work that never
     /// yields, is not stopped by the timeout on any backend.
     ///
-    /// Kafka, Redis Streams, the in-memory backend and NATS, apart from the
-    /// NATS and Redis broadcast subscribers, run the timer on the task that
-    /// polls the handler. A handler there that runs past the timeout and then
-    /// returns without yielding keeps the outcome it returned. RabbitMQ,
-    /// SNS/SQS and those two broadcast subscribers poll the handler in a task
-    /// of its own and run the timer beside it: on a multi-threaded runtime the
-    /// message settles as timed out once the timeout passes, and the handler
-    /// runs on until it yields or returns.
+    /// Kafka, Redis Streams (broadcast included), the in-memory backend and
+    /// NATS, apart from the NATS broadcast subscriber, run the timer on the
+    /// task that polls the handler. A handler there that runs past the timeout
+    /// and then returns without yielding keeps the outcome it returned.
+    /// RabbitMQ, SNS/SQS and the NATS broadcast subscriber poll the handler in
+    /// a task of its own and run the timer beside it: on a multi-threaded
+    /// runtime the message settles as timed out once the timeout passes, and
+    /// the handler runs on until it yields or returns.
     ///
     /// On the Kafka DLQ drain (`KafkaConsumer::run_dlq`) the timeout bounds
     /// each `handle_dead` call. A dead letter whose call times out is
