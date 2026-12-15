@@ -23,6 +23,7 @@ use crate::backend::batch_consumer::{
     BatchConsumerOptionsInner, BatchSettlement, settle_batch_outcome,
 };
 use crate::backend::broadcast::BROADCAST_DEFER_DELAY;
+use crate::backend::handler_timeout::timeout_lazy;
 use crate::consumer::validate_message_size;
 use crate::consumer_supervisor::{SupervisorOutcome, drive_fifo_until_timeout};
 use crate::error::{Result, ShoveError};
@@ -2381,7 +2382,7 @@ where
 {
     match timeout_opt {
         Some(timeout_dur) => {
-            match tokio::time::timeout(timeout_dur, handler.handle(message, metadata, &ctx)).await {
+            match timeout_lazy(timeout_dur, handler.handle(message, metadata, &ctx)).await {
                 Ok(o) => o,
                 Err(_) => {
                     let resolved = handler_timeout_outcome(timeout_outcome);

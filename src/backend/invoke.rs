@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use futures_util::FutureExt;
 
+use crate::backend::handler_timeout::timeout_lazy;
 use crate::metrics;
 use crate::outcome::Outcome;
 use crate::routing::handler_timeout_outcome;
@@ -48,7 +49,7 @@ pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
 pub(crate) async fn guarded<F: Future>(fut: F, timeout: Option<Duration>) -> Guarded<F::Output> {
     let caught = AssertUnwindSafe(fut).catch_unwind();
     let caught = match timeout {
-        Some(limit) => match tokio::time::timeout(limit, caught).await {
+        Some(limit) => match timeout_lazy(limit, caught).await {
             Ok(caught) => caught,
             Err(_) => return Guarded::TimedOut(limit),
         },

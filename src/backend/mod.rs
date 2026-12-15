@@ -10,6 +10,13 @@ pub(crate) mod batch_consumer;
 pub(crate) mod broadcast;
 pub mod capability;
 pub(crate) mod consumer;
+#[cfg(any(
+    feature = "inmemory",
+    feature = "kafka",
+    feature = "nats",
+    feature = "nats-core"
+))]
+pub(crate) mod handler_timeout;
 #[cfg(any(feature = "kafka", feature = "nats", feature = "nats-core"))]
 pub(crate) mod invoke;
 pub(crate) mod options_inner;
