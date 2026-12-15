@@ -25,6 +25,10 @@ Guides: [shove.rs](https://shove.rs). API reference:
 - **Batch consumption** and **broadcast subscriptions**.
 - **Codecs:** JSON by default; Protobuf, SBE, raw bytes or your own.
 
+## When to use shove
+
+Use it when several services exchange events through a broker and each would otherwise write its own retries, dead-letter queues, ordering and shutdown handling. If you have one queue, one consumer and little retry logic, use the broker client directly (`lapin`, `rdkafka`, `async-nats`, the AWS SDK or `redis`); shove is built on those. For background jobs with scheduling and stored job state, use a job queue such as `apalis`. More detail: [When to use shove](https://shove.rs/when-to-use).
+
 ## Quick start
 
 ```sh

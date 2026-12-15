@@ -101,6 +101,7 @@ export default defineConfig({
   sidebar: [
     { text: 'Introduction', link: '/' },
     { text: 'Getting Started', link: '/getting-started' },
+    { text: 'When to use shove', link: '/when-to-use' },
     {
       text: 'Core Concepts',
       collapsed: false,

@@ -52,7 +52,7 @@ type Page = { route: string; title: string; description: string }
 // Section order follows the sidebar; a page goes in the first section it matches.
 // "Optional" is the llms.txt convention for links an agent may skip.
 const SECTIONS: { heading: string; matches: (route: string) => boolean }[] = [
-  { heading: 'Start here', matches: (r) => ['/getting-started', '/backends/choosing', '/reference'].includes(r) },
+  { heading: 'Start here', matches: (r) => ['/getting-started', '/when-to-use', '/backends/choosing', '/reference'].includes(r) },
   { heading: 'Backends', matches: (r) => /^\/backends\/[^/]+$/.test(r) },
   { heading: 'Concepts', matches: (r) => r.startsWith('/concepts/') },
   { heading: 'Guides', matches: (r) => r.startsWith('/guides/') },
@@ -62,6 +62,7 @@ const SECTIONS: { heading: string; matches: (route: string) => boolean }[] = [
 
 const ORDER = [
   '/getting-started',
+  '/when-to-use',
   '/backends/choosing',
   '/reference',
   '/backends/rabbitmq',
