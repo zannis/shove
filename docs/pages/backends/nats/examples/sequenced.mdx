@@ -1,3 +1,7 @@
+---
+description: "Rust NATS JetStream example: per-user FIFO ordering with shove's sequenced topics."
+---
+
 # NATS — Sequenced
 
 Use this when you need per-user (or per-entity) FIFO ordering on NATS. Events for two users are published in interleaved order; each user's events arrive strictly in sequence while the two users are processed concurrently across different shards. Shows the `NatsConsumer::run_fifo` path for sequenced delivery.

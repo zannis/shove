@@ -7,25 +7,31 @@
 [![Coverage](https://codecov.io/gh/zannis/shove/branch/main/graph/badge.svg)](https://codecov.io/gh/zannis/shove)
 [![Dependencies](https://deps.rs/repo/github/zannis/shove/status.svg)](https://deps.rs/repo/github/zannis/shove)
 
-Type-safe async pub/sub for Rust. One API across RabbitMQ, AWS SNS+SQS, NATS JetStream, Core NATS (no JetStream), Apache Kafka, Redis/Valkey Streams, and an in-process backend.
+Type-safe async pub/sub for Rust, with one API over RabbitMQ, AWS SNS+SQS,
+NATS JetStream, core NATS, Kafka, Redis/Valkey Streams and an in-process
+backend.
 
-**Guides, examples, and the full walkthrough live at [shove.rs](https://shove.rs).** Rustdoc on [docs.rs/shove](https://docs.rs/shove).
+Guides: [shove.rs](https://shove.rs). API reference:
+[docs.rs/shove](https://docs.rs/shove).
 
-## What you get
+## Features
 
-- **Define a topic once, use it everywhere.** Queue names, DLQs, and retries all derive from a single Rust type.
-- **Retries and DLQs included.** Escalating backoff, dead-letter routing, retry budgets, handler timeouts, with no glue code. On Core NATS, retries wait in process and dead letters are fire-and-forget, because the server stores nothing.
-- **Strict per-key ordering** when you need it, with pluggable failure policies (not on Core NATS, which refuses sequenced topics).
-- **Autoscaling consumer groups** driven by queue depth or consumer lag (every backend except Core NATS, which keeps no backlog to scale on).
-- **Switch backends without changing your code.** Same topic, same handler, seven transports.
-- **Batch consumption.** `BatchConsumer` hands your handler up to `max_batch_size` messages in one call, so a sink's per-call cost (one DB transaction, one HTTP request) is paid per flush instead of per message. Available on all seven backends. SQS caps a batch at 10 and RabbitMQ at `u16::MAX`. Measured gains: [Performance](https://shove.rs/ops/performance).
-- **Broadcast subscriptions.** Give every process its own ephemeral subscription, so each instance receives every message instead of competing for one queue. Every backend except SQS, where it is excluded permanently: [Broadcast](https://shove.rs/concepts/broadcast).
-- **Pluggable message codecs.** JSON by default; Protobuf, zero-copy SBE, raw bytes, or your own.
-- **Confluent Schema Registry** for Kafka — opt-in encode on publish and decode on consume (Confluent and Redpanda), with subject enforcement.
+- **Typed topics.** A topic ties a message type to its queue, retry and
+  dead-letter setup. Publishing and handling are checked at compile time.
+- **Retries and dead letters.** Backoff through hold queues, retry limits,
+  dead-letter queues and handler timeouts.
+- **Per-key ordering** with sequenced topics.
+- **Consumer groups** that scale with queue depth or consumer lag.
+- **Batch consumption** and **broadcast subscriptions**.
+- **Codecs:** JSON by default; Protobuf, SBE, raw bytes or your own.
 
-## 30-second tour
+## Quick start
 
-In-process, no Docker, no credentials:
+```sh
+cargo add shove --features inmemory
+cargo add serde --features derive
+cargo add tokio --features macros,rt-multi-thread,signal
+```
 
 ```rust,no_run
 use serde::{Deserialize, Serialize};
@@ -37,164 +43,164 @@ use shove::{
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct OrderPaid { order_id: String }
+struct OrderPlaced {
+    order_id: u64,
+    amount_cents: u64,
+}
 
-define_topic!(Orders, OrderPaid,
+define_topic!(
+    Orders,
+    OrderPlaced,
     TopologyBuilder::new("orders")
-        .hold_queue(Duration::from_secs(5))  // retry with backoff
-        .dlq()                               // dead-letter on permanent failure
-        .build());
+        .hold_queue(Duration::from_secs(5))
+        .dlq()
+        .build()
+);
 
-struct Handler;
-impl MessageHandler<Orders> for Handler {
+struct RecordOrder;
+
+impl MessageHandler<Orders> for RecordOrder {
     type Context = ();
-    async fn handle(&self, msg: OrderPaid, _: MessageMetadata, _: &()) -> Outcome {
-        println!("paid: {}", msg.order_id);
+
+    async fn handle(&self, order: OrderPlaced, meta: MessageMetadata, _: &()) -> Outcome {
+        if order.amount_cents == 0 {
+            return Outcome::Reject;
+        }
+        println!("order {} (retry {})", order.order_id, meta.retry_count);
         Outcome::Ack
     }
 }
 
 #[tokio::main]
 async fn main() -> Result<(), shove::ShoveError> {
-    use futures::FutureExt as _;
-
     let broker = Broker::<InMemory>::new(InMemoryConfig::default()).await?;
     broker.topology().declare::<Orders>().await?;
 
     let publisher = broker.publisher().await?;
-    publisher.publish::<Orders>(&OrderPaid { order_id: "ORD-1".into() }).await?;
+    publisher
+        .publish::<Orders>(&OrderPlaced { order_id: 1, amount_cents: 4_200 })
+        .await?;
 
     let mut group = broker.consumer_group();
     group
         .register::<Orders, _>(
-            ConsumerGroupConfig::new(InMemoryConsumerGroupConfig::new(1..=1)),
-            || Handler,
+            ConsumerGroupConfig::new(InMemoryConsumerGroupConfig::new(1..=4)),
+            || RecordOrder,
         )
         .await?;
 
-    let outcome = group
-        .run_until_timeout(tokio::signal::ctrl_c().map(drop), Duration::from_secs(5))
-        .await;
+    let shutdown = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    let outcome = group.run_until_timeout(shutdown, Duration::from_secs(5)).await;
     std::process::exit(outcome.exit_code());
 }
 ```
 
-Swap `InMemory` for `RabbitMq`, `Sqs`, `NatsJetStream`, `NatsCore`, `Kafka`, or `Redis` and the topic and handler stay identical. Per-backend setup: [Getting Started](https://shove.rs/getting-started).
+To run the same code on a broker, enable its feature and change the marker
+type, for example `Broker::<Kafka>`. Setup for each backend is in
+[Getting Started](https://shove.rs/getting-started).
+
+## Batch consumption
+
+A batch handler receives up to `max_batch_size` messages per call. A batch is
+handed over when it is full or when `max_batch_age` has passed since its first
+message. Use it when each call has a fixed cost, such as a database
+transaction or an HTTP request.
+
+```rust,ignore
+use shove::{BatchConsumerOptions, BatchMessageHandler, MessageMetadata, Outcome};
+
+struct InsertOrders;
+
+impl BatchMessageHandler<Orders> for InsertOrders {
+    type Context = ();
+
+    async fn handle_batch(&self, batch: Vec<(OrderPlaced, MessageMetadata)>, _: &()) -> Outcome {
+        let ids: Vec<u64> = batch.iter().map(|(order, _)| order.order_id).collect();
+        // Write `ids` in one INSERT. Returning Retry redelivers the whole batch.
+        Outcome::Ack
+    }
+}
+
+let options = BatchConsumerOptions::new()
+    .with_max_batch_size(500)
+    .with_max_batch_age(Duration::from_millis(250));
+
+broker
+    .batch_consumer()
+    .run::<Orders, _>(InsertOrders, (), options)
+    .await?;
+```
+
+See [`BatchConsumer`](https://docs.rs/shove/latest/shove/struct.BatchConsumer.html)
+for per-message outcomes and backend limits.
 
 ## Backends
 
-| Backend              | Feature flag    | Marker     |
-| -------------------- | --------------- | ---------- |
-| RabbitMQ             | `rabbitmq`      | `RabbitMq` |
-| AWS SNS+SQS          | `aws-sns-sqs`   | `Sqs`      |
-| NATS JetStream       | `nats`          | `NatsJetStream` |
-| Core NATS            | `nats-core`     | `NatsCore`      |
-| Apache Kafka         | `kafka`         | `Kafka`    |
-| Redis/Valkey Streams | `redis-streams` | `Redis`    |
-| In-process           | `inmemory`      | `InMemory` |
+| Backend              | Feature         | Marker          | Groups | Broadcast | Batch | Autoscaling |
+| -------------------- | --------------- | --------------- | :----: | :-------: | :---: | :---------: |
+| RabbitMQ             | `rabbitmq`      | `RabbitMq`      | yes    | yes       | yes   | yes         |
+| AWS SNS+SQS          | `aws-sns-sqs`   | `Sqs`           | no     | no        | yes   | yes         |
+| NATS JetStream       | `nats`          | `NatsJetStream` | yes    | yes       | yes   | yes         |
+| Core NATS            | `nats-core`     | `NatsCore`      | no     | yes       | yes   | no          |
+| Apache Kafka         | `kafka`         | `Kafka`         | yes    | yes       | yes   | yes         |
+| Redis/Valkey Streams | `redis-streams` | `Redis`         | yes    | yes       | yes   | yes         |
+| In-process           | `inmemory`      | `InMemory`      | yes    | yes       | yes   | yes         |
 
-Core NATS (`NatsCore`) runs against a NATS server without JetStream and delivers at most once: nothing is stored, so a message published with no subscriber, or dropped by a slow one, is gone. A `publish` that returns `Ok` means the client accepted the message on its connection; the server may not have received it. A topic can subscribe to a subject another system publishes with `TopologyBuilder::nats_subjects`. See [Core NATS](https://shove.rs/backends/nats-core).
+Using an unsupported feature on a backend is a compile error. On SQS, run
+several independent consumers with `consumer_supervisor()` instead of a group.
+Core NATS has no sequenced topics. [Choosing a backend](https://shove.rs/backends/choosing)
+compares them in detail.
 
-`NatsJetStream` was named `Nats` before 0.18.0. `Nats` remains as a deprecated alias, so existing code compiles with a warning; rename it to `NatsJetStream`.
+`NatsJetStream` was called `Nats` before 0.18.0. `Nats` still compiles as a
+deprecated alias.
 
-Entry points that only some backends can offer are gated by capability traits, so a missing one is a compile error. `consumer_group()` needs `HasCoordinatedGroups` (not `Sqs` or `NatsCore`), `broadcast_subscriber()` needs `HasBroadcast` (not `Sqs`), `batch_consumer()` needs `HasBatchConsumption`, and `autoscaler()`, `queue_stats_provider()` and `queue_depth_sampler()` need `HasAutoscaling` (not `NatsCore`). Generic code that calls the last three needs `B: HasAutoscaling`.
-
-`cargo add shove --features <flag>`. Need help choosing? [Choosing a backend](https://shove.rs/backends/choosing).
-
-Optional add-ons: `audit`, `metrics`, `kafka-ssl`, `kafka-gssapi`, `kafka-msk-iam`, `kafka-schema-registry`, `rabbitmq-transactional`, `pub-aws-sns` (SNS publishing on its own, without the SQS consumer), `protobuf`, `sbe`, `env-config`.
-Codec details, including the zero-copy SBE path: [Codecs](https://shove.rs/concepts/codecs).
-Configuring the tuning knobs from environment variables: [Environment Configuration](https://shove.rs/ops/env-config).
+Optional features: `metrics`, `audit`, `protobuf`, `sbe`, `env-config`,
+`rabbitmq-transactional`, `pub-aws-sns` (SNS publishing without the SQS
+consumer), and for Kafka `kafka-ssl`, `kafka-gssapi`, `kafka-msk-iam`,
+`kafka-schema-registry`. See [Codecs](https://shove.rs/concepts/codecs) and
+[Environment Configuration](https://shove.rs/ops/env-config).
 
 ## Delivery
 
-At-least-once by default; `NatsCore` is at most once. Handlers return one of:
+Queue consumers get at-least-once delivery, so handlers should be idempotent.
+Core NATS is at most once: it stores nothing, and a message with no
+subscriber is lost. Broadcast subscriptions are best effort, and the
+in-process backend keeps messages in memory only.
 
-- `Ack` — success
-- `Retry` — delayed retry through hold queues with escalating backoff (on `NatsCore` the handler waits in process, and a held retry is lost on crash or shutdown)
-- `Reject` — dead-letter immediately
-- `Defer` — delay without consuming a retry budget (an external NATS stream is the exception: its [retry count is JetStream's redelivery count](https://shove.rs/backends/nats#bind-to-an-externally-provisioned-stream))
+A handler returns one of:
 
-Full semantics: [Outcomes & Delivery](https://shove.rs/concepts/outcomes).
+- `Ack`: the message is done.
+- `Retry`: redeliver later, with backoff when the topic declares hold queues.
+  Counts toward the retry limit.
+- `Reject`: send to the dead-letter queue, or drop it if the topic has none.
+- `Defer`: redeliver later without counting toward the retry limit.
+
+[Outcomes & Delivery](https://shove.rs/concepts/outcomes) covers the
+exceptions, such as sequenced topics and external NATS streams.
 
 ## Performance
-
-The charts are generated from a committed results document — never hand-copied —
-and each one carries its own provenance (shove version, generation date,
-hardware) in the caption. The harness and the published document cover six
-backends; Core NATS is not benchmarked yet. A plotted series appears only for a
-backend the document actually contains. The SQS series measures LocalStack
-rather than the AWS service and runs a smaller, recorded corpus. See
-[Measurement methodology](https://shove.rs/ops/performance#measurement-methodology)
-for what is measured and how.
 
 ![Throughput vs consumer count, per backend](https://raw.githubusercontent.com/zannis/shove/main/docs/public/bench/throughput-vs-consumers-dark.svg)
 
 ![Framework overhead per flow, nanoseconds per message](https://raw.githubusercontent.com/zannis/shove/main/docs/public/bench/framework-overhead-dark.svg)
 
-Throughput vs payload size, the cost of sequenced ordering, and dispatch latency
-percentiles: [Performance](https://shove.rs/ops/performance). Every published row
-comes from one pinned matrix, so a run is reproduced with
-`scripts/bench.sh <backend>` rather than by invoking an example directly; that
-script and the chart regeneration are described under
-[Measurement methodology](https://shove.rs/ops/performance#measurement-methodology).
-
-**Batch consumption.** `BatchConsumer` hands the handler up to `max_batch_size`
-messages per call, so whatever the handler costs per invocation is paid once per
-flush rather than once per message. The table reads the batch flow's drain
-ceiling off the same results document: the best cell the charts publish for
-each backend and payload, its consumer count, and the ratio to the plain
-parallel consumer at that same cell — on SQS, which has no `consume_parallel`
-rows, the comparator is `supervisor`. Batches are up to 500 messages or 250 ms,
-except on SQS, whose API caps a batch at 10. Batching leads most where messages
-are small and per-message framework work dominates; at 64 KiB the batch flow is
-at most 1.5x the parallel one on every backend, because the cost there is
-moving bytes.
-
-| Backend | 64 B (msg/s) | 1 KiB (msg/s) | 64 KiB (msg/s) |
-|---|---|---|---|
-| In-process | 4.33M (8c), 9.6x parallel | 1.09M (4c), 3.0x | 80k (8c), 1.1x |
-| Kafka | 963k (8c), 1.2x | 1.50M (8c), 2.9x | 42k (2c), 1.0x |
-| NATS JetStream | 101k (8c), 1.1x | 81k (2c), 1.0x | 12k (1c), 1.1x |
-| RabbitMQ | 35k (2c), 1.6x | 36k (4c), 1.2x | 31k (4c), 1.3x |
-| Redis | 1.29M (8c), 2.1x | 770k (8c), 1.5x | 41k (4c), 1.0x |
-| SQS (LocalStack) | 3.2k (8c), 1.1x | 3.3k (8c), 2.5x | 1.9k (8c), 1.1x |
-
-**What batching costs.** A batch flushes when it reaches `max_batch_size` or
-when `max_batch_age` expires, whichever comes first, so the rates above are
-bought with dispatch latency — and the batch flow is on no latency chart,
-because the dispatch-latency family plots the parallel flow only. What the wait
-costs depends on which of the two bounds fires. The comparison is the paired
-offered-load rungs of the same document: `consume_batch` against the plain
-parallel consumer at the same backend, payload, consumer count and offered rate,
-both arms sustaining the rate, every batch row at the defaults (`max_batch_size`
-500, `max_batch_age` 250 ms). In the **30** rungs where a consumer sees under
-2,000 msg/s — so 500 messages cannot arrive within 250 ms and the age bound has
-to fire — batch dispatch p99 is **250-262 ms in all 30** against 0.14-144 ms for
-the comparator, and batch is the slower arm in **30 of 30**, by 1.7x to 1744x.
-The ratio spans that much only because the comparator does: 0.14 ms in-process
-at 64 B, 143.74 ms on NATS JetStream at 64 KiB. The batch side does not move.
-Where the batch fills first the wait shrinks with it: across the other 90 rungs
-batch p99 runs 6.1-251 ms and is the slower arm in 85, the five exceptions all
-in-process rungs where the parallel consumer was itself the slower one. Pooled,
-batch loses 115 of the 120. So `max_batch_age` is the lever, not batching —
-lower it to shorten the wait, and pay for it in smaller batches and less of the
-amortisation the table measures. SQS contributes no rung: its batch consumers
-never kept pace with the paced producer, so its percentiles there measure
-backlog rather than dispatch. Every bound is rounded outward, so no rung falls
-outside a range stated here.
+More results are on the [Performance](https://shove.rs/ops/performance) page.
+The [benchmark runbook](benches/README.md) explains how to reproduce them.
 
 ## Learn more
 
 - [Getting Started](https://shove.rs/getting-started)
 - [Core concepts](https://shove.rs/concepts/topics)
-- [Guides](https://shove.rs/guides/retries) — retries, sequenced delivery, batch publishing, consumer groups, audit, observability, exactly-once, shutdown, liveness
+- [Guides](https://shove.rs/guides/retries): retries, sequenced delivery,
+  consumer groups, observability, exactly-once, shutdown
 - [Backends](https://shove.rs/backends/choosing)
-- [docs.rs/shove](https://docs.rs/shove)
 
 ## Requirements
 
 - Rust 1.91+ (edition 2024)
-- Redis 6.2+ or Valkey (when using `redis-streams`)
+- Redis 6.2+ or Valkey, for `redis-streams`
 
 ## Maintainer
 

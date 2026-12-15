@@ -1,3 +1,7 @@
+---
+description: "Rust Redis Streams example: wrap a payment handler with shove's audit logging and stream the records to stdout."
+---
+
 # Redis — Audited Consumer
 
 Wraps a payment handler in `MessageHandlerExt::audited` and pipes audit records through a simple stdout `AuditHandler` impl. Every delivery emits one structured audit line with the payload, outcome, duration, and trace ID — exactly what the [Audit Logging guide](/guides/audit) describes, applied to the Redis backend.

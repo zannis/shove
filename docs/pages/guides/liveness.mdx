@@ -1,3 +1,7 @@
+---
+description: "Kubernetes liveness and readiness probes for Rust message consumers: shove's bounded Broker::ping health check and how to wire it."
+---
+
 # Liveness Probes
 
 Kubernetes liveness and readiness probes need a single, fast, bounded answer to "can this process still talk to the broker?". `shove` exposes `Broker<B>::ping` for exactly that question: one bounded RPC against the cluster, returning `Ok(())` iff it completes within the deadline. Probe policy — retries, failure thresholds, reconnect — belongs to the caller, so `ping` itself does none of those things.

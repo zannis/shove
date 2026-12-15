@@ -1,3 +1,7 @@
+---
+description: "Rust Kafka example: per-entity FIFO ordering with shove's sequenced topics and partition keys."
+---
+
 # Kafka — Sequenced
 
 Use this when you need per-entity FIFO ordering on Kafka. Events for two users are published in interleaved order; each user's events arrive strictly in sequence. The example also highlights the key Kafka constraint: partition count caps the maximum number of active consumers, so partition count must be planned before topic creation.

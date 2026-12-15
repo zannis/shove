@@ -1,3 +1,7 @@
+---
+description: "Publish message batches from Rust with shove and handle partial failures: what happens when the broker accepts some messages and rejects the rest."
+---
+
 # Batch Publishing & Partial Failures
 
 `publisher.publish_batch::<T>(&msgs)` sends many messages in one operation. On the happy path it returns `Ok(())` and there is nothing more to think about. The interesting case is the one in the middle: the broker accepted **some** of the batch and not the rest.

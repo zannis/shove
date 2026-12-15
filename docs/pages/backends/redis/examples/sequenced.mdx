@@ -1,3 +1,7 @@
+---
+description: "Rust Redis Streams example: per-key message ordering with shove's sequenced topics and FIFO consumers."
+---
+
 # Redis — Sequenced
 
 Demonstrates per-key ordering with `SequencedTopic` and `register_fifo`. Interleaved ledger entries for three accounts are published; entries for the same account are always consumed in strict publish order, regardless of how many shard consumer tasks run.

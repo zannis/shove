@@ -1,3 +1,7 @@
+---
+description: "Retries with backoff and dead-letter queues in Rust: shove's hold queues, retry budgets and DLQ routing across Kafka, RabbitMQ, NATS, SQS and Redis."
+---
+
 # Retries, Hold Queues & DLQs
 
 Transient failures recover. Permanent failures don't. `shove` gives you the vocabulary to express the difference: **hold queues** park a message for a configurable delay before redelivering it, giving downstream services time to recover; a **DLQ** catches messages that have exhausted all retries or are permanently invalid, so they don't disappear silently but instead wait for human inspection and replay. Together they turn a binary ack/reject model into a resilient, observable pipeline.

@@ -1,3 +1,7 @@
+---
+description: "Use RabbitMQ from Rust with shove: hold-queue retries with backoff, dead-letter queues, sequenced delivery, exactly-once mode and autoscaling consumers."
+---
+
 # RabbitMQ
 
 If you already run RabbitMQ, this backend slots in with zero infrastructure changes. It covers the full feature surface: hold-queue retry topologies, dead-letter routing, coordinated consumer groups with queue-depth autoscaling, per-key FIFO delivery via consistent-hash exchange routing, and optional AMQP transactional mode for exactly-once routing on handlers with irreversible side effects.

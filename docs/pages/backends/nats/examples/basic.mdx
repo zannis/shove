@@ -1,3 +1,7 @@
+---
+description: "Rust NATS JetStream example: publish and consume typed messages with shove, including retries and a dead-letter stream."
+---
+
 # NATS — Basic
 
 Use this as your starting point for NATS JetStream integration. Three `OrderCreated` events are published and consumed via a coordinated consumer group, showing how `shove`'s generic `Broker\<NatsJetStream\>` API maps to JetStream streams and durable consumers with hold queues and DLQ.

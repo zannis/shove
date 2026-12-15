@@ -1,3 +1,7 @@
+---
+description: "Graceful shutdown for Rust message consumers: shove drains in-flight handlers on SIGTERM and returns exit codes for Kubernetes, systemd and CI."
+---
+
 # Shutdown & Exit Codes
 
 Rolling deploys, Kubernetes preStop hooks, systemd `ExecStop`, CI pipelines — all of them send a signal and expect the process to finish cleanly before they terminate it. `shove` ships a shutdown contract that fits all of these: stop accepting new work, finish in-flight handlers, and surface the result as a process exit code that operators can read and act on.

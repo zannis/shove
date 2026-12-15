@@ -1,3 +1,7 @@
+---
+description: "Strict per-key message ordering in Rust: shove's sequenced topics deliver same-key messages one at a time, in publish order, with failure policies."
+---
+
 # Sequenced Topics
 
 Some messages depend on each other. A ledger entry assumes the previous balance was applied. A state-machine transition assumes the entity is in the right prior state. An audit record references the preceding record's hash. When processing message N assumes message N−1 has already been applied, you need `shove`'s sequenced delivery: messages with the same key arrive one at a time, in strict publish order.
@@ -257,7 +261,9 @@ Note also that `Outcome::Defer` is not supported on sequenced consumers. A handl
 
 ## Full walkthrough
 
-[!include ~/examples/inmemory/sequenced.rs]
+```rust
+// [!include ~/examples/inmemory/sequenced.rs]
+```
 
 The example hand-implements `Topic` and `SequencedTopic` directly (instead of using `define_sequenced_topic!`) to show what the macro produces. The handler simply acks every message — the interesting part is the `run_fifo` call on line 88, which selects the sequenced code path, and the four routing shards in the topology that allow `alice`, `bob`, and `carol` to be processed concurrently while their individual sequences remain ordered.
 

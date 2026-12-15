@@ -1,3 +1,7 @@
+---
+description: "Autoscale Rust message consumers with shove: min/max-bounded consumer groups that grow and shrink with queue depth on Kafka, RabbitMQ, NATS and Redis."
+---
+
 # Consumer Groups & Autoscaling
 
 When your topic fills up faster than one consumer can drain it, you add consumers. When traffic drops off at night and you don't need ten idle workers, the autoscaler removes them. `broker.consumer_group()` is `shove`'s answer to both: a coordinated, min/max-bounded group of consumers that the autoscaler can grow or shrink based on queue depth. Available on RabbitMQ, NATS JetStream, Apache Kafka, Redis Streams, and InMemory.
@@ -194,7 +198,9 @@ Available on every backend that implements coordinated consumer groups (RabbitMQ
 
 ## Full walkthrough
 
-[!include ~/examples/inmemory/consumer_groups.rs]
+```rust
+// [!include ~/examples/inmemory/consumer_groups.rs]
+```
 
 The key lines are 63–70: `group.register::<WorkTopic, _>(...)` wraps the config in `ConsumerGroupConfig::new(InMemoryConsumerGroupConfig::new(3..=6).with_prefetch_count(4))` — three to six consumers, each with a prefetch of four. The factory closure `move || Worker { count: c.clone() }` runs once per consumer instance, returning a fresh (but `Clone`-cheap) handler each time. Lines 93–99 show the canonical shutdown: a `CancellationToken` flipped by a background waiter task, passed into `run_until_timeout`, followed by `std::process::exit(outcome.exit_code())`.
 
