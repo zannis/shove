@@ -1811,29 +1811,45 @@ async fn idle_batch_consumers_share_messages_that_arrive_in_small_rounds() {
             ..RecordingBatchHandler::new()
         })
         .collect();
+    let parked = Arc::new(AtomicUsize::new(0));
     let runs: Vec<_> = handlers
         .iter()
         .map(|handler| {
             let consumer = broker.batch_consumer();
             let handler = handler.clone();
             let shutdown = shutdown.clone();
+            let parked = Arc::clone(&parked);
+            let signal = Arc::clone(&signal);
             tokio::spawn(async move {
-                consumer
-                    .run::<ShareTopic, _>(
-                        handler,
-                        (),
-                        BatchConsumerOptions::new()
-                            .with_max_batch_size(4)
-                            .with_max_batch_age(Duration::from_millis(10))
-                            .with_shutdown(shutdown),
-                    )
-                    .await
+                let run = consumer.run::<ShareTopic, _>(
+                    handler,
+                    (),
+                    BatchConsumerOptions::new()
+                        .with_max_batch_size(4)
+                        .with_max_batch_age(Duration::from_millis(10))
+                        .with_shutdown(shutdown),
+                );
+                tokio::pin!(run);
+                // The first `Pending` means the consumer is waiting on the
+                // empty queue.
+                let mut announced = false;
+                std::future::poll_fn(|cx| {
+                    let poll = run.as_mut().poll(cx);
+                    if poll.is_pending() && !announced {
+                        announced = true;
+                        parked.fetch_add(1, Ordering::SeqCst);
+                        signal.notify_waiters();
+                    }
+                    poll
+                })
+                .await
             })
         })
         .collect();
-    // No public readiness signal: a consumer that starts late only misses the
-    // first rounds, and every later round still lands on idle consumers.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        wait_for(&signal, TIMEOUT, || parked.load(Ordering::SeqCst) == 2).await,
+        "both consumers reach the empty queue"
+    );
 
     // Each round is fully delivered before the next is published, so every
     // round arrives at consumers that are both idle.
