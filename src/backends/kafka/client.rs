@@ -992,7 +992,12 @@ impl KafkaClient {
     pub(super) async fn warm_up(&self) -> Result<()> {
         let producer = self
             .producer_built_with(Some(Arc::new(PidWatch::new())))
-            .await?;
+            .await
+            .map_err(|e| match e {
+                // The rebuild wait after a fatal producer: the same failure again.
+                ShoveError::Unknown(held) => ShoveError::Connection(held),
+                e => e,
+            })?;
         let Some(pid) = &producer.pid else {
             return Ok(());
         };
@@ -2586,6 +2591,32 @@ mod tests {
             client.producer.builds(),
             3,
             "no build after the second wait"
+        );
+    }
+
+    /// A warm-up whose producer is refused its id fails as a connection
+    /// error, and so does a warm-up retried inside the rebuild wait.
+    #[tokio::test]
+    async fn a_warm_up_refused_its_id_fails_as_a_connection_error_each_time() {
+        let (mock, client) = client_on_a_mock_with(Some("orders")).await;
+        mock.request_errors(
+            RDKafkaApiKey::InitProducerId,
+            &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_CLUSTER_AUTHORIZATION_FAILED; 8],
+        );
+        for attempt in ["first", "retried"] {
+            let err = tokio::time::timeout(Duration::from_secs(10), client.warm_up())
+                .await
+                .expect("the warm-up settles")
+                .expect_err("the producer id is refused");
+            assert!(
+                matches!(err, ShoveError::Connection(_)),
+                "{attempt} warm-up got {err:?}"
+            );
+        }
+        assert_eq!(
+            client.producer.builds(),
+            1,
+            "a warm-up inside the wait built"
         );
     }
 
