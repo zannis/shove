@@ -1,3 +1,7 @@
+---
+description: "Ack, Retry, Reject and Defer: how a shove handler's Outcome decides redelivery, backoff and dead-lettering, with at-least-once delivery on every backend."
+---
+
 # Outcomes & Delivery
 
 Handlers in `shove` do not write to queues directly. They return one of four `Outcome` values after processing a message, and the consumer routes the message accordingly. The `Outcome` is the only mechanism a handler has to influence what happens next.

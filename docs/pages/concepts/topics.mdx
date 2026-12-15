@@ -1,3 +1,7 @@
+---
+description: "Define pub/sub topics as Rust types with shove: one type declares the message, codec, queues, retry hold queues and DLQ topology."
+---
+
 # Topics & Topology
 
 A topic is how you express a domain event as a type. When you define `OrderSettlement`, you're declaring that these events flow through a specific queue, carry a specific message shape, and obey specific retry rules. Publishers, consumer registrations, and topology declarations all reference the topic; queue names and message types are derived from it.

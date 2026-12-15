@@ -1,3 +1,7 @@
+---
+description: "Rust example: verify per-key message ordering with shove's sequenced topics in process, before wiring a real broker."
+---
+
 # InMemory — Sequenced
 
 Use this when you want to verify per-key ordering before wiring a real broker. Messages for three accounts are published in interleaved order; each account's entries arrive in strict sequence, proving that ledger-style FIFO delivery works correctly. No external infrastructure required.

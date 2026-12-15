@@ -1,3 +1,7 @@
+---
+description: "Broadcast in shove: give every service instance its own copy of each message, for signals like cache invalidation, on Kafka, RabbitMQ, NATS and Redis."
+---
+
 # Broadcast — per-instance fan-out
 
 A consumer group splits a topic across the instances of a service: three replicas, and each message goes to exactly one of them. That is the right shape for work.

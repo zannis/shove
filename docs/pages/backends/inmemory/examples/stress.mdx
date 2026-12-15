@@ -1,3 +1,7 @@
+---
+description: "Rust benchmark: measure shove's in-process throughput to get a framework baseline before adding a real broker."
+---
+
 # InMemory — Stress
 
 Use this to establish your framework performance baseline before adding a real broker. Everything runs in-process, so results here isolate `shove`'s scheduling and dispatch overhead from network and broker costs — the ceiling against which all durable backends are measured.

@@ -1,3 +1,7 @@
+---
+description: "Rust example: audit logging for a Kafka consumer with shove's Audited wrapper, recording trace IDs and outcomes."
+---
+
 # Kafka — Audited Consumer
 
 Use this to see the `Audited` wrapper on Kafka. The handler returns `Outcome::Retry` on first delivery, so the message is delivered twice and each delivery emits a JSON audit record. The example publishes with `publish`, which sets no `x-trace-id` header, so the two records carry different `trace_id` values. To keep one `trace_id` across the attempts, publish with `publish_with_headers` and an `x-trace-id` header, as [Trace ID propagation](#trace-id-propagation) describes.

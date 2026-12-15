@@ -1,3 +1,7 @@
+---
+description: "Rust RabbitMQ example: when to enable concurrent processing for I/O-bound handlers in shove, and what it does to throughput."
+---
+
 # RabbitMQ — Concurrent Pubsub
 
 Use this when deciding whether to enable concurrent processing for I/O-bound handlers. A 100 ms handler processes 20 messages sequentially in ~2 s; the same handler with `with_concurrent_processing` processes them in ~0.2 s — a 10x speedup visible in the printed summary. The example also confirms that acknowledgements remain in-order regardless of which mode is active.

@@ -1,3 +1,7 @@
+---
+description: "Run shove on core NATS without JetStream: the lightest Rust pub/sub backend, with at-most-once delivery, broadcast and in-process retries."
+---
+
 # Core NATS
 
 `NatsCore` runs shove against a plain NATS server with JetStream disabled. It is the lightest backend shove has: nothing is stored, nothing is acknowledged by the server, and delivery is **at most once**. Reach for it when a lost message is cheaper than the machinery that would keep it, such as live prices, presence, or cache invalidation. If a message must survive a crash or a slow consumer, use [NATS JetStream](/backends/nats) instead (marker `NatsJetStream`, formerly `Nats`).

@@ -1,3 +1,7 @@
+---
+description: "Observe Rust message consumers with shove: structured tracing events for outcomes, retries, DLQ routing and autoscaling, plus Prometheus-style metrics."
+---
+
 # Observability
 
 When something goes wrong — a handler is slow, a topic is backing up, a retry loop is burning through the budget — you need to know where to look. `shove` integrates with the standard Rust `tracing` ecosystem. Every interesting event — handler invocation outcomes, retry routing, DLQ routing, group scaling, autoscaler decisions, connection errors — is emitted as a structured `tracing` event with named fields. Add a subscriber and you have a full observability trail without any instrumentation code in your handlers.

@@ -1,3 +1,7 @@
+---
+description: "Write message handlers in shove: async Rust business logic that receives a typed message and context, and returns an Outcome the consumer acts on."
+---
+
 # Handlers & Context
 
 A handler is your business logic. It receives a message, does work — writes a record, calls an API, updates state — and returns an `Outcome` that tells the consumer what to do next. The library calls `handle()` for each delivered message and routes the message based on the returned `Outcome`. Handlers are parameterized on a `Topic`, which prevents accidentally sharing a handler between two topics that happen to carry the same message type.

@@ -1,3 +1,7 @@
+---
+description: "Tune Rust pub/sub throughput with shove: prefetch, worker count and concurrency, with benchmark charts for Kafka, RabbitMQ, NATS, SQS and Redis."
+---
+
 # Performance Tuning
 
 Most `shove` performance questions resolve to four levers: prefetch count, worker count, the concurrent-processing flag, and (negatively) transactional mode. Knowing which lever to pull first — and which to ignore — is what this page is for. The charts below are generated from a committed results document, and each carries its own provenance (shove version, generation date, hardware) in the caption; always measure on your own hardware and workload.

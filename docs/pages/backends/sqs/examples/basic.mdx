@@ -1,3 +1,7 @@
+---
+description: "Rust AWS SNS+SQS example: publish and consume with shove across plain, DLQ and retry topologies."
+---
+
 # SQS — Basic Pubsub
 
 Use this as your starting point for SQS integration: it covers the three non-sequenced topology shapes (minimal queue, DLQ, escalating retry backoff), all three SQS-compatible `Outcome` variants, and all three publish variants against a LocalStack backend. The SQS counterpart to the [RabbitMQ basic example](/backends/rabbitmq/examples/basic) — same programming model, different infrastructure.

@@ -1,3 +1,7 @@
+---
+description: "Rust benchmark: measure AWS SQS consumer throughput with shove on your workload profile."
+---
+
 # SQS — Stress
 
 Use this to measure SQS throughput on your workload profile and compare it against the [InMemory baseline](/backends/inmemory/examples/stress) and [RabbitMQ results](/backends/rabbitmq/examples/stress) to quantify the HTTP round-trip cost. Each consumer is an independent poll worker, reflecting SQS's architecture — the numbers here set realistic expectations before sizing a production SQS deployment.
