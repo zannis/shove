@@ -414,7 +414,7 @@ fn dead_letter_chunks(messages: &[Message]) -> Vec<std::ops::Range<usize>> {
 /// accepted, with [`dead_letter`]'s rules per message: a message the DLQ can
 /// never take is dropped and counted as lost, and one it refused for now is
 /// released after its [`refusal_backoff`]. Returns whether every message of
-/// `chunk` left the queue.
+/// `chunk` left the queue: nothing refused, and every delete confirmed.
 async fn dead_letter_chunk(
     sqs: &aws_sdk_sqs::Client,
     queue_url: &str,
@@ -504,6 +504,7 @@ async fn dead_letter_chunk(
         )
         .await;
     }
+    let mut undeleted = 0usize;
     for m in &lost {
         error!(
             queue_url,
@@ -512,7 +513,9 @@ async fn dead_letter_chunk(
             reason = reason.as_label(),
             "the DLQ can never take this message, dropping it"
         );
-        drop_lost(sqs, queue_url, m, topology, group, reason).await;
+        if !drop_lost(sqs, queue_url, m, topology, group, reason).await {
+            undeleted = undeleted.saturating_add(1);
+        }
     }
     if !dead.is_empty() {
         metrics::record_failed_n(topology.queue(), group, reason, dead.len() as u64);
@@ -526,15 +529,17 @@ async fn dead_letter_chunk(
             );
         }
         let handles = receipt_handles(dead.iter().copied());
-        for _ in 0..route_ack_batch(sqs, queue_url, handles).await {
+        let failed = route_ack_batch(sqs, queue_url, handles).await;
+        for _ in 0..failed {
             record_backend_error(BackendLabel::SnsSqs, BackendErrorKind::Ack);
         }
+        undeleted = undeleted.saturating_add(failed);
     }
-    kept.is_empty()
+    kept.is_empty() && undeleted == 0
 }
 
 /// Deletes a message nothing can hold a copy of and counts it as lost once the
-/// delete is confirmed.
+/// delete is confirmed. Returns whether it was deleted.
 async fn drop_lost(
     sqs: &aws_sdk_sqs::Client,
     queue_url: &str,
@@ -542,14 +547,16 @@ async fn drop_lost(
     topology: &QueueTopology,
     group: Option<&str>,
     reason: metrics::FailReason,
-) {
+) -> bool {
     let lost = metrics::record_terminal(topology.queue(), group, reason, true);
-    if route_ack(sqs, queue_url, message.receipt_handle().unwrap_or_default()).await {
+    let deleted = route_ack(sqs, queue_url, message.receipt_handle().unwrap_or_default()).await;
+    if deleted {
         lost.confirm_lost();
     } else {
         record_backend_error(BackendLabel::SnsSqs, BackendErrorKind::Ack);
         lost.survived();
     }
+    deleted
 }
 
 fn next_retry_count(retry_count: u32) -> u32 {
