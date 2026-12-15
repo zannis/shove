@@ -353,18 +353,42 @@ where
                 while let Some(Some(next)) = inflight.next().now_or_never() {
                     collect_finished(next, &mut envelopes, &mut pending);
                 }
-                drain_pending(
-                    &broker,
-                    topology,
-                    &queue,
-                    &mut pending,
-                    &mut next_route,
-                    &options,
-                    subscription_closed.as_ref(),
-                    &mut survivors,
-                    &redeliveries,
-                )
-                .await;
+                // Settling can wait (a full DLQ, a redelivery). The handlers
+                // still in flight run on this task, so keep polling them, and
+                // their timeouts, meanwhile; any that finish are settled by a
+                // further pass.
+                loop {
+                    let mut finished = Vec::new();
+                    {
+                        let settle = drain_pending(
+                            &broker,
+                            topology,
+                            &queue,
+                            &mut pending,
+                            &mut next_route,
+                            &options,
+                            subscription_closed.as_ref(),
+                            &mut survivors,
+                            &redeliveries,
+                        );
+                        tokio::pin!(settle);
+                        loop {
+                            tokio::select! {
+                                biased;
+                                () = &mut settle => break,
+                                Some(done) = inflight.next(), if !inflight.is_empty() => {
+                                    finished.push(done);
+                                }
+                            }
+                        }
+                    }
+                    if finished.is_empty() {
+                        break;
+                    }
+                    for done in finished {
+                        collect_finished(done, &mut envelopes, &mut pending);
+                    }
+                }
                 if inflight.is_empty() {
                     options.processing.store(false, Ordering::Release);
                 }
@@ -3325,6 +3349,97 @@ mod tests {
         assert!(
             got.iter().all(|n| *n > 0),
             "both consumers must receive messages, got {got:?}"
+        );
+    }
+
+    define_topic!(
+        SettleStallTopic,
+        Vec<u8>,
+        TopologyBuilder::new("settle-stall").dlq().build(),
+        codec = RawBytesCodec
+    );
+
+    /// Sets its flag when dropped.
+    struct SetOnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for SetOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    /// Rejects `reject`; never finishes `hang`, recording when it is dropped.
+    struct RejectOrHang {
+        hang_dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl MessageHandler<SettleStallTopic> for RejectOrHang {
+        type Context = ();
+        async fn handle(&self, body: Vec<u8>, _: MessageMetadata, _: &()) -> Outcome {
+            if body == b"reject" {
+                return Outcome::Reject;
+            }
+            let _dropped = SetOnDrop(Arc::clone(&self.hang_dropped));
+            std::future::pending::<Outcome>().await
+        }
+    }
+
+    /// A settlement that waits, here on a full dead-letter queue, must not
+    /// stop the consumer's other handlers from running: a sibling handler's
+    /// timeout still fires while the settlement is stuck.
+    #[tokio::test]
+    async fn a_stuck_settlement_does_not_stop_sibling_handler_timeouts() {
+        let broker = InMemoryBroker::with_config(InMemoryConfig {
+            default_capacity: 2,
+        });
+        let topology = SettleStallTopic::topology();
+        let queue = broker.declare(topology.queue());
+        let dlq_name = topology.dlq().expect("topology declares a DLQ");
+        let dlq = broker.declare(dlq_name);
+        for _ in 0..2 {
+            broker
+                .enqueue(&dlq, envelope(b"filler"))
+                .await
+                .expect("fill DLQ");
+        }
+        broker
+            .enqueue(&queue, envelope(b"reject"))
+            .await
+            .expect("enqueue reject");
+        broker
+            .enqueue(&queue, envelope(b"hang"))
+            .await
+            .expect("enqueue hang");
+
+        let hang_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shutdown = CancellationToken::new();
+        let mut options = ConsumerOptionsInner::defaults_with_shutdown(shutdown.clone());
+        options.prefetch_count = 2;
+        options.handler_timeout = Some(Duration::from_millis(200));
+        let run = tokio::spawn(run_concurrent_on::<SettleStallTopic, _>(
+            broker.clone(),
+            Arc::clone(&queue),
+            RejectOrHang {
+                hang_dropped: Arc::clone(&hang_dropped),
+            },
+            (),
+            options,
+            None,
+        ));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !hang_dropped.load(Ordering::Acquire) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let timed_out = hang_dropped.load(Ordering::Acquire);
+
+        broker.shutdown();
+        shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), run).await;
+
+        assert!(
+            timed_out,
+            "the hanging handler's timeout must fire while the reject waits on the full DLQ"
         );
     }
 }
