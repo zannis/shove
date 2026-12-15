@@ -525,13 +525,15 @@ pub(crate) fn record_discarded_n(_: &str, _: Option<&str>, _: FailReason, _: u64
 ///   whose event async-nats lost, and `run_dlq`'s drops. The slow-consumer
 ///   drops it does report are counted under `topic="unknown"` and
 ///   `reason="slow_consumer"`, since async-nats cannot name their topic.
-/// - **Not every terminal outcome is a discard.** SNS/SQS deliberately never
-///   calls this, on any consume path, pre-handler drops included. A standard
-///   queue with a DLQ deletes a message only once the DLQ accepted its copy,
-///   which is never a discard. A FIFO queue, and a standard queue with no
-///   DLQ, delete nothing: the message is made visible again for AWS-side
-///   redrive or for its retention period to run out. See
-///   `backends::sns::router::route_reject`.
+/// - **Not every terminal outcome is a discard.** SNS/SQS calls this on one
+///   path only, pre-handler drops included: a standard queue's DLQ refused a
+///   dead letter as too large or invalid, so the message is deleted with no
+///   copy and settled with `confirm_lost`. A standard queue with a DLQ
+///   otherwise deletes a message only once the DLQ accepted its copy, and
+///   keeps it while the DLQ refuses it for now. A FIFO queue, and a standard
+///   queue with no DLQ, delete nothing: the message is made visible again for
+///   AWS-side redrive or for its retention period to run out. See
+///   `backends::sns::router::route_reject` and `dead_letter`.
 /// - **Not every failed dead letter is a discard.** On Kafka's concurrent,
 ///   sequenced and batch consumers a dead letter that fails and may land
 ///   later retires nothing. No commit passes the record: the concurrent

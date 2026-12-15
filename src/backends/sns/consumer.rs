@@ -639,12 +639,13 @@ where
 
             let receipt_handle = msg.receipt_handle().unwrap_or_default().to_string();
             let retry_count = router::get_retry_count(&msg);
+            let runs_spent = router::runs_spent(&msg);
 
-            if budget_spent(retry_count, options.max_retries) {
+            if budget_spent(runs_spent, options.max_retries) {
                 if dlq_url.is_none() {
                     warn!(
                         queue_url,
-                        retry_count,
+                        retry_count = runs_spent,
                         max_retries = options.max_retries,
                         "message exceeded max retries, rejecting"
                     );
@@ -659,7 +660,7 @@ where
                     group.as_deref(),
                     metrics::FailReason::MaxRetriesExceeded,
                     &format!(
-                        "retry_count {retry_count} past max_retries {}",
+                        "{runs_spent} runs spent, past max_retries {}",
                         options.max_retries
                     ),
                 )
@@ -1014,7 +1015,7 @@ async fn route_outcome(
         }
         RetryDecision::Dlq { reason } => match metrics::FailReason::for_dlq_reason(reason) {
             metrics::FailReason::MaxRetriesExceeded => {
-                let sent = match dlq_url {
+                let settled = match dlq_url {
                     Some(dlq_url) => {
                         router::dead_letter(
                             sqs,
@@ -1029,9 +1030,9 @@ async fn route_outcome(
                         )
                         .await
                     }
-                    None => false,
+                    None => router::DeadLetter::Refused,
                 };
-                if !sent {
+                if settled == router::DeadLetter::Refused {
                     warn!(
                         queue_url,
                         retry_count,
@@ -1048,7 +1049,7 @@ async fn route_outcome(
                     )
                     .await;
                     if !resent {
-                        router::route_requeue(sqs, queue_url, receipt_handle).await;
+                        router::release_after_refusal(sqs, queue_url, receipt_handle, msg).await;
                     }
                 }
             }
@@ -2471,9 +2472,9 @@ where
 // of those reasons exists here: every SQS message settles independently by
 // receipt handle, so a drop settled at receive time is exactly as final as
 // one settled at flush time — parking it would only delay it. The discard
-// counter (`messages_discarded_total`) stays opted out here, same as every
-// other SQS reject path (see [`router::route_reject`]'s doc) —
-// `messages_failed_total` is the signal.
+// counter (`messages_discarded_total`) moves under the same rule as every
+// other SQS reject path: only for a dead letter the DLQ can never take (see
+// [`router::dead_letter`]).
 //
 // # No separate sequencing-guard call
 //

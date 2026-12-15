@@ -12,8 +12,7 @@
 //! - A rejected batch's `shove_messages_failed_total{reason="rejected"}`
 //!   moves once per message, while `shove_messages_discarded_total` does
 //!   **not** move at all — the batch is dead-lettered into the topic's DLQ,
-//!   and SQS opts out of the discard counter backend-wide (see
-//!   `router::route_reject`'s doc).
+//!   so every message still has a copy.
 //!
 //! Split into its own binary — as `tests/metrics_inmemory_batch.rs` is, for
 //! the same reason — because `metrics-util::debugging::DebuggingRecorder`
@@ -418,6 +417,6 @@ async fn reject_records_failed_and_leaves_discard_untouched() {
             &[("topic", REJECT_QUEUE), ("reason", "rejected")],
         ),
         0,
-        "SQS never publishes to a DLQ itself, so the discard counter must not move"
+        "the messages are in the DLQ, so the discard counter must not move"
     );
 }

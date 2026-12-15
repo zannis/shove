@@ -491,26 +491,26 @@ define_topic!(
         .build()
 );
 
-/// Retries, and stops the consumer on its first run.
-#[derive(Clone, Default)]
-struct RetryThenStop {
-    runs: Arc<AtomicU32>,
-    stop: Arc<std::sync::OnceLock<CancellationToken>>,
+/// A decodable body of `len` bytes.
+fn padded_body(len: usize) -> String {
+    let head = r#"{"seq":5,"pad":""#;
+    let tail = r#""}"#;
+    let pad = "x".repeat(len - head.len() - tail.len());
+    format!("{head}{pad}{tail}")
 }
 
-impl MessageHandler<ExhaustStuckTopic> for RetryThenStop {
-    type Context = ();
-    async fn handle(&self, _: Msg, _: MessageMetadata, _: &()) -> Outcome {
-        self.runs.fetch_add(1, Ordering::SeqCst);
-        if let Some(stop) = self.stop.get() {
-            stop.cancel();
-        }
-        Outcome::Retry
-    }
+async fn cap_message_size(f: &Fixture, url: &str, bytes: u32) {
+    f.sqs
+        .set_queue_attributes()
+        .queue_url(url)
+        .attributes(QueueAttributeName::MaximumMessageSize, bytes.to_string())
+        .send()
+        .await
+        .expect("cap message size");
 }
 
 #[tokio::test]
-async fn a_spent_message_nobody_could_take_is_released_at_once() {
+async fn a_spent_copy_whose_resend_keeps_failing_does_not_run_again() {
     let f = Fixture::start().await;
     f.declare::<ExhaustStuckTopic>().await;
     f.sqs
@@ -519,54 +519,73 @@ async fn a_spent_message_nobody_could_take_is_released_at_once() {
         .send()
         .await
         .expect("delete DLQ");
-    // A body at the queue's size cap: the re-send past the budget adds an
-    // `x-retry-count` attribute, which SQS refuses, so the dead letter and the
-    // re-send both fail.
+    // A copy a retry already re-sent, its count frozen at the last permitted
+    // run. Lowering the size cap below it makes the re-send past the budget
+    // fail for good, while the DLQ is gone.
     let url = f.url("sqs-xdlq-exhaust-stuck").await;
-    f.sqs
-        .set_queue_attributes()
-        .queue_url(&url)
-        .attributes(QueueAttributeName::MaximumMessageSize, "1024")
-        .send()
-        .await
-        .expect("cap message size");
-    let head = r#"{"seq":5,"pad":""#;
-    let tail = r#""}"#;
-    let pad = "x".repeat(1024 - head.len() - tail.len());
+    let attr = MessageAttributeValue::builder()
+        .data_type("String")
+        .string_value("0")
+        .build()
+        .expect("attribute");
     f.sqs
         .send_message()
         .queue_url(&url)
-        .message_body(format!("{head}{pad}{tail}"))
+        .message_body(padded_body(1100))
+        .message_attributes("x-retry-count", attr)
+        .send()
+        .await
+        .expect("send");
+    cap_message_size(&f, &url, 1024).await;
+
+    let handler = Fixed::new(Outcome::Retry);
+    let (shutdown, handle) = run_consumer::<ExhaustStuckTopic, _>(&f, handler.clone(), 0);
+    assert!(wait_until(|| handler.runs() >= 1).await);
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    shutdown.cancel();
+    handle.await.expect("consumer task").ok();
+
+    assert_eq!(
+        handler.runs(),
+        1,
+        "a spent message must not reach the handler again"
+    );
+    assert_eq!(f.depth(&url).await, 1, "and it is still on the queue");
+}
+
+define_topic!(
+    RefusedTopic,
+    Msg,
+    TopologyBuilder::new("sqs-xdlq-refused").dlq().build()
+);
+
+#[tokio::test]
+async fn a_message_the_dlq_can_never_take_is_discarded_and_counted() {
+    let f = Fixture::start().await;
+    f.declare::<RefusedTopic>().await;
+    cap_message_size(&f, &f.url("sqs-xdlq-refused-dlq").await, 1024).await;
+    let url = f.url("sqs-xdlq-refused").await;
+    f.sqs
+        .send_message()
+        .queue_url(&url)
+        .message_body(padded_body(1100))
         .send()
         .await
         .expect("send");
 
-    let handler = RetryThenStop::default();
-    let (shutdown, handle) = run_consumer::<ExhaustStuckTopic, _>(&f, handler.clone(), 0);
-    handler.stop.set(shutdown).expect("stop set once");
-    tokio::time::timeout(TIMEOUT, handle)
-        .await
-        .expect("consumer stopped")
-        .expect("consumer task")
-        .ok();
-    assert_eq!(handler.runs.load(Ordering::SeqCst), 1);
+    let handler = Fixed::new(Outcome::Reject);
+    let (shutdown, handle) = run_consumer::<RefusedTopic, _>(&f, handler.clone(), 3);
+    assert!(wait_until(|| handler.runs() >= 1).await);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    shutdown.cancel();
+    handle.await.expect("consumer task").ok();
+    let snap = f.snapshot();
 
-    // The queue's visibility timeout is 30s; a released message is back now.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut back = false;
-    while !back && Instant::now() < deadline {
-        back = !f
-            .sqs
-            .receive_message()
-            .queue_url(&url)
-            .wait_time_seconds(1)
-            .send()
-            .await
-            .expect("receive")
-            .messages()
-            .is_empty();
-    }
-    assert!(back, "the message should be visible again at once");
+    assert_eq!(handler.runs(), 1);
+    assert_eq!(f.depth(&url).await, 0, "the message is retired");
+    let labels = [("topic", "sqs-xdlq-refused"), ("reason", "rejected")];
+    assert_eq!(counter(&snap, FAILED, &labels), 1);
+    assert_eq!(counter(&snap, DISCARDED, &labels), 1, "and counted as lost");
 }
 
 // ---------------------------------------------------------------------------
