@@ -17,7 +17,7 @@ use crate::consumer::{HandlerTimeoutConfig, resolve_handler_timeout};
 use crate::consumer_supervisor::{AbortOnDrop, ShutdownTally, join_shards};
 use crate::error::{Result, ShoveError};
 use crate::handler::MessageHandler;
-use crate::supervision::{GroupMembers, RespawnSupervisor, harvest_if_finished};
+use crate::supervision::{GroupMembers, RespawnSupervisor, prune_finished};
 use crate::topic::{SequencedTopic, Topic};
 use crate::{DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MAX_PENDING_PER_KEY};
 
@@ -653,12 +653,12 @@ impl GroupMembers for RabbitMqConsumerGroup {
     }
 
     fn prune_finished(&mut self) {
-        let panic_count = &self.panic_count;
-        let queue = &self.queue;
-        self.consumers
-            .retain_mut(|(_, _, handle)| !harvest_if_finished(handle, panic_count, queue));
-        self.retiring
-            .retain_mut(|handle| !harvest_if_finished(handle, panic_count, queue));
+        prune_finished(
+            &mut self.consumers,
+            &mut self.retiring,
+            &self.panic_count,
+            &self.queue,
+        );
     }
 
     fn live_members(&self) -> usize {

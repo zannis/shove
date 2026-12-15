@@ -199,15 +199,22 @@ where
     let mut errors = 0usize;
     let mut panics = 0usize;
 
+    // Spawned, so a signal that panics still starts the drain.
+    let mut signal = tokio::spawn(signal);
     // `join_next` yields `None` with no task left, which disables that arm,
     // so an empty set still waits for its signal.
     tokio::select! {
         biased;
-        _ = signal => {}
-        _ = shutdown.cancelled() => {}
+        _ = &mut signal => {}
+        _ = shutdown.cancelled() => {
+            signal.abort();
+            let _ = signal.await;
+        }
         Some(res) = tasks.join_next() => {
             tracing::warn!("a consumer task ended before shutdown; stopping the rest");
             tally_join_result(res, &mut errors, &mut panics);
+            signal.abort();
+            let _ = signal.await;
         }
     }
     shutdown.cancel();
@@ -619,6 +626,31 @@ mod tests {
             "the member's own token is cancelled"
         );
         assert!(drained.load(Ordering::SeqCst), "the other shard drained");
+    }
+
+    #[tokio::test]
+    async fn drive_fifo_until_timeout_drains_when_the_signal_panics() {
+        let shutdown = CancellationToken::new();
+        let drained = Arc::new(AtomicBool::new(false));
+        let survivor = tokio::spawn({
+            let (shutdown, drained) = (shutdown.clone(), Arc::clone(&drained));
+            async move {
+                shutdown.cancelled().await;
+                drained.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        });
+
+        let outcome = drive_fifo_until_timeout(
+            vec![survivor],
+            shutdown.clone(),
+            async { panic!("the signal panics on purpose") },
+            Duration::from_secs(5),
+        )
+        .await;
+
+        assert!(outcome.is_clean(), "unexpected outcome: {outcome:?}");
+        assert!(drained.load(Ordering::SeqCst), "the shard drained");
     }
 
     #[tokio::test]

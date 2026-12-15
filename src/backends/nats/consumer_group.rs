@@ -19,7 +19,7 @@ use crate::consumer_supervisor::{AbortOnDrop, ShutdownTally, join_shards};
 use crate::error::{Result, ShoveError};
 use crate::handler::MessageHandler;
 use crate::metrics;
-use crate::supervision::{GroupMembers, RespawnSupervisor, ensure_min, harvest_if_finished};
+use crate::supervision::{GroupMembers, RespawnSupervisor, ensure_min, prune_finished};
 use crate::topic::{SequencedTopic, Topic};
 use crate::{DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MAX_PENDING_PER_KEY};
 
@@ -225,7 +225,7 @@ pub struct NatsConsumerGroup {
     /// cancelled; retained here so the final drain awaits/aborts and tallies
     /// them instead of detaching the task.
     pub(crate) retiring: Vec<JoinHandle<()>>,
-    /// Backoff + circuit-breaker state driving [`Self::ensure_min`].
+    /// Backoff and breaker state for putting back members that ended.
     pub(crate) respawn: RespawnSupervisor,
 }
 
@@ -381,12 +381,12 @@ impl NatsConsumerGroup {
     /// keep working. Panics of pruned handles are harvested into
     /// `panic_count` so the shutdown tally stays accurate.
     fn prune_finished(&mut self) {
-        let panic_count = &self.panic_count;
-        let queue = &self.queue;
-        self.consumers
-            .retain_mut(|(_, _, handle)| !harvest_if_finished(handle, panic_count, queue));
-        self.retiring
-            .retain_mut(|handle| !harvest_if_finished(handle, panic_count, queue));
+        prune_finished(
+            &mut self.consumers,
+            &mut self.retiring,
+            &self.panic_count,
+            &self.queue,
+        );
     }
 
     /// Spawn one additional consumer. Returns false at max capacity.
@@ -1053,23 +1053,6 @@ mod tests {
         assert_eq!(counter.load(Ordering::Relaxed), usize::MAX);
         count_one(&counter);
         assert_eq!(counter.load(Ordering::Relaxed), usize::MAX);
-    }
-
-    #[tokio::test]
-    async fn a_harvested_panic_saturates_the_panic_count() {
-        let mut handle: JoinHandle<()> =
-            tokio::spawn(async { panic!("the consumer task panics on purpose") });
-        for _ in 0..200 {
-            if handle.is_finished() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        let panics = AtomicUsize::new(usize::MAX);
-
-        assert!(harvest_if_finished(&mut handle, &panics, "test-queue"));
-
-        assert_eq!(panics.load(Ordering::Relaxed), usize::MAX);
     }
 
     // -- start --

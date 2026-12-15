@@ -24,7 +24,7 @@ use crate::handler::MessageHandler;
 use crate::metrics;
 #[cfg(feature = "kafka-schema-registry")]
 use crate::schema_registry::{SchemaEnforcement, SchemaRegistry, validate_message_index};
-use crate::supervision::{GroupMembers, RespawnSupervisor, ensure_min, harvest_if_finished};
+use crate::supervision::{GroupMembers, RespawnSupervisor, ensure_min, prune_finished};
 use crate::topic::{SequencedTopic, Topic};
 use crate::{DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MAX_PENDING_PER_KEY};
 
@@ -69,25 +69,19 @@ pub enum KafkaAutoOffsetReset {
     /// of a first record and exits with [`ShoveError::KafkaOffsetReset`]. A
     /// reconnect would rejoin the same group under the same policy and
     /// meet the same answer, so the member does not retry. The group's spawner
-    /// logs that error, adds one to the group's error count and returns, and
-    /// the group run keeps waiting for its shutdown signal. The count reaches
-    /// the caller as [`SupervisorOutcome::errors`] when the run ends.
+    /// logs that error and adds one to the group's error count, and the group
+    /// run, with or without autoscaling, respawns the member; every
+    /// replacement meets the same answer. The count reaches the caller as
+    /// [`SupervisorOutcome::errors`] when the run ends.
     ///
-    /// Without autoscaling nothing replaces the member: the group stays below
-    /// `min_consumers` for the life of the process, with one counted error per
-    /// member that started. With autoscaling enabled, the autoscaler tick tops
-    /// the group back up through the respawn supervisor, and every replacement
-    /// meets the same answer. The supervisor tops the group up in full on each
-    /// of its first five rounds, at least 2, 4, 8 and 16 seconds apart. The
-    /// fifth round opens the circuit and rests for 300 seconds; after that,
-    /// each round spawns one probe member per 300-second cooldown. The circuit
-    /// never becomes terminal, so a group under `None` with autoscaling on
-    /// keeps probing until an operator intervenes. Lag-driven scale-up is a
-    /// second path outside that circuit: a group with no committed offset
-    /// reports its retained backlog as lag, so while records remain on the
-    /// topic the autoscaler can add members through `scale_up`. The 300-second
-    /// cooldown therefore bounds the respawn probes, not every member the
-    /// group creates.
+    /// The run tops the group up in full on each of its first five respawn
+    /// rounds, at least 2, 4, 8 and 16 seconds apart. Once the fifth round's
+    /// members have died too, the respawn breaker opens: the run drains every
+    /// group and returns with an error, so the process exits rather than run
+    /// with no members. Lag-driven scale-up is a second path outside that
+    /// count: a group with no committed offset reports its retained backlog as
+    /// lag, so while records remain on the topic the autoscaler can add
+    /// members through `scale_up`.
     ///
     /// Commit a starting position first, with `reset_consumer_group_offsets`,
     /// or pick another policy.
@@ -732,7 +726,7 @@ pub struct KafkaConsumerGroup {
     /// cancelled; retained here so the final drain awaits/aborts and tallies
     /// them instead of detaching the task.
     pub(crate) retiring: Vec<JoinHandle<()>>,
-    /// Backoff + circuit-breaker state driving [`Self::ensure_min`].
+    /// Backoff and breaker state for putting back members that ended.
     pub(crate) respawn: RespawnSupervisor,
 }
 
@@ -915,12 +909,12 @@ impl KafkaConsumerGroup {
     /// keep working. Panics of pruned handles are harvested into
     /// `panic_count` so the shutdown tally stays accurate.
     fn prune_finished(&mut self) {
-        let panic_count = &self.panic_count;
-        let queue = &self.queue;
-        self.consumers
-            .retain_mut(|(_, _, handle)| !harvest_if_finished(handle, panic_count, queue));
-        self.retiring
-            .retain_mut(|handle| !harvest_if_finished(handle, panic_count, queue));
+        prune_finished(
+            &mut self.consumers,
+            &mut self.retiring,
+            &self.panic_count,
+            &self.queue,
+        );
     }
 
     /// Spawn one additional consumer. Returns false at max capacity.
@@ -1869,16 +1863,6 @@ mod tests {
         wait_handle_finished(&group.consumers[0].2).await;
         wait_handle_finished(&group.retiring[0]).await;
         group
-    }
-
-    #[tokio::test]
-    async fn a_harvested_panic_leaves_a_full_counter_full() {
-        let counter = AtomicUsize::new(usize::MAX);
-        let mut handle: JoinHandle<()> = tokio::spawn(async { panic!("consumer blew up") });
-        wait_handle_finished(&handle).await;
-
-        assert!(harvest_if_finished(&mut handle, &counter, "test-queue"));
-        assert_eq!(counter.load(Ordering::Relaxed), usize::MAX);
     }
 
     #[tokio::test]

@@ -19,12 +19,14 @@
 //! semantics drifting between backends when the same logic is written twice.
 
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info};
 
 /// First backoff step after a respawn round whose members died.
@@ -179,12 +181,28 @@ pub(crate) fn ensure_min(group: &mut impl GroupMembers) -> bool {
     }
 }
 
+/// A group's live members: each one's own token, busy flag and task.
+pub(crate) type Members = Vec<(CancellationToken, Arc<AtomicBool>, JoinHandle<()>)>;
+
+/// Drops finished tasks from a group's `members` and `retiring` lists,
+/// harvesting each one's panic into `panic_count` so it still reaches the
+/// shutdown tally.
+pub(crate) fn prune_finished(
+    members: &mut Members,
+    retiring: &mut Vec<JoinHandle<()>>,
+    panic_count: &AtomicUsize,
+    queue: &str,
+) {
+    members.retain_mut(|(_, _, handle)| !harvest_if_finished(handle, panic_count, queue));
+    retiring.retain_mut(|handle| !harvest_if_finished(handle, panic_count, queue));
+}
+
 /// Returns `true` if the handle is finished, harvesting its result first: a
 /// panic (non-cancelled `JoinError`) is counted into `panic_count` so it
 /// still reaches the shutdown tally even though the pruned handle will never
 /// be awaited by the final drain. Polling a finished `JoinHandle` with a
 /// no-op waker completes immediately: this never blocks.
-pub(crate) fn harvest_if_finished(
+fn harvest_if_finished(
     handle: &mut JoinHandle<()>,
     panic_count: &AtomicUsize,
     queue: &str,
@@ -218,6 +236,18 @@ mod tests {
             sup.commit(0, count);
         }
         plan
+    }
+
+    #[tokio::test]
+    async fn a_harvested_panic_leaves_a_full_counter_full() {
+        let counter = AtomicUsize::new(usize::MAX);
+        let mut handle: JoinHandle<()> = tokio::spawn(async { panic!("consumer blew up") });
+        while !handle.is_finished() {
+            tokio::task::yield_now().await;
+        }
+
+        assert!(harvest_if_finished(&mut handle, &counter, QUEUE));
+        assert_eq!(counter.load(Ordering::Relaxed), usize::MAX);
     }
 
     #[tokio::test(start_paused = true)]

@@ -24,7 +24,7 @@ use crate::consumer_group::reject_fifo_concurrency;
 use crate::consumer_supervisor::{AbortOnDrop, ShutdownTally, SupervisorOutcome, join_shards};
 use crate::error::{Result, ShoveError};
 use crate::handler::MessageHandler;
-use crate::supervision::{GroupMembers, RespawnSupervisor, ensure_min, harvest_if_finished};
+use crate::supervision::{GroupMembers, RespawnSupervisor, ensure_min, prune_finished};
 use crate::topic::{SequencedTopic, Topic};
 
 use crate::backend::consumer::ConsumerImpl;
@@ -858,12 +858,12 @@ impl GroupMembers for RedisConsumerGroup {
     }
 
     fn prune_finished(&mut self) {
-        let panic_count = &self.panic_count;
-        let queue = &self.queue;
-        self.consumers
-            .retain_mut(|(_, _, handle)| !harvest_if_finished(handle, panic_count, queue));
-        self.retiring
-            .retain_mut(|handle| !harvest_if_finished(handle, panic_count, queue));
+        prune_finished(
+            &mut self.consumers,
+            &mut self.retiring,
+            &self.panic_count,
+            &self.queue,
+        );
     }
 
     fn live_members(&self) -> usize {
