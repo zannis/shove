@@ -603,11 +603,10 @@ pub(crate) async fn route_retry(
 
 /// Delete + re-send a message whose last permitted run returned `Retry`, with
 /// its `x-retry-count` past the budget and no delay, so the arrival gate
-/// rejects the copy before the handler. On a queue with a DLQ, only once the
-/// DLQ refused the dead letter ([`dead_letter`]); the gate then tries the
-/// dead letter again. A plain [`route_reject`] or [`route_requeue`] would leave
-/// the count at the last permitted run, and the handler would run again on
-/// every redelivery.
+/// rejects the copy before the handler. Only on a queue with no DLQ: with one,
+/// [`route_dead_letter`] dead-letters the message instead. Returns whether the
+/// copy was sent; a caller releases the original after [`refusal_backoff`]
+/// when it was not.
 pub(crate) async fn route_exhausted(
     sqs: &aws_sdk_sqs::Client,
     queue_url: &str,
@@ -722,7 +721,7 @@ pub(crate) async fn route_dead_letter(
 
 /// What became of a dead letter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DeadLetter {
+enum DeadLetter {
     /// The DLQ holds the message.
     Sent,
     /// The DLQ refused it for now; the message is still on the queue.
@@ -743,7 +742,7 @@ fn is_permanent_send_error(code: Option<&str>) -> bool {
 /// How long a message whose dead letter or re-send was refused stays hidden
 /// before it is received again: 2s doubling with each receive, capped at 512s,
 /// so an outage is not retried at full API rate.
-pub(crate) fn refusal_backoff(message: &Message) -> Duration {
+fn refusal_backoff(message: &Message) -> Duration {
     let exponent = receive_count(message).unwrap_or(1).clamp(1, 9);
     Duration::from_secs(1u64.checked_shl(exponent).unwrap_or(512))
 }
@@ -786,7 +785,7 @@ pub(crate) async fn release_after_refusal(
 /// time. That is the same at-least-once property as [`route_retry`]'s delete
 /// + re-send; the failure is logged and counted as an `ack` backend error.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn dead_letter(
+async fn dead_letter(
     sqs: &aws_sdk_sqs::Client,
     queue_url: &str,
     dlq_url: &str,

@@ -480,6 +480,19 @@ async fn an_exhausted_budget_stays_spent_when_the_dlq_refuses_it() {
             &[("backend", "sns_sqs"), ("kind", "publish")]
         ) >= 1
     );
+    // The copy of the last permitted run is kept, never re-sent past its
+    // budget: its count is still the one that run had.
+    let kept = f.drain(&f.url("sqs-xdlq-exhaust-broken").await, 1).await;
+    let counts: Vec<_> = kept
+        .iter()
+        .map(|m| {
+            m.message_attributes()
+                .and_then(|a| a.get("x-retry-count"))
+                .and_then(|v| v.string_value())
+                .map(str::to_string)
+        })
+        .collect();
+    assert_eq!(counts, [Some("1".to_string())]);
 }
 
 define_topic!(

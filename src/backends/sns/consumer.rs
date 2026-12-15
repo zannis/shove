@@ -1013,46 +1013,33 @@ async fn route_outcome(
             router::route_ack(sqs, queue_url, receipt_handle).await;
         }
         RetryDecision::Dlq { reason } => match metrics::FailReason::for_dlq_reason(reason) {
-            metrics::FailReason::MaxRetriesExceeded => {
-                let settled = match dlq_url {
-                    Some(dlq_url) => {
-                        router::dead_letter(
-                            sqs,
-                            queue_url,
-                            dlq_url,
-                            receipt_handle,
-                            msg,
-                            topology,
-                            group,
-                            metrics::FailReason::MaxRetriesExceeded,
-                            "the last permitted run returned Retry",
-                        )
-                        .await
-                    }
-                    None => router::DeadLetter::Refused,
-                };
-                if settled == router::DeadLetter::Refused {
-                    warn!(
-                        queue_url,
-                        retry_count,
-                        max_retries,
-                        "message exceeded max retries, re-sending it past its budget"
-                    );
-                    let resent = router::route_exhausted(
-                        sqs,
-                        queue_url,
-                        receipt_handle,
-                        body(),
-                        attrs(),
-                        retry_count,
-                    )
-                    .await;
-                    if !resent {
-                        router::release_after_refusal(sqs, queue_url, receipt_handle, msg).await;
-                    }
+            metrics::FailReason::MaxRetriesExceeded if dlq_url.is_none() => {
+                warn!(
+                    queue_url,
+                    retry_count,
+                    max_retries,
+                    "message exceeded max retries, re-sending it past its budget"
+                );
+                let resent = router::route_exhausted(
+                    sqs,
+                    queue_url,
+                    receipt_handle,
+                    body(),
+                    attrs(),
+                    retry_count,
+                )
+                .await;
+                if !resent {
+                    router::release_after_refusal(sqs, queue_url, receipt_handle, msg).await;
                 }
             }
             reason => {
+                let cause = match reason {
+                    metrics::FailReason::MaxRetriesExceeded => {
+                        "the last permitted run returned Retry"
+                    }
+                    _ => "the handler rejected the message",
+                };
                 router::route_dead_letter(
                     sqs,
                     queue_url,
@@ -1062,7 +1049,7 @@ async fn route_outcome(
                     topology,
                     group,
                     reason,
-                    "the handler rejected the message",
+                    cause,
                 )
                 .await
             }
