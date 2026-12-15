@@ -24,6 +24,7 @@ use crate::backend::batch_consumer::{
 };
 use crate::backend::broadcast::BROADCAST_DEFER_DELAY;
 use crate::backend::handler_guard::{panic_message, timeout_lazy};
+use crate::backend::invoke::invoke_handler as shared_invoke_handler;
 use crate::consumer::validate_message_size;
 use crate::consumer_supervisor::{SupervisorOutcome, drive_fifo_until_timeout};
 use crate::error::{Result, ShoveError};
@@ -728,6 +729,9 @@ async fn run_fifo_shard<T, H>(
             }
 
             // Pop or await.
+            // Handlers run on this task and the buffer lock never waits, so a
+            // shard that is never short of work would otherwise never yield.
+            tokio::task::consume_budget().await;
             let env = match pop_or_wait(&shard, &shutdown, &broker_shutdown).await {
                 Some(e) => e,
                 None => continue 'outer,
@@ -757,12 +761,12 @@ async fn run_fifo_shard<T, H>(
                 (Outcome::Reject, None)
             } else {
                 let raw = invoke_handler_caught::<T, H>(
-                    Arc::clone(&handler),
-                    Arc::clone(&ctx),
+                    &handler,
+                    &ctx,
                     &env,
                     options.max_message_size,
                     options.handler_timeout,
-                    options.handler_timeout_outcome.clone(),
+                    options.handler_timeout_outcome.as_ref(),
                     &shutdown,
                     &broker_shutdown,
                     T::topology().queue(),
@@ -2447,16 +2451,18 @@ where
 }
 
 /// Runs the handler with panic-catching and shutdown-awareness for paths
-/// that do not catch panics themselves (the FIFO shard loop). Returns `None` when
-/// shutdown aborts the in-flight handler — the caller must drop the message.
+/// that do not catch panics themselves (the FIFO shard loop). Returns `None`
+/// when shutdown cancels the in-flight handler — the caller must drop the
+/// message. Losing the `select!` to shutdown drops the call, which cancels
+/// it at its next yield.
 #[allow(clippy::too_many_arguments)]
 async fn invoke_handler_caught<T, H>(
-    handler: Arc<H>,
-    ctx: Arc<H::Context>,
+    handler: &H,
+    ctx: &H::Context,
     env: &Envelope,
     max_size: Option<usize>,
     timeout_opt: Option<Duration>,
-    timeout_outcome: Option<Outcome>,
+    timeout_outcome: Option<&Outcome>,
     shutdown: &CancellationToken,
     broker_shutdown: &CancellationToken,
     topic: &str,
@@ -2466,53 +2472,25 @@ where
     T: Topic,
     H: MessageHandler<T>,
 {
-    // Deserialize on the caller task so the spawned task only owns the
-    // already-decoded message + metadata — avoids cloning the full Envelope
-    // on every FIFO message.
     let (message, metadata) = match prepare_message::<T>(env, max_size, topic, group) {
         Ok(pair) => pair,
         Err(reason) => return Some((Outcome::Reject, Some(reason))),
     };
-
-    let topic_owned: std::sync::Arc<str> = std::sync::Arc::from(topic);
-    let group_owned: Option<std::sync::Arc<str>> = group.map(std::sync::Arc::from);
-    let _inflight = metrics::InflightGuard::new(topic_owned.clone(), group_owned.clone());
-    let start = std::time::Instant::now();
-
-    let mut join = tokio::spawn({
-        let topic_owned = topic_owned.clone();
-        let group_owned = group_owned.clone();
-        async move {
-            run_handler::<T, H>(
-                &handler,
-                &ctx,
-                message,
-                metadata,
-                timeout_opt,
-                timeout_outcome.as_ref(),
-                &topic_owned,
-                group_owned.as_deref(),
-            )
-            .await
-        }
-    });
-
-    let outcome_opt = tokio::select! {
+    // Built inside the guard, so a panic while creating the future is caught
+    // like one raised from it.
+    let call = shared_invoke_handler(
+        async { handler.handle(message, metadata, ctx).await },
+        timeout_opt,
+        timeout_outcome,
+        topic,
+        group,
+    );
+    tokio::select! {
         biased;
-        _ = shutdown.cancelled() => { join.abort(); None }
-        _ = broker_shutdown.cancelled() => { join.abort(); None }
-        res = &mut join => Some(res.unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "handler task panicked — retrying message");
-            Outcome::Retry
-        })),
-    };
-
-    let elapsed = start.elapsed().as_secs_f64();
-    if let Some(ref o) = outcome_opt {
-        metrics::record_consumed(&topic_owned, group_owned.as_deref(), o);
-        metrics::record_processing_duration(&topic_owned, group_owned.as_deref(), o, elapsed);
+        _ = shutdown.cancelled() => None,
+        _ = broker_shutdown.cancelled() => None,
+        outcome = call => Some((outcome, None)),
     }
-    outcome_opt.map(|o| (o, None))
 }
 
 // ---------------------------------------------------------------------------
@@ -3421,6 +3399,189 @@ mod tests {
         assert!(
             timed_out,
             "the hanging handler's timeout must fire while the reject waits on the full DLQ"
+        );
+    }
+
+    /// A sequenced shard runs each handler on the shard's own task.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sequenced_handler_runs_on_the_calling_task() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let shutdown = CancellationToken::new();
+        let broker_shutdown = CancellationToken::new();
+        let call = tokio::spawn({
+            let seen = Arc::clone(&seen);
+            async move {
+                invoke_handler_caught::<BulkRefillTopic, _>(
+                    &TaskRecordingHandler { seen },
+                    &(),
+                    &envelope(b"m"),
+                    None,
+                    Some(Duration::from_secs(1)),
+                    None,
+                    &shutdown,
+                    &broker_shutdown,
+                    "bulk-refill",
+                    None,
+                )
+                .await
+            }
+        });
+        let caller = call.id();
+        let handled = call.await.expect("join");
+
+        assert!(
+            matches!(handled, Some((Outcome::Ack, None))),
+            "handled: {handled:?}"
+        );
+        let seen = seen.lock().expect("seen").clone();
+        assert_eq!(
+            seen,
+            vec![Some(caller)],
+            "the handler must run on the caller's task"
+        );
+    }
+
+    /// Panics while building its future, before anything is awaited.
+    struct PanicsBuildingTheFuture;
+
+    impl MessageHandler<BulkRefillTopic> for PanicsBuildingTheFuture {
+        type Context = ();
+        fn handle(
+            &self,
+            _: Vec<u8>,
+            _: MessageMetadata,
+            _: &(),
+        ) -> impl Future<Output = Outcome> + Send {
+            panic!("panics before returning a future");
+            #[allow(unreachable_code)]
+            async {
+                Outcome::Ack
+            }
+        }
+    }
+
+    /// A sequenced handler that panics while building its future is retried
+    /// like one that panics inside it.
+    #[tokio::test]
+    async fn a_panic_building_a_sequenced_handler_future_is_retried() {
+        let shutdown = CancellationToken::new();
+        let broker_shutdown = CancellationToken::new();
+        let handled = invoke_handler_caught::<BulkRefillTopic, _>(
+            &PanicsBuildingTheFuture,
+            &(),
+            &envelope(b"m"),
+            None,
+            Some(Duration::from_secs(1)),
+            None,
+            &shutdown,
+            &broker_shutdown,
+            "bulk-refill",
+            None,
+        )
+        .await;
+        assert!(
+            matches!(handled, Some((Outcome::Retry, None))),
+            "handled: {handled:?}"
+        );
+    }
+
+    fn self_feeding_topology() -> &'static QueueTopology {
+        static TOPOLOGY: OnceLock<QueueTopology> = OnceLock::new();
+        TOPOLOGY.get_or_init(|| {
+            TopologyBuilder::new("fifo-self-feeding")
+                .sequenced(SequenceFailure::Skip)
+                .routing_shards(1)
+                .allow_message_loss()
+                .build()
+        })
+    }
+
+    struct SelfFeedingTopic;
+    impl Topic for SelfFeedingTopic {
+        type Message = FifoMsg;
+        type Codec = JsonCodec;
+        fn topology() -> &'static QueueTopology {
+            self_feeding_topology()
+        }
+        const SEQUENCE_KEY_FN: Option<fn(&Self::Message) -> String> = Some(Self::sequence_key);
+    }
+    impl SequencedTopic for SelfFeedingTopic {
+        fn sequence_key(msg: &FifoMsg) -> String {
+            msg.id.to_string()
+        }
+    }
+
+    fn keyed_envelope() -> Envelope {
+        let payload = serde_json::to_vec(&FifoMsg { id: 1 }).expect("encode");
+        let headers = HashMap::from([(X_SEQUENCE_KEY.to_string(), "1".to_string())]);
+        Envelope::new(Bytes::from(payload), headers)
+    }
+
+    /// Acks every message after putting a fresh one on its own shard, so the
+    /// shard never runs dry.
+    struct SelfFeedingHandler {
+        broker: InMemoryBroker,
+        shard: Arc<QueueState>,
+    }
+
+    impl MessageHandler<SelfFeedingTopic> for SelfFeedingHandler {
+        type Context = ();
+        async fn handle(&self, _: FifoMsg, _: MessageMetadata, _: &()) -> Outcome {
+            let _ = self.broker.enqueue(&self.shard, keyed_envelope()).await;
+            Outcome::Ack
+        }
+    }
+
+    /// A shard whose handlers finish without waiting, on a queue that never
+    /// empties, still lets other tasks on its runtime run: here, the one that
+    /// asks it to stop.
+    #[test]
+    fn a_busy_sequenced_shard_lets_other_tasks_run() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            rt.block_on(async {
+                let broker = InMemoryBroker::with_config(InMemoryConfig {
+                    default_capacity: 64,
+                });
+                let shard = broker.declare(&InMemoryTopologyDeclarer::shard_queue_name(
+                    self_feeding_topology().queue(),
+                    0,
+                ));
+                broker
+                    .enqueue(&shard, keyed_envelope())
+                    .await
+                    .expect("seed the shard");
+                let shutdown = CancellationToken::new();
+                let options = ConsumerOptionsInner::defaults_with_shutdown(shutdown.clone());
+                let canceller = tokio::spawn({
+                    let shutdown = shutdown.clone();
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        shutdown.cancel();
+                    }
+                });
+                let consumer = InMemoryConsumer::new(broker.clone());
+                let _ = consumer
+                    .run_fifo_with_inner::<SelfFeedingTopic, _>(
+                        SelfFeedingHandler {
+                            broker: broker.clone(),
+                            shard,
+                        },
+                        (),
+                        options,
+                    )
+                    .await;
+                let _ = canceller.await;
+            });
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the shard starved the task that stops it"
         );
     }
 }
