@@ -231,7 +231,8 @@ consumers draw 1 132 925 — 566k each, 3.4x the per-consumer rate at one. At
 1 KiB one consumer draws 147 625 against 236 646 (0.624x). At 64 KiB the
 effect is absent: the one-consumer batch drain runs 1.23x its
 `consume_parallel` cell. Measured 2026-12-15 on shove 0.18.0, Low Power Mode
-off, the matrix's six-million-message drain.
+off, on the matrix's drain corpus: 6 000 000 messages at 64 B, 3 145 728 at
+1 KiB and 49 152 at 64 KiB.
 
 The 0.14.0 document showed the same two cells at 0.457x and 0.439x, and the
 investigation below was run against that one on 2026-09-11, on the same host.
