@@ -7573,6 +7573,7 @@ fn refused_drain_flags(cli: &Cli, selected: &[Flow]) -> Option<String> {
 fn refused_drain_capacity<B: Backend>(
     hcfg: &HarnessConfig<B>,
     scenarios: &[Scenario],
+    cli_fifo_messages: Option<u64>,
 ) -> Option<String> {
     let drains = || {
         scenarios
@@ -7590,7 +7591,23 @@ fn refused_drain_capacity<B: Backend>(
             )
         })
         });
-    over_prefill.or_else(|| {
+    let fifo_over = hcfg.queue_limits.and_then(|limits| {
+        let per_worker = cli_fifo_messages?;
+        scenarios
+            .iter()
+            .filter(|s| s.flow == Flow::ConsumeFifo)
+            .find(|s| per_worker > limits.capacity(s.payload_bytes))
+            .map(|s| {
+                format!(
+                    "--fifo-messages {per_worker} puts that many messages in each FIFO shard \
+                     queue, but this backend's queue holds at most {} at {} B; past that the \
+                     broker drops messages. Lower --fifo-messages",
+                    limits.capacity(s.payload_bytes),
+                    s.payload_bytes
+                )
+            })
+    });
+    over_prefill.or(fifo_over).or_else(|| {
         let limits = hcfg.queue_limits?;
         drains()
             .find(|(s, corpus)| *corpus > limits.capacity(s.payload_bytes))
@@ -7620,7 +7637,8 @@ fn fills_one_queue(flow: Flow) -> bool {
     )
 }
 
-/// Cap each corpus that fills one queue to what a limited queue holds. That
+/// Cap each corpus that fills one queue, or for FIFO one queue per worker, to
+/// what a limited queue holds. That
 /// corpus is the harness's own (the tier's, or its floor) rather than an
 /// operator flag, so it is fitted to the backend instead of refused, and the
 /// rows record what ran.
@@ -7629,8 +7647,17 @@ fn fit_queue_corpus<B: Backend>(hcfg: &HarnessConfig<B>, scenarios: &mut [Scenar
         return;
     };
     let mut announced: Vec<(Flow, usize)> = Vec::new();
-    for s in scenarios.iter_mut().filter(|s| fills_one_queue(s.flow)) {
-        let capacity = limits.capacity(s.payload_bytes);
+    for s in scenarios
+        .iter_mut()
+        .filter(|s| fills_one_queue(s.flow) || s.flow == Flow::ConsumeFifo)
+    {
+        // FIFO spreads its corpus over one queue per worker.
+        let queues = if s.flow == Flow::ConsumeFifo {
+            u64::from(s.consumers.max(1))
+        } else {
+            1
+        };
+        let capacity = limits.capacity(s.payload_bytes).saturating_mul(queues);
         if s.messages > capacity {
             if !announced.contains(&(s.flow, s.payload_bytes)) {
                 announced.push((s.flow, s.payload_bytes));
@@ -7706,7 +7733,7 @@ fn select_scenarios<B: Backend>(
         build_scenarios(cli, default_flow, hcfg.fifo_workers, hcfg.batch_size_cap),
     );
     fit_queue_corpus(hcfg, &mut scenarios);
-    if let Some(reason) = refused_drain_capacity(hcfg, &scenarios) {
+    if let Some(reason) = refused_drain_capacity(hcfg, &scenarios, cli.fifo_messages) {
         return Err(reason);
     }
     if let Some(note) = inert_drain_flags_note(cli, hcfg) {
@@ -13311,6 +13338,49 @@ mod tests {
             assert_eq!(s.flow, Flow::DlqDrain);
             assert_eq!(s.messages, limits.capacity(64), "{s:?}");
         }
+    }
+
+    #[test]
+    fn a_fifo_corpus_is_capped_per_shard_queue() {
+        // FIFO publishes its corpus over one queue per worker, so each shard
+        // queue must hold its share. The tier's corpus is the harness's own
+        // and is fitted; an operator's --fifo-messages past it is refused.
+        let limits = QueueLimits {
+            messages: 1_000,
+            bytes: 64 * 1024,
+        };
+        let base = [
+            "--flow",
+            "consume-fifo",
+            "--payload",
+            "64",
+            "--tier",
+            "moderate",
+            "--handler",
+            "zero",
+        ];
+        let scenarios = select_scenarios(&cli_args(&base), &queue_limited(), Flow::ConsumerGroup)
+            .expect("runs");
+        assert_eq!(scenarios.len(), 1);
+        let s = &scenarios[0];
+        assert_eq!(
+            s.messages,
+            limits.capacity(64) * u64::from(s.consumers),
+            "{s:?}"
+        );
+
+        let mut over = base.to_vec();
+        over.extend(["--fifo-messages", "100000"]);
+        let err = select_scenarios(&cli_args(&over), &queue_limited(), Flow::ConsumerGroup)
+            .expect_err("an operator corpus past the limits is refused");
+        assert!(err.contains("--fifo-messages"), "{err}");
+
+        let fits = limits.capacity(64).to_string();
+        let mut within = base.to_vec();
+        within.extend(["--fifo-messages", fits.as_str()]);
+        assert!(
+            select_scenarios(&cli_args(&within), &queue_limited(), Flow::ConsumerGroup).is_ok()
+        );
     }
 
     #[test]

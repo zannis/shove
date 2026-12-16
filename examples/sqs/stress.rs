@@ -446,6 +446,10 @@ mod tests {
             assert!(corpus >= 7_000, "{payload} B drains {corpus}");
         }
         assert_eq!(hcfg.backlog_payload_limit.map(|(p, _)| p), Some(1024));
+        // `SQS_FIFO_MESSAGES` per shard queue, at every payload FIFO runs.
+        for payload in [64, 1024, 65536] {
+            assert!(limits.capacity(payload) >= 100, "{payload} B");
+        }
     }
 
     #[test]
