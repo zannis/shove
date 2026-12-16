@@ -11188,9 +11188,10 @@ mod tests {
                 "nats",
                 "nats-core",
                 "rabbitmq",
-                "redis"
+                "redis",
+                "sqs"
             ],
-            "the document publishes these six backends; SQS was skipped in this pass"
+            "the document publishes all seven backends"
         );
         for run in &doc.runs {
             validate_run(run).unwrap_or_else(|e| {

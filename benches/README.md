@@ -410,8 +410,8 @@ which replaces the tier's per-consumer count in the same unit; every other
 backend runs the tier's count. The row records the corpus it ran in
 `messages`.
 
-**SQS is not in the 0.18.1 document.** It was skipped in this pass; its
-LocalStack numbers are in the 0.18.0 document in git history.
+SQS was skipped in the first 0.18.1 pass and measured separately on
+2026-12-16, on AC power with Low Power Mode off, into the same document.
 
 The 0.18.1 document was measured on 2026-12-15 and 2026-12-16. In-process,
 core NATS, NATS JetStream and Kafka ran on AC power with Low Power Mode off.
