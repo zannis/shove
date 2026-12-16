@@ -1,11 +1,10 @@
 //! Stress benchmarks for the SNS/SQS backend.
 //!
-//! Spins up a LocalStack testcontainer for the lifetime of the process.
-//! Requires a running Docker daemon and the `LOCALSTACK_AUTH_TOKEN`
-//! environment variable.
+//! Starts the official AWS Emulator in a container for the lifetime of the
+//! process. Requires a running Docker daemon.
 //!
-//!     LOCALSTACK_AUTH_TOKEN=... cargo run -q --example sqs_stress --features aws-sns-sqs
-//!     LOCALSTACK_AUTH_TOKEN=... cargo run -q --example sqs_stress --features aws-sns-sqs -- --tier moderate
+//!     cargo run -q --example sqs_stress --features aws-sns-sqs
+//!     cargo run -q --example sqs_stress --features aws-sns-sqs -- --tier moderate
 
 #[path = "../common/stress_test.rs"]
 mod harness;
@@ -17,9 +16,11 @@ use aws_sdk_sqs::types::QueueAttributeName;
 use shove::batch_consumer::BatchConsumerOptions;
 use shove::sns::{SnsConfig, SqsConsumer};
 use shove::{Backend, Broker, ConsumerOptions, Sqs, Topic};
-use testcontainers::ImageExt;
-use testcontainers::runners::AsyncRunner;
-use testcontainers_modules::localstack::LocalStack;
+
+#[path = "../../tests/support/aws_emulator.rs"]
+mod aws_emulator;
+
+use aws_emulator::{AWS_EMULATOR_VERSION, AwsEmulator};
 
 use harness::{
     BatchConsumeFn, DlqDrainFn, Flow, HarnessConfig, StressTestTopic, run_supervisor_scenarios,
@@ -42,14 +43,22 @@ const SQS_PREFETCH_CAP: u16 = 10;
 /// `batch_consumer_options`) is what makes the *result row* record 10 as well
 /// — see `HarnessConfig::batch_size_cap`. Any SQS batch bar is therefore a
 /// 10-message batch, and is not comparing like-for-like against a backend
-/// that ran 500; the numbers are LocalStack's regardless (see
+/// that ran 500; the numbers are the emulator's regardless (see
 /// `not_representative` below).
 const SQS_BATCH_SIZE_CAP: NonZeroUsize = NonZeroUsize::new(10).expect("10 is non-zero");
 
-/// Image tag started by `testcontainers_modules::localstack` (its pinned
-/// default), recorded in the results provenance so a reader knows which
-/// LocalStack produced the (non-representative) numbers.
-const LOCALSTACK_VERSION: &str = "4.5";
+/// The AWS Emulator holds at most 10 000 messages per queue and silently
+/// drops what an SNS subscription delivers past about 8 MiB of message bodies.
+/// The harness stays under both with headroom: readiness sentinels share the
+/// queue, and its size estimate is per encoded message.
+const EMULATOR_QUEUE_MESSAGES: u64 = 9_000;
+const EMULATOR_QUEUE_BYTES: u64 = 7 * 1024 * 1024 + 512 * 1024;
+
+/// About 115 messages of 64 KiB fit [`EMULATOR_QUEUE_BYTES`]: a drain of them
+/// is a window far under a second, a rung's backlog reaches them before its
+/// first completion, and a publish cell would overflow its subscribed queue.
+/// Every cell that holds a backlog stops at 1 KiB.
+const EMULATOR_MAX_BACKLOG_PAYLOAD: usize = 1024;
 
 /// Outer publish chunk size — the SNS publisher internally re-chunks to the
 /// 10-entry SNS batch limit. 500 matched the original harness's outer batch
@@ -58,38 +67,10 @@ const SQS_PUBLISH_CHUNK: usize = 500;
 
 #[tokio::main]
 async fn main() {
-    let auth_token = match std::env::var("LOCALSTACK_AUTH_TOKEN") {
-        Ok(t) => t,
-        Err(_) => {
-            eprintln!(
-                "LOCALSTACK_AUTH_TOKEN is not set. This example requires a LocalStack Pro auth \
-                 token:\n\n    export LOCALSTACK_AUTH_TOKEN=...\n"
-            );
-            std::process::exit(1);
-        }
-    };
-
-    // SAFETY: called before any concurrent env access in this process.
-    unsafe {
-        std::env::set_var("AWS_ACCESS_KEY_ID", "test");
-        std::env::set_var("AWS_SECRET_ACCESS_KEY", "test");
-        std::env::set_var("AWS_REGION", "us-east-1");
-    }
-
     harness::spawn_ctrlc_watcher();
-    let container = LocalStack::default()
-        .with_env_var("LOCALSTACK_AUTH_TOKEN", auth_token)
-        .start()
-        .await
-        .expect("failed to start LocalStack container");
-    let port = container
-        .get_host_port_ipv4(4566)
-        .await
-        .expect("failed to read LocalStack port");
-    let _container = harness::ContainerGuard::new(container);
-    let endpoint = format!("http://localhost:{port}");
-
-    wait_until_ready(&endpoint).await;
+    let emulator = AwsEmulator::start().await;
+    let endpoint = emulator.endpoint_url().to_string();
+    let _container = harness::ContainerGuard::new(emulator.into_container());
 
     let purge_endpoint = endpoint.clone();
     let purge: harness::PurgeFn = Box::new(move |topology| {
@@ -149,9 +130,8 @@ async fn main() {
                     // to 60 s. Verify emptiness instead of trusting the
                     // accepted request. (On real AWS, messages published
                     // within that window may also be deleted; this harness
-                    // only ever runs against LocalStack, whose purge is
-                    // synchronous, so verified-empty is a settled state
-                    // here.)
+                    // runs against the emulator, where verified-empty is a
+                    // settled state.)
                     Ok(_) => await_queue_empty(&sqs, &url, name).await?,
                     Err(e) => {
                         let svc = e.into_service_error();
@@ -243,17 +223,17 @@ async fn main() {
         })
     });
 
-    let hcfg = declare_capability_holes(HarnessConfig::<Sqs>::new("sqs"))
+    let hcfg = fit_to_the_emulator(declare_capability_holes(HarnessConfig::<Sqs>::new("sqs")))
         .with_prefetch_cap(SQS_PREFETCH_CAP)
         .with_batch_size_cap(SQS_BATCH_SIZE_CAP)
         .with_publish_chunk_size(SQS_PUBLISH_CHUNK)
         .with_purge(purge)
         .with_broker(
-            "AWS SQS (LocalStack)",
-            LOCALSTACK_VERSION,
-            "docker localstack",
+            "AWS SQS (AWS Emulator)",
+            AWS_EMULATOR_VERSION,
+            "docker aws-emulator",
         )
-        // The decisive flag: these numbers measure LocalStack, not AWS, so
+        // The decisive flag: these numbers measure the emulator, not AWS, so
         // they must never be published as an absolute SQS throughput claim.
         // Enforcing it here rather than in prose is the point.
         .not_representative()
@@ -274,7 +254,7 @@ async fn main() {
                     let cfg = cfg.clone();
                     async move {
                         // `connect` only builds SDK clients and never touches
-                        // LocalStack, so the retry has nothing to retry on
+                        // the emulator, so the retry has nothing to retry on
                         // unless the endpoint is actually asked something.
                         let client = <Sqs as Backend>::connect(cfg)
                             .await
@@ -314,6 +294,18 @@ fn declare_capability_holes(hcfg: HarnessConfig<Sqs>) -> HarnessConfig<Sqs> {
             "SQS does not implement HasBroadcast — per-process fan-out needs a real queue plus \
              an SNS subscription whose lifecycle shove does not manage, and a leaked queue \
              costs money forever",
+        )
+}
+
+/// Keep every cell inside what one emulated queue holds: past it the emulator
+/// refuses sends or silently drops deliveries, and a cell sized past it would
+/// measure lost messages.
+fn fit_to_the_emulator(hcfg: HarnessConfig<Sqs>) -> HarnessConfig<Sqs> {
+    hcfg.with_queue_limits(EMULATOR_QUEUE_MESSAGES, EMULATOR_QUEUE_BYTES)
+        .without_backlog_cells_above(
+            EMULATOR_MAX_BACKLOG_PAYLOAD,
+            "the AWS Emulator holds about 8 MiB per queue, so about 115 messages of 64 KiB \
+             fit, too few to time a drain, hold a rung's backlog or take a publish run",
         )
 }
 
@@ -421,30 +413,6 @@ async fn drain_queue(sqs: &aws_sdk_sqs::Client, url: &str, name: &str) -> Result
     await_queue_empty(sqs, url, name).await
 }
 
-/// Issue a `ListQueues` against LocalStack until it succeeds. Testcontainers'
-/// wait-strategy only confirms port 4566 is open; LocalStack's per-service
-/// boot continues for a few seconds afterwards, and an SDK call against an
-/// unready SQS endpoint returns errors that look like real bugs.
-async fn wait_until_ready(endpoint: &str) {
-    let aws_cfg = aws_config::from_env()
-        .region(aws_config::Region::new("us-east-1"))
-        .endpoint_url(endpoint)
-        .load()
-        .await;
-    let sqs = aws_sdk_sqs::Client::new(&aws_cfg);
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    loop {
-        if sqs.list_queues().send().await.is_ok() {
-            return;
-        }
-        if std::time::Instant::now() >= deadline {
-            panic!("LocalStack SQS did not become ready within 60s");
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-    }
-}
-
 // Example targets default to `test = false`, so this module only runs via
 // tests/bench_harness_sqs.rs, which pulls this file into a real test target.
 #[cfg(test)]
@@ -460,6 +428,28 @@ mod tests {
         assert_eq!(declared, ["consumer_group", "broadcast"]);
         assert_eq!(hcfg.parallel_flow, Flow::Supervisor);
         assert!(hcfg.drainless.is_none());
+    }
+
+    #[test]
+    fn the_pinned_drain_corpora_fit_the_emulators_queue() {
+        // scripts/bench.sh's SQS deviation: 7 000 messages, byte-capped at
+        // 7 000 KiB. Both drained payloads must fit, and 64 KiB is skipped.
+        let hcfg = fit_to_the_emulator(HarnessConfig::<Sqs>::new("sqs"));
+        let limits = hcfg.queue_limits.expect("limits set");
+        for payload in [64, 1024] {
+            let corpus = harness::DrainPlan::capped_corpus(7_000, 7_000 * 1024, payload);
+            assert!(
+                corpus <= limits.capacity(payload),
+                "{payload} B: {corpus} > {}",
+                limits.capacity(payload)
+            );
+            assert!(corpus >= 7_000, "{payload} B drains {corpus}");
+        }
+        assert_eq!(hcfg.backlog_payload_limit.map(|(p, _)| p), Some(1024));
+        // `SQS_FIFO_MESSAGES` per shard queue, at every payload FIFO runs.
+        for payload in [64, 1024, 65536] {
+            assert!(limits.capacity(payload) >= 100, "{payload} B");
+        }
     }
 
     #[test]

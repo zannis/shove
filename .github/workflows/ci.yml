@@ -187,8 +187,6 @@ jobs:
       # Required for codecov-action v5 OIDC authentication; replaces the
       # long-lived CODECOV_TOKEN secret on public repos.
       id-token: write
-    env:
-      LOCALSTACK_AUTH_TOKEN: ${{ secrets.LOCALSTACK_AUTH_TOKEN }}
     strategy:
       fail-fast: false
       matrix:
@@ -244,7 +242,7 @@ jobs:
           - name: kafka
             # kafka-msk-iam + test-support compile and run the MSK IAM tests,
             # including the OAUTHBEARER admin integration test (local Kafka
-            # container + unsecured JWT; no AWS/LocalStack needed).
+            # container + unsecured JWT; no AWS or emulator needed).
             # `metrics` asserted by `metrics_kafka_failall` and
             # `metrics_kafka_failall_no_dlq`.
             # `env-config` runs the `KafkaTopicTuning` and

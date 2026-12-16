@@ -9,12 +9,12 @@ crate locally so your change passes CI on the first try.
   `rust-toolchain.toml`; matching the pinned floor guarantees your build matches
   the documented MSRV.
 - **Docker**, running — the integration tests spin up real brokers
-  (RabbitMQ, Kafka, NATS, Redis, LocalStack) via
+  (RabbitMQ, Kafka, NATS, Redis, and the official AWS Emulator for SNS/SQS) via
   [`testcontainers`](https://docs.rs/testcontainers).
 - **`cargo-nextest`** — this repo runs tests with `cargo nextest run`, not
   `cargo test`. Install with `cargo install cargo-nextest --locked`.
-- **`dotenvx`** — used to inject secrets into the secret-bearing integration
-  tests (AWS SNS/SQS, MSK-IAM). Install from https://dotenvx.com.
+- **`dotenvx`** — used to load `.env` for the MSK-IAM integration test.
+  Install from https://dotenvx.com.
 
 ## Fast feedback loop (no Docker, no secrets)
 
@@ -46,12 +46,20 @@ the same set — and covers the in-memory suite via the `coverage` matrix's
 
 ## Running integration tests
 
-Integration tests require **Docker**. The AWS (SNS/SQS) and MSK-IAM tests
-additionally require a `LOCALSTACK_AUTH_TOKEN`, supplied through `dotenvx`:
+Integration tests require **Docker**. The SNS/SQS tests run against the
+official AWS Emulator, built on first use from the pinned, checksummed
+`tests/support/aws-emulator.Dockerfile`; they need no AWS account and no
+token. Each test points `SSL_CERT_FILE` at its own emulator's certificate, so
+run them under `cargo nextest run`, which gives every test its own process:
+under `cargo test` the tests of one binary would overwrite each other's
+certificate. The emulator holds at most 10 000 messages per queue and drops
+what SNS delivers past about 8 MiB per queue, so keep a test's corpus well
+under both.
+
+The MSK-IAM test is documented with `dotenvx`:
 
 ```sh
 cp .env.example .env
-# edit .env and fill in LOCALSTACK_AUTH_TOKEN
 dotenvx run -- cargo nextest run --features <backend-feature-set>
 ```
 
@@ -80,8 +88,8 @@ and `libsasl2-dev` for `kafka-gssapi` (Cyrus SASL). `kafka-ssl` alone links
 OpenSSL only, and CI asserts that by checking that `sasl2-sys` is absent from
 its `cargo tree -e features` output and present under `kafka-gssapi`.
 
-Backends that need no secrets (inmemory, rabbitmq, nats, kafka, redis-streams)
-can be run without `dotenvx`:
+Backends that need no secrets (inmemory, rabbitmq, nats, kafka, redis-streams,
+aws-sns-sqs) can be run without `dotenvx`:
 
 ```sh
 cargo nextest run --features <backend-feature-set>

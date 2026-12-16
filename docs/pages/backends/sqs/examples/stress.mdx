@@ -9,25 +9,24 @@ Use this to measure SQS throughput on your workload profile and compare it again
 ## Prerequisites
 
 - Docker with a running daemon
-- `LOCALSTACK_AUTH_TOKEN` environment variable set to a valid LocalStack Pro token
 - Cargo feature: `aws-sns-sqs`
 
 ## Run
 
 ```sh
-LOCALSTACK_AUTH_TOKEN=<token> cargo run --example sqs_stress --features aws-sns-sqs
+cargo run --example sqs_stress --features aws-sns-sqs
 ```
 
 Narrow to one tier or handler profile:
 
 ```sh
-LOCALSTACK_AUTH_TOKEN=<token> cargo run --example sqs_stress --features aws-sns-sqs -- --tier moderate --handler fast
+cargo run --example sqs_stress --features aws-sns-sqs -- --tier moderate --handler fast
 ```
 
 Release mode for representative numbers:
 
 ```sh
-LOCALSTACK_AUTH_TOKEN=<token> cargo run -q --release --example sqs_stress --features aws-sns-sqs
+cargo run -q --release --example sqs_stress --features aws-sns-sqs
 ```
 
 ## Expected output
@@ -49,7 +48,7 @@ moderate    20000     4  fast       1600    ...
 ...
 ```
 
-SQS throughput is significantly lower than RabbitMQ or NATS because every `ReceiveMessage`, `DeleteMessage`, and hold-queue publish is an independent HTTP round-trip to LocalStack.
+SQS throughput is significantly lower than RabbitMQ or NATS because every `ReceiveMessage`, `DeleteMessage`, and hold-queue publish is an independent HTTPS round-trip to the emulator.
 
 ## Source
 
@@ -71,9 +70,9 @@ The SQS stress binary calls `run_supervisor_scenarios` from the shared harness, 
 
 `with_purge(purge)` injects a purge closure that calls `PurgeQueue` on the main queue, the DLQ, and the FIFO shard queue between scenarios. SQS enforces a 60-second rate limit on `PurgeQueue`, so the closure ignores errors — if purge fails, the next scenario's messages are published on top of leftovers, but the harness still counts correctly once `scenario.messages` are processed. This is a deliberate trade-off: deleting and recreating queues would trigger SQS's 60-second queue-name reuse restriction, which is worse.
 
-### `SnsConfig` for LocalStack
+### `SnsConfig` for the AWS Emulator
 
-`SnsConfig { region: Some("us-east-1".into()), endpoint_url: Some(endpoint) }` redirects all AWS SDK calls to the LocalStack container. In production remove `endpoint_url` and rely on the AWS SDK's standard credential and region resolution.
+`SnsConfig { region: Some("us-east-1".into()), endpoint_url: Some(endpoint) }` redirects all AWS SDK calls to the emulator container. In production remove `endpoint_url` and rely on the AWS SDK's standard credential and region resolution.
 
 ## What to try next
 

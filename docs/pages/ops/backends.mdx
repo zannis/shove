@@ -34,7 +34,7 @@ VisibilityTimeout: 60   # seconds — set to 2× your worst-case handler time
 
 **FIFO queues have a 300 msg/s default cap.** High-throughput sequenced topics that need sequenced delivery via FIFO will hit this limit before exhausting hardware capacity. Request a quota increase via AWS Support, or switch to standard SQS queues (no ordering guarantee) if ordering is not required.
 
-**`endpoint_url` is for local dev only.** The `endpoint_url` field on `SnsConfig` points shove at a custom SQS/SNS endpoint (typically LocalStack on `http://localhost:4566`). Omit it in production, or you will point all traffic at localhost.
+**`endpoint_url` is for local dev only.** The `endpoint_url` field on `SnsConfig` points shove at a custom SQS/SNS endpoint (typically the AWS Emulator on `https://127.0.0.1:9297`). Omit it in production, or you will point all traffic at localhost.
 
 **Region matters.** SQS queues are regional. Consuming a queue in a different region than your application's default region requires explicit configuration. Cross-region fanout is handled at the SNS topic ARN level, not in shove.
 

@@ -21,10 +21,10 @@
 //!   FailAll: ACC-A = 100+200         = 300   (seq 3 + subsequent DLQ'd)
 //!            ACC-B = 50+100+150      = 300   (independent key, unaffected)
 //!
-//! Spins up a LocalStack testcontainer automatically. Requires a running
-//! Docker daemon and the `LOCALSTACK_AUTH_TOKEN` environment variable:
+//! Starts the official AWS Emulator in a container. Requires a running Docker
+//! daemon:
 //!
-//!     LOCALSTACK_AUTH_TOKEN=... cargo run --example sqs_sequenced_pubsub --features aws-sns-sqs
+//!     cargo run --example sqs_sequenced_pubsub --features aws-sns-sqs
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -36,9 +36,9 @@ use shove::{
     ConsumerOptions, MessageHandler, MessageMetadata, Outcome, SequenceFailure, SequencedTopic,
     Sqs, Topic, TopologyBuilder, define_sequenced_topic,
 };
-use testcontainers::ImageExt;
-use testcontainers::runners::AsyncRunner;
-use testcontainers_modules::localstack::LocalStack;
+#[path = "../../tests/support/aws_emulator.rs"]
+mod aws_emulator;
+use aws_emulator::AwsEmulator;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -137,30 +137,8 @@ impl MessageHandler<StrictLedger> for LedgerHandler {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let auth_token = match std::env::var("LOCALSTACK_AUTH_TOKEN") {
-        Ok(t) => t,
-        Err(_) => {
-            eprintln!(
-                "LOCALSTACK_AUTH_TOKEN is not set. This example requires a LocalStack Pro auth \
-                 token:\n\n    export LOCALSTACK_AUTH_TOKEN=...\n"
-            );
-            std::process::exit(1);
-        }
-    };
-
-    // SAFETY: called before any concurrent env access in this process.
-    unsafe {
-        std::env::set_var("AWS_ACCESS_KEY_ID", "test");
-        std::env::set_var("AWS_SECRET_ACCESS_KEY", "test");
-        std::env::set_var("AWS_REGION", "us-east-1");
-    }
-
-    let container = LocalStack::default()
-        .with_env_var("LOCALSTACK_AUTH_TOKEN", auth_token)
-        .start()
-        .await?;
-    let port = container.get_host_port_ipv4(4566).await?;
-    let endpoint = format!("http://localhost:{port}");
+    let emulator = AwsEmulator::start().await;
+    let endpoint = emulator.endpoint_url().to_string();
 
     let config = SnsConfig {
         region: Some("us-east-1".into()),
@@ -295,6 +273,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "strict ACC-B"
     );
 
-    drop(container);
+    drop(emulator);
     Ok(())
 }

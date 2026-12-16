@@ -8,8 +8,8 @@
 //! scaffolding — everything (broker, declarer, publisher) consults the same
 //! state.
 //!
-//! Each test spins up a fresh LocalStack container via testcontainers, runs
-//! the test, and drops the container on completion (automatic cleanup).
+//! Each test starts a fresh AWS Emulator container (`tests/support/aws_emulator.rs`),
+//! runs the test, and drops the container on completion (automatic cleanup).
 //!
 //! Run with: `cargo test --features sns --test sns_integration`
 
@@ -21,76 +21,27 @@ use shove::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use testcontainers::ImageExt;
 
-use testcontainers::runners::AsyncRunner;
-use testcontainers_modules::localstack::LocalStack;
+#[path = "support/aws_emulator.rs"]
+mod aws_emulator;
+use aws_emulator::AwsEmulator;
 use tokio::time::Instant;
 // ---------------------------------------------------------------------------
 // Test harness
 // ---------------------------------------------------------------------------
 
-/// Poll SNS and SQS against the LocalStack endpoint until both respond, or
-/// panic after 30s. Eliminates dispatch-failure flakes when the container is
-/// booted concurrently with other tests and the services aren't yet routable.
-async fn wait_for_localstack_ready(endpoint_url: &str) {
-    let aws_config = aws_config::from_env()
-        .region(aws_config::Region::new("us-east-1"))
-        .endpoint_url(endpoint_url)
-        .load()
-        .await;
-    let sns = aws_sdk_sns::Client::new(&aws_config);
-    let sqs = aws_sdk_sqs::Client::new(&aws_config);
-
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let sns_ok = sns.list_topics().send().await.is_ok();
-        let sqs_ok = sqs.list_queues().send().await.is_ok();
-        if sns_ok && sqs_ok {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("LocalStack services not ready within 30s at {endpoint_url}");
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
-
 struct TestBroker {
-    #[allow(dead_code)]
-    container: testcontainers::ContainerAsync<LocalStack>,
+    _emulator: AwsEmulator,
     endpoint_url: String,
 }
 
 impl TestBroker {
     async fn start() -> Self {
-        // Set dummy credentials for LocalStack.
-        unsafe {
-            std::env::set_var("AWS_ACCESS_KEY_ID", "test");
-            std::env::set_var("AWS_SECRET_ACCESS_KEY", "test");
-            std::env::set_var("AWS_REGION", "us-east-1");
-        }
-
-        let auth_token = std::env::var("LOCALSTACK_AUTH_TOKEN")
-            .expect("LOCALSTACK_AUTH_TOKEN must be set to run SNS/SQS integration tests");
-
-        let container = LocalStack::default()
-            .with_env_var("LOCALSTACK_AUTH_TOKEN", auth_token)
-            .start()
-            .await
-            .expect("failed to start LocalStack container");
-
-        let port = container
-            .get_host_port_ipv4(4566)
-            .await
-            .expect("failed to get LocalStack port");
-
-        let endpoint_url = format!("http://localhost:{port}");
-
-        wait_for_localstack_ready(&endpoint_url).await;
+        let emulator = AwsEmulator::start().await;
+        let endpoint_url = emulator.endpoint_url().to_string();
 
         Self {
-            container,
+            _emulator: emulator,
             endpoint_url,
         }
     }

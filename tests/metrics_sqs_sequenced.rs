@@ -7,7 +7,7 @@
 //! The counters this asserts were added blind — `metrics` was enabled on no
 //! coverage entry but `inmemory`, so every `record_failed` call in
 //! `backends/sns/consumer.rs` type-checked and never ran. This drives real
-//! LocalStack queues through both instrumented sequenced sites and — just as
+//! emulated SQS queues through both instrumented sequenced sites and — just as
 //! importantly — asserts that a `SequenceFailure::FailAll` cascade is *not*
 //! counted. See `metrics::FailReason` for why the cascade is excluded.
 //!
@@ -44,7 +44,7 @@
 //! (`reject=1 retry=0`, then `reject=0 retry=1` once the publish order was
 //! swapped). The second of those starved a key that had never been delivered
 //! even once, so this is contention for the receive loop rather than anything
-//! the poisoning does; no claim is made here about which SQS or LocalStack
+//! the poisoning does; no claim is made here about which SQS or emulator
 //! FIFO rule produces it. Two topics means two shard queues and two consumers,
 //! which removes the interaction rather than reasoning about it.
 //!
@@ -73,39 +73,15 @@ use shove::sns::{SnsClient, SnsConfig, SqsConsumer};
 // `metrics` crate this file names directly in `failed_total`'s signature.
 use shove::{SequenceFailure, SequencedTopic, TopologyBuilder, define_sequenced_topic};
 
-use testcontainers::ImageExt;
-use testcontainers::runners::AsyncRunner;
-use testcontainers_modules::localstack::LocalStack;
+#[path = "support/aws_emulator.rs"]
+mod aws_emulator;
+use aws_emulator::AwsEmulator;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 // ---------------------------------------------------------------------------
 // Test harness
 // ---------------------------------------------------------------------------
-
-/// Poll SNS and SQS against the LocalStack endpoint until both respond, or
-/// panic after 30s, so the test does not race the container's boot.
-async fn wait_for_localstack_ready(endpoint_url: &str) {
-    let aws_config = aws_config::from_env()
-        .region(aws_config::Region::new("us-east-1"))
-        .endpoint_url(endpoint_url)
-        .load()
-        .await;
-    let sns = aws_sdk_sns::Client::new(&aws_config);
-    let sqs = aws_sdk_sqs::Client::new(&aws_config);
-
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if sns.list_topics().send().await.is_ok() && sqs.list_queues().send().await.is_ok() {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "LocalStack services not ready within 30s at {endpoint_url}"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
 
 /// How many receives a message gets before native redrive retires it to the
 /// DLQ, for this test's queues only.
@@ -151,39 +127,17 @@ async fn shorten_redrive(sqs: &aws_sdk_sqs::Client, shard_url: &str, dlq_url: &s
 }
 
 struct TestBroker {
-    #[allow(dead_code)]
-    container: testcontainers::ContainerAsync<LocalStack>,
+    _emulator: AwsEmulator,
     endpoint_url: String,
 }
 
 impl TestBroker {
     async fn start() -> Self {
-        // Dummy credentials for LocalStack.
-        unsafe {
-            std::env::set_var("AWS_ACCESS_KEY_ID", "test");
-            std::env::set_var("AWS_SECRET_ACCESS_KEY", "test");
-            std::env::set_var("AWS_REGION", "us-east-1");
-        }
-
-        let auth_token = std::env::var("LOCALSTACK_AUTH_TOKEN")
-            .expect("LOCALSTACK_AUTH_TOKEN must be set to run SNS/SQS integration tests");
-
-        let container = LocalStack::default()
-            .with_env_var("LOCALSTACK_AUTH_TOKEN", auth_token)
-            .start()
-            .await
-            .expect("failed to start LocalStack container");
-
-        let port = container
-            .get_host_port_ipv4(4566)
-            .await
-            .expect("failed to get LocalStack port");
-        let endpoint_url = format!("http://localhost:{port}");
-
-        wait_for_localstack_ready(&endpoint_url).await;
+        let emulator = AwsEmulator::start().await;
+        let endpoint_url = emulator.endpoint_url().to_string();
 
         Self {
-            container,
+            _emulator: emulator,
             endpoint_url,
         }
     }

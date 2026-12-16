@@ -8,15 +8,9 @@ If you're already on AWS and don't want to run a broker, this is your path. SNS 
 
 ## What you need
 
-An AWS account with IAM credentials that have SNS and SQS permissions, and a region selected. For local dev, [LocalStack Pro](https://localstack.cloud/) emulates both services:
+An AWS account with IAM credentials that have SNS and SQS permissions, and a region selected. For local dev and tests, the official [AWS Emulator](https://docs.aws.amazon.com/emulator/) emulates both services with no AWS account. shove's own SNS/SQS tests run against it.
 
-```sh
-docker run --rm -p 4566:4566 \
-  -e LOCALSTACK_AUTH_TOKEN=$LOCALSTACK_AUTH_TOKEN \
-  localstack/localstack-pro
-```
-
-Set the `endpoint_url` field in `SnsConfig` to `http://localhost:4566` when targeting LocalStack. Omit it entirely for real AWS.
+The emulator serves HTTPS on port 9297 with a certificate it generates at start. Set the `endpoint_url` field in `SnsConfig` to `https://127.0.0.1:9297`, and point the AWS SDK for Rust at the certificate with `SSL_CERT_FILE=~/.aws/emulator/9297/ca.pem`. Omit `endpoint_url` entirely for real AWS. The emulator holds at most 10,000 messages per queue and is not tested for load testing.
 
 ## Install
 
@@ -168,7 +162,7 @@ A sequenced or batch consumer fails to start when it cannot read the queue's att
 
 - **Visibility timeout must be greater than handler timeout.** If a single-message handler takes longer than the visibility timeout, the message becomes re-visible on the queue and will be delivered again while the original handler is still running. Set both values consciously. Messages held in a sequenced buffer or an accumulating batch are the exception: see [Held messages](#held-messages).
 - **FIFO 300 msg/s default cap.** High-throughput sequenced topics may require quota increases via the AWS console. Standard (non-FIFO) SQS queues have no ordering guarantee and much higher throughput limits.
-- **LocalStack endpoint is for local dev only.** The `SnsConfig::endpoint_url` field should be omitted in production; it exists solely to redirect traffic to a local emulator.
+- **A local emulator endpoint is for local dev only.** The `SnsConfig::endpoint_url` field should be omitted in production; it exists solely to redirect traffic to a local emulator.
 - **Region matters.** SQS queues are regional. Cross-region fan-out requires explicit SNS topic ARN configuration — shove does not automatically route across regions.
 - **IAM permissions required:** `sns:CreateTopic`, `sns:Subscribe`, `sns:Publish`, `sqs:CreateQueue`, `sqs:ReceiveMessage`, `sqs:SendMessage`, `sqs:DeleteMessage`, `sqs:ChangeMessageVisibility`, `sqs:GetQueueAttributes`, and `sqs:SetQueueAttributes` at minimum. A consumer needs `sqs:SendMessage` on its queue, where `Retry` and `Defer` re-send a message, and on the topic's DLQ, where it dead-letters one. `SendMessage` and `DeleteMessage` also cover their batch forms.
 

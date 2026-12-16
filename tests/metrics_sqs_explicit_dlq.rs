@@ -10,8 +10,7 @@
 //! Each test installs `metrics-util`'s global `DebuggingRecorder`, which
 //! relies on `cargo-nextest` running every test in its own process.
 //!
-//! The LocalStack fixture reads `LOCALSTACK_AUTH_TOKEN` when set and runs the
-//! Community image otherwise, as `tests/sns_sqs_batch.rs` explains.
+//! Runs against the AWS Emulator through `tests/support/aws_emulator.rs`.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -39,9 +38,9 @@ use shove::topic::Topic;
 use shove::topology::TopologyBuilder;
 use shove::{BatchConsumerOptions, Sqs, define_topic};
 
-use testcontainers::ImageExt;
-use testcontainers::runners::AsyncRunner;
-use testcontainers_modules::localstack::LocalStack;
+#[path = "support/aws_emulator.rs"]
+mod aws_emulator;
+use aws_emulator::AwsEmulator;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -49,30 +48,8 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 // Fixture
 // ---------------------------------------------------------------------------
 
-async fn wait_for_localstack_ready(endpoint_url: &str) {
-    let aws_config = aws_config::from_env()
-        .region(aws_config::Region::new("us-east-1"))
-        .endpoint_url(endpoint_url)
-        .load()
-        .await;
-    let sns = aws_sdk_sns::Client::new(&aws_config);
-    let sqs = aws_sdk_sqs::Client::new(&aws_config);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if sns.list_topics().send().await.is_ok() && sqs.list_queues().send().await.is_ok() {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "LocalStack services not ready within 30s at {endpoint_url}"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
-
 struct Fixture {
-    #[allow(dead_code)]
-    container: testcontainers::ContainerAsync<LocalStack>,
+    _emulator: AwsEmulator,
     client: SnsClient,
     broker: Broker<Sqs>,
     publisher: Publisher<Sqs>,
@@ -86,27 +63,8 @@ impl Fixture {
         let snapshotter = recorder.snapshotter();
         recorder.install().expect("install debugging recorder");
 
-        unsafe {
-            std::env::set_var("AWS_ACCESS_KEY_ID", "test");
-            std::env::set_var("AWS_SECRET_ACCESS_KEY", "test");
-            std::env::set_var("AWS_REGION", "us-east-1");
-        }
-        let container = match std::env::var("LOCALSTACK_AUTH_TOKEN") {
-            Ok(token) => {
-                LocalStack::default()
-                    .with_env_var("LOCALSTACK_AUTH_TOKEN", token)
-                    .start()
-                    .await
-            }
-            Err(_) => LocalStack::default().start().await,
-        }
-        .expect("failed to start LocalStack container");
-        let port = container
-            .get_host_port_ipv4(4566)
-            .await
-            .expect("failed to get LocalStack port");
-        let endpoint_url = format!("http://localhost:{port}");
-        wait_for_localstack_ready(&endpoint_url).await;
+        let emulator = AwsEmulator::start().await;
+        let endpoint_url = emulator.endpoint_url().to_string();
 
         let client = SnsClient::new(&SnsConfig {
             region: Some("us-east-1".into()),
@@ -122,7 +80,7 @@ impl Fixture {
             .load()
             .await;
         Self {
-            container,
+            _emulator: emulator,
             client,
             broker,
             publisher,
@@ -825,12 +783,28 @@ async fn a_poison_message_keeps_its_cause_when_its_dead_letter_is_retried() {
     assert!(
         wait_until(|| !lines_with(&logs, "failed to send message to the DLQ").is_empty()).await
     );
-    f.sqs
-        .create_queue()
-        .queue_name("sqs-xdlq-poison-late-dlq")
-        .send()
-        .await
-        .expect("recreate DLQ");
+    // SQS refuses to recreate a queue name for 60 s after its deletion, and the
+    // emulator enforces the same rule; the consumer keeps retrying meanwhile.
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        match f
+            .sqs
+            .create_queue()
+            .queue_name("sqs-xdlq-poison-late-dlq")
+            .send()
+            .await
+        {
+            Ok(_) => break,
+            Err(e)
+                if e.as_service_error()
+                    .is_some_and(|e| e.is_queue_deleted_recently())
+                    && Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Err(e) => panic!("recreate DLQ: {e:?}"),
+        }
+    }
     let dead = f.drain(&dlq, 1).await;
     shutdown.cancel();
     handle.await.expect("consumer task").ok();

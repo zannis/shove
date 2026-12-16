@@ -4,18 +4,17 @@ description: "Rust AWS SQS FIFO example: sequenced delivery with shove, comparin
 
 # SQS — Sequenced Pubsub
 
-Use this when you need to verify sequenced delivery semantics on SQS: `SequenceFailure::Skip` lets a sequence continue after one bad message; `SequenceFailure::FailAll` quarantines the rest. The example asserts exact totals for both policies, giving you a concrete end-to-end test you can run against LocalStack before deploying to AWS.
+Use this when you need to verify sequenced delivery semantics on SQS: `SequenceFailure::Skip` lets a sequence continue after one bad message; `SequenceFailure::FailAll` quarantines the rest. The example asserts exact totals for both policies, giving you a concrete end-to-end test you can run against the AWS Emulator before deploying to AWS.
 
 ## Prerequisites
 
 - Docker with a running daemon
-- `LOCALSTACK_AUTH_TOKEN` environment variable set to a valid LocalStack Pro token
 - Cargo feature: `aws-sns-sqs`
 
 ## Run
 
 ```sh
-LOCALSTACK_AUTH_TOKEN=<token> cargo run --example sqs_sequenced_pubsub --features aws-sns-sqs
+cargo run --example sqs_sequenced_pubsub --features aws-sns-sqs
 ```
 
 ## Expected output
@@ -53,11 +52,11 @@ Rather than using the `Broker\<Sqs\>` facade, the example uses `SnsClient::new(&
 
 ### `SqsConsumer::run_fifo` for per-key FIFO
 
-Per-key FIFO is not yet available through the generic `Broker\<Sqs\>` API, so the example uses `SqsConsumer::new(client, queue_registry).run_fifo::<Topic, _>(handler, ctx, opts)`. Both topics use `.routing_shards(2)` — smaller than the RabbitMQ equivalent (which defaults to 8) because LocalStack's overhead per FIFO queue is higher and two shards are sufficient for two accounts. `with_prefetch_count(8)` allows up to 8 messages to be in-flight per consumer, but only one per key at a time.
+Per-key FIFO is not yet available through the generic `Broker\<Sqs\>` API, so the example uses `SqsConsumer::new(client, queue_registry).run_fifo::<Topic, _>(handler, ctx, opts)`. Both topics use `.routing_shards(2)` — smaller than the RabbitMQ equivalent (which defaults to 8) because each FIFO queue costs the local emulator more and two shards are sufficient for two accounts. `with_prefetch_count(8)` allows up to 8 messages to be in-flight per consumer, but only one per key at a time.
 
 ### Longer processing window
 
-The shutdown timer is 15 seconds (vs 5 seconds in the RabbitMQ equivalent) to account for SQS visibility timeout behaviour. When a message is retried on SQS, the hold queue is implemented as a separate SQS queue with a matching visibility timeout extension — the round-trip to LocalStack adds latency that requires a longer window.
+The shutdown timer is 15 seconds (vs 5 seconds in the RabbitMQ equivalent) to account for SQS visibility timeout behaviour. When a message is retried on SQS, the hold queue is implemented as a separate SQS queue with a matching visibility timeout extension — the round-trip to the emulator adds latency that requires a longer window.
 
 ### Totals verification
 
