@@ -9,13 +9,12 @@ Use this when sizing the prefetch and concurrency configuration for SQS I/O-boun
 ## Prerequisites
 
 - Docker with a running daemon
-- `LOCALSTACK_AUTH_TOKEN` environment variable set to a valid LocalStack Pro token
 - Cargo feature: `aws-sns-sqs`
 
 ## Run
 
 ```sh
-LOCALSTACK_AUTH_TOKEN=<token> cargo run --example sqs_concurrent_pubsub --features aws-sns-sqs
+cargo run --example sqs_concurrent_pubsub --features aws-sns-sqs
 ```
 
 ## Expected output

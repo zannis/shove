@@ -26,8 +26,8 @@ slow-timeout = { period = "90s" }
 # `metrics_sqs_sequenced` asserts exact counter values and so cannot poll the
 # metric for progress; it waits on wall-clock deadlines instead. Give it every
 # test thread for its duration so it is never scheduled alongside the ~40 tests
-# in `sns_sqs_integration`, each of which boots its own LocalStack container.
-# Per-test exclusivity rather than a `[test-groups]` cap over all the LocalStack
+# in `sns_sqs_integration`, each of which boots its own AWS Emulator container.
+# Per-test exclusivity rather than a `[test-groups]` cap over all the SNS/SQS
 # binaries: a shared group would have to serialize those 40 as well, lengthening
 # the whole leg in order to protect one test.
 filter = 'binary_id(shove::metrics_sqs_sequenced)'

@@ -5,10 +5,10 @@
 //! Compares sequential vs concurrent throughput with a slow handler, both
 //! driven through the generic `Broker<Sqs>::consumer_supervisor()` path.
 //!
-//! Spins up a LocalStack testcontainer automatically. Requires a running
-//! Docker daemon and the `LOCALSTACK_AUTH_TOKEN` environment variable:
+//! Starts the official AWS Emulator in a container. Requires a running Docker
+//! daemon:
 //!
-//!     LOCALSTACK_AUTH_TOKEN=... cargo run --example sqs_concurrent_pubsub --features aws-sns-sqs
+//!     cargo run --example sqs_concurrent_pubsub --features aws-sns-sqs
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -20,9 +20,9 @@ use shove::{
     Broker, ConsumerOptions, MessageHandler, MessageMetadata, Outcome, Publisher, Sqs,
     TopologyBuilder, define_topic,
 };
-use testcontainers::ImageExt;
-use testcontainers::runners::AsyncRunner;
-use testcontainers_modules::localstack::LocalStack;
+#[path = "../../tests/support/aws_emulator.rs"]
+mod aws_emulator;
+use aws_emulator::AwsEmulator;
 
 // ─── Message type ───────────────────────────────────────────────────────────
 
@@ -157,30 +157,8 @@ async fn run_round(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let auth_token = match std::env::var("LOCALSTACK_AUTH_TOKEN") {
-        Ok(t) => t,
-        Err(_) => {
-            eprintln!(
-                "LOCALSTACK_AUTH_TOKEN is not set. This example requires a LocalStack Pro auth \
-                 token:\n\n    export LOCALSTACK_AUTH_TOKEN=...\n"
-            );
-            std::process::exit(1);
-        }
-    };
-
-    // SAFETY: called before any concurrent env access in this process.
-    unsafe {
-        std::env::set_var("AWS_ACCESS_KEY_ID", "test");
-        std::env::set_var("AWS_SECRET_ACCESS_KEY", "test");
-        std::env::set_var("AWS_REGION", "us-east-1");
-    }
-
-    let container = LocalStack::default()
-        .with_env_var("LOCALSTACK_AUTH_TOKEN", auth_token)
-        .start()
-        .await?;
-    let port = container.get_host_port_ipv4(4566).await?;
-    let endpoint = format!("http://localhost:{port}");
+    let emulator = AwsEmulator::start().await;
+    let endpoint = emulator.endpoint_url().to_string();
 
     let msg_count = 20u32;
     let handler_delay = Duration::from_millis(100);
@@ -243,6 +221,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("  Concurrent mode overlaps handler I/O within a single consumer.");
 
     broker.close().await;
-    drop(container);
+    drop(emulator);
     Ok(())
 }

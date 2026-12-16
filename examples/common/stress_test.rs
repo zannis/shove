@@ -407,7 +407,7 @@ pub struct Cli {
     /// count is. FIFO holds no barrier and takes no drain, so this is the
     /// only knob that sizes it; every other flow keeps the tier's count. It
     /// exists for a backend whose FIFO path is slow enough that the tier's
-    /// corpus stops being a cell and becomes a day (SQS on LocalStack). The
+    /// corpus stops being a cell and becomes a day (SQS on an emulator). The
     /// row records the corpus it ran in `messages`.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     pub fifo_messages: Option<u64>,
@@ -985,6 +985,52 @@ pub struct StressTestMsg {
 /// ASCII filler of exactly `bytes` characters.
 pub fn payload_of(bytes: usize) -> String {
     "x".repeat(bytes)
+}
+
+/// A broker's per-queue storage limits, where it has any the harness must stay
+/// under: past them the broker refuses or silently drops messages, so a cell
+/// sized past them measures nothing. Bytes count each message as the topic
+/// encodes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueueLimits {
+    pub messages: u64,
+    pub bytes: u64,
+}
+
+impl QueueLimits {
+    /// The most messages of `payload_bytes` the queue holds.
+    pub fn capacity(&self, payload_bytes: usize) -> u64 {
+        self.messages
+            .min(self.bytes / encoded_len(payload_bytes).max(1))
+    }
+}
+
+/// The encoded size of one stress message carrying `payload_bytes`, with the
+/// widest ids so the estimate never undershoots. `u64::MAX` if it cannot be
+/// encoded, which no queue limit admits.
+fn encoded_len(payload_bytes: usize) -> u64 {
+    serde_json::to_vec(&StressTestMsg {
+        id: u64::MAX,
+        published_at_ns: u64::MAX,
+        payload: payload_of(payload_bytes),
+    })
+    .map_or(u64::MAX, |v| v.len() as u64)
+}
+
+/// When an offered-load rung's backlog has grown too large to keep
+/// publishing into: past the payload byte cap, or past what a limited queue
+/// holds.
+#[derive(Debug, Clone, Copy)]
+struct BacklogCap {
+    bytes: u64,
+    queue: Option<QueueLimits>,
+}
+
+impl BacklogCap {
+    fn reached(&self, lag: u64, payload_bytes: usize) -> bool {
+        lag.saturating_mul(payload_bytes as u64) > self.bytes
+            || self.queue.is_some_and(|q| lag > q.capacity(payload_bytes))
+    }
 }
 
 /// The sequence key for [`StressSeqTopic`]. Derived from the id so sequencing
@@ -2377,7 +2423,7 @@ pub struct HarnessConfig<B: Backend> {
     /// Identity of the broker under test, for the results provenance.
     pub broker: BrokerInfo,
     /// Whether an absolute throughput number from this run is safe to
-    /// publish. `false` for SQS on LocalStack, which measures LocalStack.
+    /// publish. `false` for SQS on the AWS Emulator, which measures the emulator.
     pub representative: bool,
     pub dlq_drain: Option<DlqDrainFn<B>>,
     /// See [`DlqDepthFn`] — required only where dead-lettering is
@@ -2405,6 +2451,15 @@ pub struct HarnessConfig<B: Backend> {
     /// above this would block the fill forever; the selection refuses it
     /// instead. `None` for brokers, which spill to disk.
     pub prefill_capacity: Option<u64>,
+    /// See [`QueueLimits`]: set where the broker refuses or drops messages
+    /// past a per-queue size. A drain corpus past them is refused, the
+    /// harness's own DLQ corpus is capped to them, and a rung's backlog stops
+    /// at them.
+    pub queue_limits: Option<QueueLimits>,
+    /// Cells that hold a backlog in one queue — drains, offered-load rungs
+    /// and the DLQ drain — are dropped above this payload, with the reason:
+    /// where too few messages of that size fit the queue to measure.
+    pub backlog_payload_limit: Option<(usize, &'static str)>,
     /// The flows this backend cannot run, each with the reason recorded in
     /// `unsupported[]`. Declared by the wrapper, which is the only place that
     /// knows the backend's own refusals; see [`HarnessConfig::unsupported`].
@@ -2447,6 +2502,8 @@ impl<B: Backend> HarnessConfig<B> {
             fifo_workers: SEQ_SHARDS,
             producer_client: None,
             prefill_capacity: None,
+            queue_limits: None,
+            backlog_payload_limit: None,
             unsupported: Vec::new(),
             parallel_flow: Flow::ConsumeParallel,
             drainless: None,
@@ -2482,6 +2539,29 @@ impl<B: Backend> HarnessConfig<B> {
     pub fn with_prefill_capacity(mut self, capacity: u64) -> Self {
         self.prefill_capacity = Some(capacity);
         self
+    }
+
+    /// See [`HarnessConfig::queue_limits`].
+    pub fn with_queue_limits(mut self, messages: u64, bytes: u64) -> Self {
+        self.queue_limits = Some(QueueLimits { messages, bytes });
+        self
+    }
+
+    /// See [`HarnessConfig::backlog_payload_limit`].
+    pub fn without_backlog_cells_above(
+        mut self,
+        payload_bytes: usize,
+        reason: &'static str,
+    ) -> Self {
+        self.backlog_payload_limit = Some((payload_bytes, reason));
+        self
+    }
+
+    fn backlog_cap(&self) -> BacklogCap {
+        BacklogCap {
+            bytes: self.load_backlog_cap_bytes,
+            queue: self.queue_limits,
+        }
     }
 
     pub fn with_prefetch_cap(mut self, cap: u16) -> Self {
@@ -2828,7 +2908,7 @@ async fn run_offered_load<B, T>(
     pool: ProducerPool<B>,
     rung: LoadRung,
     payload_bytes: usize,
-    backlog_cap_bytes: u64,
+    backlog_cap: BacklogCap,
     epoch: Instant,
     start: Instant,
     processed: &AtomicU64,
@@ -2848,7 +2928,7 @@ where
         publishers,
         rung,
         payload_bytes,
-        backlog_cap_bytes,
+        backlog_cap,
         epoch,
         start,
         processed,
@@ -2870,7 +2950,7 @@ async fn run_offered_load_with<B, T>(
     publishers: Vec<shove::Publisher<B>>,
     rung: LoadRung,
     payload_bytes: usize,
-    backlog_cap_bytes: u64,
+    backlog_cap: BacklogCap,
     epoch: Instant,
     start: Instant,
     processed: &AtomicU64,
@@ -2922,12 +3002,14 @@ where
         // that stops answering takes every later cell with it. Stop here;
         // the lag makes the verdict "not sustained" and the ladder skips the
         // rungs above.
-        if lag.saturating_mul(payload_bytes as u64) > backlog_cap_bytes {
+        if backlog_cap.reached(lag, payload_bytes) {
             producers.abort_all();
             backlog_capped = true;
             println!(
-                "     load: backlog of {lag} messages x {payload_bytes} B passed the {backlog_cap_bytes} B \
-                 cap at {:.1}s — producers stopped, rung not sustained",
+                "     load: backlog of {lag} messages x {payload_bytes} B passed the cap ({} B, \
+                 queue limits {:?}) at {:.1}s — producers stopped, rung not sustained",
+                backlog_cap.bytes,
+                backlog_cap.queue,
                 elapsed.as_secs_f64()
             );
             break;
@@ -4429,7 +4511,7 @@ where
                     pool,
                     rung,
                     scenario.payload_bytes,
-                    hcfg.load_backlog_cap_bytes,
+                    hcfg.backlog_cap(),
                     epoch,
                     start,
                     &processed,
@@ -5017,7 +5099,7 @@ where
                     pool,
                     rung,
                     scenario.payload_bytes,
-                    hcfg.load_backlog_cap_bytes,
+                    hcfg.backlog_cap(),
                     epoch,
                     start,
                     &processed,
@@ -5238,7 +5320,7 @@ where
                     pool,
                     rung,
                     scenario.payload_bytes,
-                    hcfg.load_backlog_cap_bytes,
+                    hcfg.backlog_cap(),
                     epoch,
                     start,
                     &processed,
@@ -7293,6 +7375,20 @@ fn filter_scenarios<B: Backend>(
             }
             continue;
         }
+        let holds_backlog =
+            scenario.drain.is_some() || scenario.load.is_some() || scenario.flow == Flow::DlqDrain;
+        if let Some((limit, reason)) = hcfg.backlog_payload_limit
+            && holds_backlog
+            && scenario.payload_bytes > limit
+        {
+            if !drain_announced {
+                drain_announced = true;
+                eprintln!(
+                    "skipping drains, offered-load rungs and dlq_drain above {limit} B — {reason}"
+                );
+            }
+            continue;
+        }
         kept.push(scenario);
     }
     if !announced.is_empty() || drain_announced {
@@ -7476,12 +7572,14 @@ fn refused_drain_capacity<B: Backend>(
     hcfg: &HarnessConfig<B>,
     scenarios: &[Scenario],
 ) -> Option<String> {
-    let capacity = hcfg.prefill_capacity?;
-    scenarios
-        .iter()
-        .filter_map(|s| s.drain.map(|d| (s, d.corpus)))
-        .find(|(_, corpus)| *corpus > capacity)
-        .map(|(s, corpus)| {
+    let drains = || {
+        scenarios
+            .iter()
+            .filter_map(|s| s.drain.map(|d| (s, d.corpus)))
+    };
+    let over_prefill =
+        hcfg.prefill_capacity.and_then(|capacity| {
+            drains().find(|(_, corpus)| *corpus > capacity).map(|(s, corpus)| {
             format!(
                 "the {} drain at {} B needs a corpus of {corpus} messages, but this backend's \
                  queue holds at most {capacity} with no consumer draining it; lower \
@@ -7489,6 +7587,49 @@ fn refused_drain_capacity<B: Backend>(
                 s.flow, s.payload_bytes
             )
         })
+        });
+    over_prefill.or_else(|| {
+        let limits = hcfg.queue_limits?;
+        drains()
+            .find(|(s, corpus)| *corpus > limits.capacity(s.payload_bytes))
+            .map(|(s, corpus)| {
+                format!(
+                    "the {} drain at {} B needs a corpus of {corpus} messages, but this \
+                     backend's queue holds at most {} messages and {} B, which is {} at this \
+                     payload; past that the broker drops messages. Lower --drain-messages or \
+                     --drain-max-bytes",
+                    s.flow,
+                    s.payload_bytes,
+                    limits.messages,
+                    limits.bytes,
+                    limits.capacity(s.payload_bytes)
+                )
+            })
+    })
+}
+
+/// Cap each `dlq_drain` corpus to what a limited queue holds. The corpus is
+/// the harness's own floor rather than an operator flag, so it is fitted to
+/// the backend instead of refused, and the rows record what ran.
+fn fit_dlq_corpus<B: Backend>(hcfg: &HarnessConfig<B>, scenarios: &mut [Scenario]) {
+    let Some(limits) = hcfg.queue_limits else {
+        return;
+    };
+    let mut announced: Vec<usize> = Vec::new();
+    for s in scenarios.iter_mut().filter(|s| s.flow == Flow::DlqDrain) {
+        let capacity = limits.capacity(s.payload_bytes);
+        if s.messages > capacity {
+            if !announced.contains(&s.payload_bytes) {
+                announced.push(s.payload_bytes);
+                eprintln!(
+                    "note: the dlq_drain corpus at {} B is capped from {} to {capacity} messages, \
+                     the most this backend's queue holds",
+                    s.payload_bytes, s.messages
+                );
+            }
+            s.messages = capacity;
+        }
+    }
 }
 
 /// The operator-facing half of [`HarnessConfig::batch_size_cap`]: the sweep is
@@ -7547,10 +7688,11 @@ fn select_scenarios<B: Backend>(
     if let Some(reason) = refused_drainless_selection(cli, hcfg, &selected) {
         return Err(reason);
     }
-    let scenarios = filter_scenarios(
+    let mut scenarios = filter_scenarios(
         hcfg,
         build_scenarios(cli, default_flow, hcfg.fifo_workers, hcfg.batch_size_cap),
     );
+    fit_dlq_corpus(hcfg, &mut scenarios);
     if let Some(reason) = refused_drain_capacity(hcfg, &scenarios) {
         return Err(reason);
     }
@@ -13077,6 +13219,167 @@ mod tests {
         assert!(err.contains("holds at most 500"), "{err}");
         let cli = cli_args(&["--flow", "consumer-group", "--drain-messages", "500"]);
         assert!(select_scenarios(&cli, &hcfg, Flow::ConsumerGroup).is_ok());
+    }
+
+    /// The SQS stress binary's shape against the AWS Emulator: a queue that
+    /// holds at most 1 000 messages and 64 KiB here, scaled down for speed.
+    fn queue_limited() -> HarnessConfig<shove::InMemory> {
+        HarnessConfig::<shove::InMemory>::new("sqs").with_queue_limits(1_000, 64 * 1024)
+    }
+
+    #[test]
+    fn a_drain_corpus_over_the_queues_message_limit_is_refused() {
+        let cli = cli_args(&[
+            "--flow",
+            "consumer-group",
+            "--payload",
+            "64",
+            "--drain-messages",
+            "1001",
+        ]);
+        let err = select_scenarios(&cli, &queue_limited(), Flow::ConsumerGroup).unwrap_err();
+        assert!(
+            err.contains("1001") && err.contains("1000 messages"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_drain_corpus_over_the_queues_byte_limit_is_refused() {
+        // 900 messages fit the count, but not 64 KiB once each is encoded.
+        let cli = cli_args(&[
+            "--flow",
+            "consumer-group",
+            "--payload",
+            "64",
+            "--drain-messages",
+            "900",
+        ]);
+        let err = select_scenarios(&cli, &queue_limited(), Flow::ConsumerGroup).unwrap_err();
+        assert!(err.contains("65536 B"), "{err}");
+        let fits = QueueLimits {
+            messages: 1_000,
+            bytes: 64 * 1024,
+        }
+        .capacity(64);
+        let cli = cli_args(&[
+            "--flow",
+            "consumer-group",
+            "--payload",
+            "64",
+            "--drain-messages",
+            &fits.to_string(),
+        ]);
+        assert!(select_scenarios(&cli, &queue_limited(), Flow::ConsumerGroup).is_ok());
+    }
+
+    #[test]
+    fn a_dlq_drain_corpus_is_capped_to_what_the_queue_holds() {
+        // The DLQ corpus is the harness's own floor (150 000 at 64 B), far
+        // past what a limited queue holds; filling it would never finish.
+        let cli = cli_args(&[
+            "--flow",
+            "dlq-drain",
+            "--payload",
+            "64",
+            "--tier",
+            "moderate",
+            "--handler",
+            "zero",
+        ]);
+        let scenarios =
+            select_scenarios(&cli, &queue_limited(), Flow::ConsumerGroup).expect("runs");
+        let limits = QueueLimits {
+            messages: 1_000,
+            bytes: 64 * 1024,
+        };
+        assert!(!scenarios.is_empty());
+        for s in &scenarios {
+            assert_eq!(s.flow, Flow::DlqDrain);
+            assert_eq!(s.messages, limits.capacity(64), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn drains_above_the_payload_limit_are_dropped_and_every_other_cell_kept() {
+        let hcfg = queue_limited()
+            .without_backlog_cells_above(1024, "too few messages fit a 64 KiB drain");
+        let cli = cli_args(&[
+            "--flow",
+            "consumer-group",
+            "--payload",
+            "64,65536",
+            "--tier",
+            "moderate",
+            "--handler",
+            "zero",
+            "--consumers",
+            "1",
+            "--drain-messages",
+            "100",
+            "--load-rates",
+            "100",
+        ]);
+        let scenarios = select_scenarios(&cli, &hcfg, Flow::ConsumerGroup).expect("runs");
+        let drains: Vec<usize> = scenarios
+            .iter()
+            .filter(|s| s.drain.is_some())
+            .map(|s| s.payload_bytes)
+            .collect();
+        assert_eq!(drains, [64]);
+        let rungs: Vec<usize> = scenarios
+            .iter()
+            .filter(|s| s.load.is_some())
+            .map(|s| s.payload_bytes)
+            .collect();
+        // A rung's backlog sits in the same queue: at 64 KiB it reaches the
+        // limit before the first completion, so it is dropped too.
+        assert_eq!(rungs, [64]);
+        // The DLQ drain fills one queue before draining it, so it goes too;
+        // cells that hold no backlog run at every payload.
+        let cli = cli_args(&[
+            "--flow",
+            "dlq-drain,publish-single,consume-fifo",
+            "--payload",
+            "64,65536",
+            "--tier",
+            "moderate",
+            "--handler",
+            "zero",
+        ]);
+        let kept: Vec<(Flow, usize)> = select_scenarios(&cli, &hcfg, Flow::ConsumerGroup)
+            .expect("runs")
+            .iter()
+            .map(|s| (s.flow, s.payload_bytes))
+            .collect();
+        assert!(kept.contains(&(Flow::DlqDrain, 64)), "{kept:?}");
+        assert!(!kept.contains(&(Flow::DlqDrain, 65536)), "{kept:?}");
+        assert!(kept.contains(&(Flow::PublishSingle, 65536)), "{kept:?}");
+        assert!(kept.contains(&(Flow::ConsumeFifo, 65536)), "{kept:?}");
+    }
+
+    #[test]
+    fn a_queue_limited_backlog_cap_fires_on_the_message_count() {
+        let limits = QueueLimits {
+            messages: 1_000,
+            bytes: 1024 * 1024,
+        };
+        let cap = HarnessConfig::<shove::InMemory>::new("sqs")
+            .with_queue_limits(limits.messages, limits.bytes)
+            .backlog_cap();
+        // 1 000 encoded 64 B messages fit 1 MiB; the count binds.
+        assert!(!cap.reached(1_000, 64));
+        assert!(cap.reached(1_001, 64));
+        // At 1 KiB the queue's bytes bind before its count.
+        let at_1k = limits.capacity(1024);
+        assert!(at_1k < 1_000, "{at_1k}");
+        assert!(!cap.reached(at_1k, 1024));
+        assert!(cap.reached(at_1k + 1, 1024));
+        // Without queue limits only the payload byte cap applies, as before.
+        let plain =
+            HarnessConfig::<shove::InMemory>::new("inmemory").with_load_backlog_cap_bytes(6_400);
+        assert!(!plain.backlog_cap().reached(100, 64));
+        assert!(plain.backlog_cap().reached(101, 64));
     }
 
     #[test]

@@ -14,7 +14,7 @@ use crate::error::ShoveError;
 pub struct SnsConfig {
     /// AWS region (e.g. "us-east-1"). None uses the SDK default chain.
     pub region: Option<String>,
-    /// Custom endpoint URL (e.g. "http://localhost:4566" for LocalStack).
+    /// Custom endpoint URL (e.g. "https://127.0.0.1:9297" for the AWS Emulator).
     pub endpoint_url: Option<String>,
 }
 

@@ -9,13 +9,12 @@ Use this to see the `Audited` wrapper on SQS. The handler returns `Outcome::Retr
 ## Prerequisites
 
 - Docker with a running daemon
-- `LOCALSTACK_AUTH_TOKEN` environment variable set to a valid LocalStack Pro token
 - Cargo features: `aws-sns-sqs,audit`
 
 ## Run
 
 ```sh
-LOCALSTACK_AUTH_TOKEN=<token> cargo run --example sqs_audited_consumer --features aws-sns-sqs,audit
+cargo run --example sqs_audited_consumer --features aws-sns-sqs,audit
 ```
 
 ## Expected output
@@ -62,7 +61,7 @@ Each delivery attempt has its own `trace_id`, because the example sets no `x-tra
 
 ### 15-second run window
 
-The supervisor runs for 15 seconds (longer than the 10-second RabbitMQ equivalent) to ensure the 5-second hold queue TTL fires and the retried message arrives before shutdown. On SQS, LocalStack's polling latency adds additional overhead beyond the bare queue TTL.
+The supervisor runs for 15 seconds (longer than the 10-second RabbitMQ equivalent) to ensure the 5-second hold queue TTL fires and the retried message arrives before shutdown. On SQS, the emulator's polling latency adds additional overhead beyond the bare queue TTL.
 
 ### Wiring: `.audited()` unchanged
 

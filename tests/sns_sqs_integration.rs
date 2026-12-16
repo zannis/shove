@@ -15,10 +15,10 @@
 //! single `broker.topology().declare::<T>()` call is enough to make ARNs
 //! visible everywhere.
 //!
-//! Each test spins up a fresh LocalStack container via testcontainers, runs
-//! the test, and drops the container on completion (automatic cleanup).
+//! Each test starts a fresh AWS Emulator container (`tests/support/aws_emulator.rs`),
+//! runs the test, and drops the container on completion (automatic cleanup).
 //!
-//! Run with: `cargo test --features aws-sns-sqs,audit --test sns_sqs_integration`
+//! Run with: `cargo nextest run --features aws-sns-sqs,audit --test sns_sqs_integration`
 
 use aws_sdk_sqs::types::{
     Message, MessageAttributeValue, MessageSystemAttributeName, QueueAttributeName,
@@ -33,10 +33,10 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
-use testcontainers::ImageExt;
 
-use testcontainers::runners::AsyncRunner;
-use testcontainers_modules::localstack::LocalStack;
+#[path = "support/aws_emulator.rs"]
+mod aws_emulator;
+use aws_emulator::AwsEmulator;
 use tokio::sync::{Mutex, Notify};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -90,67 +90,18 @@ impl WaitableCounter {
 // Test harness
 // ---------------------------------------------------------------------------
 
-/// Poll SNS and SQS against the LocalStack endpoint until both respond, or
-/// panic after 30s. Eliminates dispatch-failure flakes when the container is
-/// booted concurrently with other tests and the services aren't yet routable.
-async fn wait_for_localstack_ready(endpoint_url: &str) {
-    let aws_config = aws_config::from_env()
-        .region(aws_config::Region::new("us-east-1"))
-        .endpoint_url(endpoint_url)
-        .load()
-        .await;
-    let sns = aws_sdk_sns::Client::new(&aws_config);
-    let sqs = aws_sdk_sqs::Client::new(&aws_config);
-
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let sns_ok = sns.list_topics().send().await.is_ok();
-        let sqs_ok = sqs.list_queues().send().await.is_ok();
-        if sns_ok && sqs_ok {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("LocalStack services not ready within 30s at {endpoint_url}");
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
-
 struct TestBroker {
-    #[allow(dead_code)]
-    container: testcontainers::ContainerAsync<LocalStack>,
+    _emulator: AwsEmulator,
     endpoint_url: String,
 }
 
 impl TestBroker {
     async fn start() -> Self {
-        // Set dummy credentials for LocalStack.
-        unsafe {
-            std::env::set_var("AWS_ACCESS_KEY_ID", "test");
-            std::env::set_var("AWS_SECRET_ACCESS_KEY", "test");
-            std::env::set_var("AWS_REGION", "us-east-1");
-        }
-
-        let auth_token = std::env::var("LOCALSTACK_AUTH_TOKEN")
-            .expect("LOCALSTACK_AUTH_TOKEN must be set to run SNS/SQS integration tests");
-
-        let container = LocalStack::default()
-            .with_env_var("LOCALSTACK_AUTH_TOKEN", auth_token)
-            .start()
-            .await
-            .expect("failed to start LocalStack container");
-
-        let port = container
-            .get_host_port_ipv4(4566)
-            .await
-            .expect("failed to get LocalStack port");
-
-        let endpoint_url = format!("http://localhost:{port}");
-
-        wait_for_localstack_ready(&endpoint_url).await;
+        let emulator = AwsEmulator::start().await;
+        let endpoint_url = emulator.endpoint_url().to_string();
 
         Self {
-            container,
+            _emulator: emulator,
             endpoint_url,
         }
     }
@@ -1914,11 +1865,12 @@ async fn fifo_topic_deduplicates_identical_payloads() {
 /// be released back to the queue for another consumer, and must not land in
 /// the DLQ.
 ///
-/// The redelivery window is generous on purpose. LocalStack does not reliably
-/// honour a `ChangeMessageVisibility(0)` issued while another message of the
-/// same FIFO message group is still in flight — observed in CI, the released
-/// message sometimes only reappears when its original 30s visibility timeout
-/// expires. That is a LocalStack fidelity gap, not consumer behaviour, so this
+/// The redelivery window is generous on purpose. LocalStack, which these tests
+/// ran against before the AWS Emulator, did not reliably honour a
+/// `ChangeMessageVisibility(0)` issued while another message of the same FIFO
+/// message group was still in flight: the released message sometimes only
+/// reappeared when its original 30s visibility timeout expired. An emulator's
+/// fidelity gap is not consumer behaviour, so this
 /// test asserts *where* the message ends up, not how fast it gets there.
 #[tokio::test]
 async fn sequenced_shutdown_requeues_never_handled_buffered_message() {
@@ -2013,7 +1965,7 @@ async fn sequenced_shutdown_requeues_never_handled_buffered_message() {
         );
     }
     // Longer than the queue's 30s visibility timeout — see the note on this
-    // test about LocalStack's handling of a visibility change inside a busy
+    // test about an emulator's handling of a visibility change inside a busy
     // FIFO message group.
     let started = Instant::now();
     let deadline = started + Duration::from_secs(45);
@@ -3743,7 +3695,7 @@ async fn sequenced_buffered_message_keeps_its_receive_count_while_its_key_waits(
         "the buffered message must wait for its key"
     );
 
-    // LocalStack lets the long poll that shutdown abandoned pick up the
+    // The emulator lets the long poll that shutdown abandoned pick up the
     // released message, which adds one receive. Redelivery while it waited
     // would add two more, one per elapsed timeout.
     let count = receive_count_of(&sqs, &shard_url, 2).await;

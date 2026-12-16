@@ -22,10 +22,7 @@
 //! this mirrors the repo's established split rather than relying on that
 //! alone).
 //!
-//! Self-contained LocalStack fixture, same deliberate deviation as
-//! `tests/sns_sqs_batch.rs`: no `LOCALSTACK_AUTH_TOKEN` requirement, since
-//! `testcontainers_modules::localstack::LocalStack` pins the Community
-//! edition and SNS/SQS/redrive are core (non-Pro) services on it.
+//! Runs against the AWS Emulator through `tests/support/aws_emulator.rs`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -47,66 +44,22 @@ use shove::topic::Topic;
 use shove::topology::TopologyBuilder;
 use shove::{BatchConsumerOptions, Sqs, define_topic};
 
-use testcontainers::ImageExt;
-use testcontainers::runners::AsyncRunner;
-use testcontainers_modules::localstack::LocalStack;
-
-async fn wait_for_localstack_ready(endpoint_url: &str) {
-    let aws_config = aws_config::from_env()
-        .region(aws_config::Region::new("us-east-1"))
-        .endpoint_url(endpoint_url)
-        .load()
-        .await;
-    let sns = aws_sdk_sns::Client::new(&aws_config);
-    let sqs = aws_sdk_sqs::Client::new(&aws_config);
-
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if sns.list_topics().send().await.is_ok() && sqs.list_queues().send().await.is_ok() {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "LocalStack services not ready within 30s at {endpoint_url}"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
+#[path = "support/aws_emulator.rs"]
+mod aws_emulator;
+use aws_emulator::AwsEmulator;
 
 struct TestBroker {
-    #[allow(dead_code)]
-    container: testcontainers::ContainerAsync<LocalStack>,
+    _emulator: AwsEmulator,
     endpoint_url: String,
 }
 
 impl TestBroker {
     async fn start() -> Self {
-        unsafe {
-            std::env::set_var("AWS_ACCESS_KEY_ID", "test");
-            std::env::set_var("AWS_SECRET_ACCESS_KEY", "test");
-            std::env::set_var("AWS_REGION", "us-east-1");
-        }
-
-        let container = match std::env::var("LOCALSTACK_AUTH_TOKEN") {
-            Ok(token) => {
-                LocalStack::default()
-                    .with_env_var("LOCALSTACK_AUTH_TOKEN", token)
-                    .start()
-                    .await
-            }
-            Err(_) => LocalStack::default().start().await,
-        }
-        .expect("failed to start LocalStack container");
-
-        let port = container
-            .get_host_port_ipv4(4566)
-            .await
-            .expect("failed to get LocalStack port");
-        let endpoint_url = format!("http://localhost:{port}");
-        wait_for_localstack_ready(&endpoint_url).await;
+        let emulator = AwsEmulator::start().await;
+        let endpoint_url = emulator.endpoint_url().to_string();
 
         Self {
-            container,
+            _emulator: emulator,
             endpoint_url,
         }
     }

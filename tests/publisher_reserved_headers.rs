@@ -487,6 +487,10 @@ mod redis {
 }
 
 #[cfg(feature = "aws-sns-sqs")]
+#[path = "support/aws_emulator.rs"]
+mod aws_emulator;
+
+#[cfg(feature = "aws-sns-sqs")]
 mod sns {
     use std::time::Duration;
 
@@ -495,10 +499,9 @@ mod sns {
     use shove::sns::{SnsClient, SnsConfig};
     use shove::topology::{SequenceFailure, TopologyBuilder};
     use shove::{Broker, Sqs};
-    use testcontainers::ImageExt;
-    use testcontainers::runners::AsyncRunner;
-    use testcontainers_modules::localstack::LocalStack;
     use tokio::time::Instant;
+
+    use crate::aws_emulator::AwsEmulator;
 
     use super::{CALLER, Payload, assert_reserved, caller_headers, forged_headers, value_of};
 
@@ -528,39 +531,10 @@ mod sns {
             .await
     }
 
-    async fn start_localstack() -> (testcontainers::ContainerAsync<LocalStack>, String) {
-        // nextest runs each test in its own process, so nothing else reads the
-        // environment while it is written.
-        unsafe {
-            std::env::set_var("AWS_ACCESS_KEY_ID", "test");
-            std::env::set_var("AWS_SECRET_ACCESS_KEY", "test");
-            std::env::set_var("AWS_REGION", "us-east-1");
-        }
-        let auth_token = std::env::var("LOCALSTACK_AUTH_TOKEN")
-            .expect("LOCALSTACK_AUTH_TOKEN must be set to run the SNS/SQS tests");
-        let container = LocalStack::default()
-            .with_env_var("LOCALSTACK_AUTH_TOKEN", auth_token)
-            .start()
-            .await
-            .expect("start the LocalStack container");
-        let port = container
-            .get_host_port_ipv4(4566)
-            .await
-            .expect("get the LocalStack port");
-        let endpoint = format!("http://localhost:{port}");
-
-        let config = sdk_config(&endpoint).await;
-        let sns = aws_sdk_sns::Client::new(&config);
-        let sqs = aws_sdk_sqs::Client::new(&config);
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !(sns.list_topics().send().await.is_ok() && sqs.list_queues().send().await.is_ok()) {
-            assert!(
-                Instant::now() < deadline,
-                "LocalStack was not ready within 30s at {endpoint}"
-            );
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        (container, endpoint)
+    async fn start_emulator() -> (AwsEmulator, String) {
+        let emulator = AwsEmulator::start().await;
+        let endpoint = emulator.endpoint_url().to_string();
+        (emulator, endpoint)
     }
 
     /// Every message that reaches a shard queue within `window`, tagged with
@@ -591,7 +565,7 @@ mod sns {
 
     #[tokio::test]
     async fn publish_with_headers_rejects_shard() {
-        let (_container, endpoint) = start_localstack().await;
+        let (_emulator, endpoint) = start_emulator().await;
         let client = SnsClient::new(&SnsConfig {
             region: Some("us-east-1".into()),
             endpoint_url: Some(endpoint.clone()),

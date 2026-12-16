@@ -9,13 +9,12 @@ Use this when you want to observe how a pool of SQS poll workers drains a queue 
 ## Prerequisites
 
 - Docker with a running daemon
-- `LOCALSTACK_AUTH_TOKEN` environment variable set to a valid LocalStack Pro token
 - Cargo feature: `aws-sns-sqs`
 
 ## Run
 
 ```sh
-LOCALSTACK_AUTH_TOKEN=<token> cargo run --example sqs_consumer_groups --features aws-sns-sqs
+cargo run --example sqs_consumer_groups --features aws-sns-sqs
 ```
 
 ## Expected output
@@ -37,7 +36,7 @@ shutting down...
 done
 ```
 
-Exact numbers vary by system speed and LocalStack latency.
+Exact numbers vary by system speed and the emulator's latency.
 
 ## Source
 

@@ -49,42 +49,35 @@ MATRIX=(
 )
 
 # The first of the two documented deviations from the matrix above. Both are
-# per-backend substitutions of a single knob, both exist because one number
-# means two different things at opposite ends of the backend set, and both
-# are recorded on every row they touch — see the two runbook sections.
+# per-backend substitutions of the drain knobs, and both are recorded on every
+# row they touch — see the two runbook sections.
 #
-# The corpus is a message *count*, and it was sized for the fastest cell —
-# in-process at ~4.7 M msg/s, where six million messages buy a window of
-# about a second. SQS measures LocalStack at ~900 msg/s and fills at ~660,
-# so the same count buys a 1.7-hour window to measure what a minute would,
-# and the pass as a whole runs about 51 hours. That is the count meaning two
-# different things on two backends, not SQS being slow in a way worth
-# publishing 51 hours to show.
+# SQS runs against the official AWS Emulator, which holds at most 10 000
+# messages per queue and silently drops what an SNS subscription delivers past
+# about 8 MiB of message bodies. A drain corpus past either measures lost
+# messages, so SQS drains 7 000 messages, byte-capped at 7 000 KiB: both its
+# 64 B and 1 KiB legs drain the full 7 000. The stress binary refuses a corpus
+# past the emulator's limits rather than writing a short row, caps its own
+# dlq_drain corpus to them, stops a ladder rung whose backlog reaches them,
+# and skips every 64 KiB cell that holds a backlog (drains, rungs, dlq_drain):
+# too few messages fit the queue at that size to time one.
 #
-# Everything that makes a drain row a rate still holds at this size: the
-# window runs tens of seconds (the floor chartgen publishes at is 1 s), the
-# group assembles in the first handful of messages, and the byte cap still
-# binds the 64 KiB leg at 49 152, so that leg is unchanged. The row records
-# `drain.corpus`, so the deviation is in the document rather than only here,
-# and the performance page names the backend whose corpus differs.
-#
-# This is a per-backend corpus, not a second matrix: every other knob is
-# shared, so the flows and the axes stay comparable.
-SQS_DRAIN_MESSAGES=60000
-# The FIFO cell has no drain and no barrier, so the corpus deviation above
-# never reaches it: it publishes the tier's 5 000 messages per shard and
-# consumes them through the sequenced path, which LocalStack serves at a few
-# messages per second. That is a ten-hour cell three times over (one per
-# payload) for a number that measures LocalStack. 100 per FIFO worker (one
-# per shard on this backend), the tier's own unit, keeps the cell a few
-# minutes long and, as with the drain, the row records the corpus it ran
+# The row records `drain.corpus`, so the deviation is in the document rather
+# than only here. This is a per-backend corpus, not a second matrix: every
+# other knob is shared.
+SQS_DRAIN_MESSAGES=7000
+SQS_DRAIN_MAX_BYTES=7168000
+# The FIFO cell has no drain and no barrier: it publishes the tier's 5 000
+# messages per shard inside its window. 100 per FIFO worker (one per shard on
+# this backend), the tier's own unit, keeps each shard queue under the
+# emulator's limits at every payload, and the row records the corpus it ran
 # (`messages`).
 SQS_FIFO_MESSAGES=100
 
 # The second deviation, and the mirror image of the first: SQS drains a
-# smaller corpus because it is the only backend slow enough that the pinned
-# count means something else there, and in-process is allowed a larger one
-# because it is the only backend fast enough that the pinned *byte cap* does.
+# smaller corpus because its emulator holds less than the pinned corpus, and
+# in-process is allowed a larger one because it is the only backend fast
+# enough that the pinned *byte cap* means something else there.
 #
 # At the matrix's 3 GiB the 64 KiB leg is 49 152 messages, and the 2026-09-08
 # run drained every one of the in-process 64 KiB cells in 0.09-0.46 s. That is
@@ -191,10 +184,8 @@ if [ "$needs_docker" = 1 ]; then
 fi
 
 if [ "$target" = sqs ]; then
-  [ -n "${LOCALSTACK_AUTH_TOKEN:-}" ] \
-    || die "LOCALSTACK_AUTH_TOKEN is not set; run through 'dotenvx run -- scripts/bench.sh sqs'"
-
   substitute_knob --drain-messages "$SQS_DRAIN_MESSAGES"
+  substitute_knob --drain-max-bytes "$SQS_DRAIN_MAX_BYTES"
   # Appended rather than substituted: the matrix carries no --fifo-messages,
   # because every other backend runs the tier's FIFO corpus.
   MATRIX+=(--fifo-messages "$SQS_FIFO_MESSAGES")
@@ -229,7 +220,7 @@ log="$LOG_DIR/$target-$(date -u +%Y%m%dT%H%M%SZ).log"
 echo "backend:  $target ($example, --features $features)"
 echo "matrix:   ${MATRIX[*]} ${extra[*]:-}"
 if [ "$target" = sqs ]; then
-  echo "deviation: drain corpus $SQS_DRAIN_MESSAGES, not the pinned 6000000, and FIFO corpus $SQS_FIFO_MESSAGES per FIFO worker — see the comments in this script"
+  echo "deviation: drain corpus $SQS_DRAIN_MESSAGES under a $SQS_DRAIN_MAX_BYTES B cap, not the pinned 6000000 under 3221225472, no 64 KiB drains, rungs or dlq_drain, and FIFO corpus $SQS_FIFO_MESSAGES per FIFO worker — the AWS Emulator's queue limits; see the comments in this script"
 fi
 if [ "$target" = nats-core ]; then
   echo "deviation: no drain rows — core NATS keeps nothing for a consumer not yet listening, so the consume flows run only the offered-load ladder and the --drain-* knobs are inert"

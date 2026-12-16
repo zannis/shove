@@ -4042,53 +4042,32 @@ mod held_batch_tests {
     }
 }
 
-/// Against a real LocalStack container. The sequenced loop's release on a
-/// receive error has no test here: LocalStack, like SQS, keeps a released FIFO
+#[cfg(test)]
+#[path = "../../../tests/support/aws_emulator.rs"]
+mod aws_emulator;
+
+/// Against the official AWS Emulator. The sequenced loop's release on a
+/// receive error has no test here: the emulator, like SQS, keeps a released FIFO
 /// message hidden while the running message holds its group, so neither the
 /// queue's counts nor a redelivery can show the release.
 #[cfg(test)]
-mod localstack_tests {
+mod emulator_tests {
+    use super::aws_emulator::AwsEmulator;
     use super::*;
     use crate::TopologyBuilder;
     use aws_config::timeout::TimeoutConfig;
     use aws_sdk_sqs::types::QueueAttributeName;
     use std::sync::OnceLock;
-    use testcontainers::ContainerAsync;
-    use testcontainers::ImageExt;
-    use testcontainers::runners::AsyncRunner;
-    use testcontainers_modules::localstack::LocalStack;
 
     struct Broker {
-        container: ContainerAsync<LocalStack>,
+        emulator: AwsEmulator,
         endpoint: String,
     }
 
-    async fn start_localstack() -> Broker {
-        let token = std::env::var("LOCALSTACK_AUTH_TOKEN")
-            .expect("LOCALSTACK_AUTH_TOKEN must be set to run SQS tests");
-        let container = LocalStack::default()
-            .with_env_var("LOCALSTACK_AUTH_TOKEN", token)
-            .start()
-            .await
-            .expect("start LocalStack");
-        let port = container
-            .get_host_port_ipv4(4566)
-            .await
-            .expect("LocalStack port");
-        let endpoint = format!("http://localhost:{port}");
-        let sqs = client(&endpoint);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        while sqs.list_queues().send().await.is_err() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "LocalStack SQS not ready within 30s"
-            );
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        Broker {
-            container,
-            endpoint,
-        }
+    async fn start_emulator() -> Broker {
+        let emulator = AwsEmulator::start().await;
+        let endpoint = emulator.endpoint_url().to_string();
+        Broker { emulator, endpoint }
     }
 
     fn client(endpoint: &str) -> aws_sdk_sqs::Client {
@@ -4172,7 +4151,7 @@ mod localstack_tests {
     async fn buffered_messages_are_released_before_the_running_handler_is_awaited() {
         static TOPOLOGY: OnceLock<QueueTopology> = OnceLock::new();
         let topology = TOPOLOGY.get_or_init(|| TopologyBuilder::new("shutdown-order").build());
-        let broker = start_localstack().await;
+        let broker = start_emulator().await;
         let sqs = client(&broker.endpoint);
         let queue_url = create_queue(&sqs, "shutdown-order", false).await;
         for body in ["running", "buffered"] {
@@ -4274,7 +4253,7 @@ mod localstack_tests {
     /// the release that follows the failure is still inside its own 2s.
     #[tokio::test]
     async fn a_receive_error_releases_the_accumulated_batch() {
-        let broker = start_localstack().await;
+        let broker = start_emulator().await;
         let setup = client(&broker.endpoint);
         let queue_url = create_queue(&setup, "batch-receive-error", false).await;
         for body in ["a", "b"] {
@@ -4316,13 +4295,19 @@ mod localstack_tests {
             (0, 2),
             "the batch did not take both messages"
         );
-        broker.container.pause().await.expect("pause LocalStack");
+        broker
+            .emulator
+            .container()
+            .pause()
+            .await
+            .expect("pause the emulator");
         tokio::time::sleep(Duration::from_secs(3)).await;
         broker
-            .container
+            .emulator
+            .container()
             .unpause()
             .await
-            .expect("unpause LocalStack");
+            .expect("unpause the emulator");
 
         assert_eq!(
             wait_for(&setup, &queue_url, Duration::from_secs(5), (2, 0)).await,
@@ -4345,7 +4330,7 @@ mod localstack_tests {
                 .hold_queue(Duration::from_secs(3))
                 .build()
         });
-        let broker = start_localstack().await;
+        let broker = start_emulator().await;
         let sqs = client(&broker.endpoint);
         let queue_url = create_queue(&sqs, "retry-delay.fifo", true).await;
         sqs.send_message()

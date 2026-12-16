@@ -25,7 +25,7 @@ Every published row is measured with the same sampled core matrix:
 | `--handler zero` | no-op handler | measures shove and the broker, not simulated work |
 | `--consumers 1,2,4,8` | four points on the scaling curve | the sampling lever for the published matrix |
 | `--concurrent` | concurrent processing within each consumer | without it every consumer handles one message at a time, and the parallel flows measure ack round trips instead of throughput |
-| `--drain-messages 6000000` | the drain corpus for the consume flows | see below; sized so the group assembles well inside the first half of the corpus on the fastest cell and the window still lasts several seconds. **SQS is the one exception, at 60 000** — see "The SQS corpus deviation" |
+| `--drain-messages 6000000` | the drain corpus for the consume flows | see below; sized so the group assembles well inside the first half of the corpus on the fastest cell and the window still lasts several seconds. **SQS is the one exception, at 7 000 under a 7 000 KiB cap and with nothing that holds a backlog at 64 KiB** — see "The SQS corpus deviation" |
 | `--drain-max-bytes 3221225472` | cap on `corpus × payload_bytes` | 3 GiB: 6 M messages at 64 B, 3 M at 1 KiB, about 49 k at 64 KiB — what the 8 GB Docker VM holds, and every containerised backend stages its corpus inside it. **In-process is the one exception, at 32 GiB** — see "The in-process byte cap deviation" |
 | `--load-rates …` | the offered-load ladder for the consume flows | see below; three rungs, because the ladder measures latency at a sustained rate and the ceiling comes from the drain |
 | `--load-window-secs 10` | how long each rung holds its rate | long enough for a rate |
@@ -189,17 +189,15 @@ scripts/bench.sh kafka
 | `nats-core` | `nats_core_stress` | `nats-core` | Docker |
 | `rabbitmq` | `rabbitmq_stress` | `rabbitmq` | Docker |
 | `redis` | `redis_stress` | `redis-streams` | Docker |
-| `sqs` | `sqs_stress` | `aws-sns-sqs` | Docker and `LOCALSTACK_AUTH_TOKEN` |
+| `sqs` | `sqs_stress` | `aws-sns-sqs` | Docker |
 
 The Docker backends start their own testcontainer and tear it down at exit.
-SQS runs against LocalStack, so its numbers measure LocalStack and the harness
-marks them `representative: false`. The chart generator draws no
-non-representative run; the performance page states its numbers in prose.
-Supply the token through dotenvx:
-
-```sh
-dotenvx run -- scripts/bench.sh sqs
-```
+SQS runs against the official AWS Emulator, pinned and checksummed in
+`tests/support/aws-emulator.Dockerfile` (the image is built on first use).
+Its numbers measure the emulator, not the AWS service, so the harness marks
+them `representative: false`. The chart generator draws no non-representative
+run; the performance page states its numbers in prose. AWS also says the
+emulator is not tested for load testing.
 
 Run backends one after another, never in parallel. Two harnesses on one host
 contend for CPU and skew each other's windows, and two merges into the same
@@ -375,35 +373,40 @@ subject live, so there is no backlog to drain).
 
 ### The SQS corpus deviation
 
-SQS is also the one backend that does not drain the matrix's corpus. It runs
-**60 000** messages, set as `SQS_DRAIN_MESSAGES` in `scripts/bench.sh` and
-substituted into the matrix for that target only; every other knob is shared.
-The script prints a `deviation:` line at the top of the SQS log.
+SQS is also the one backend that does not drain the matrix's corpus. The AWS
+Emulator holds at most 10 000 messages per queue, and silently drops what an
+SNS subscription delivers past about 8 MiB of message bodies: on 2026-12-16
+every 1 KiB drain of 8 000 stalled at about 7 804, with no error anywhere. A
+corpus past either limit measures lost messages, so SQS drains **7 000**
+messages under a **7 000 KiB** byte cap, set as `SQS_DRAIN_MESSAGES` and
+`SQS_DRAIN_MAX_BYTES` in `scripts/bench.sh` and substituted into the matrix
+for that target only; every other knob is shared. Both the 64 B and 1 KiB legs
+drain the full 7 000. The script prints a `deviation:` line at the top of the
+SQS log.
 
-The corpus is a message *count*, and six million was sized for the fastest
-cell — in-process at ~4.7 M msg/s, where it buys a window of about a second.
-Measured against LocalStack, SQS drains at ~900 msg/s and fills at ~660, so
-the same count buys a 1.7-hour window to measure what a minute measures, and
-the pass as a whole runs about 51 hours. The deviation exists because one
-count means two different things on backends three orders of magnitude apart,
-not to spare SQS a fair measurement.
+The stress binary holds the line itself rather than trusting the script: it
+declares the emulator's limits to the harness (with headroom: 9 000 messages
+and 7.5 MiB of encoded messages per queue), so a drain corpus past them is
+refused before the sweep, its own `dlq_drain` corpus is capped to them, and an
+offered-load rung stops once its backlog reaches them. A drain that loses
+messages anyway stalls and is recorded as a failure, never as a short row.
 
-Everything that makes a drain row a rate still holds at 60 000: the window
-runs tens of seconds against a 1 s floor, the group assembles in the first
-handful of messages, and `--drain-max-bytes` still binds the 64 KiB leg at
-49 152, so that leg is not deviated at all.
+Nothing that holds a backlog runs at 64 KiB. About 115 messages fit the
+emulator's queue at that size: a drain of them is a window far under a second,
+and an offered-load rung's backlog reaches them before its first completion.
+So the binary skips the 64 KiB drains, ladder rungs and `dlq_drain` with a
+printed reason. The 64 KiB publish and FIFO cells still run (FIFO spreads its
+corpus over one queue per shard).
 
 It is recorded on the rows rather than only here. Every drain row carries
-`drain.corpus`, so the document says what each cell drained. Nothing about
-reading an SQS row changes — a rate is a rate — but a shorter window is a
-noisier estimate, which is why the size is in the document and not just in the
-script.
+`drain.corpus`, so the document says what each cell drained, and the
+performance page names the backend whose corpus differs.
 
 The FIFO cell deviates too, and separately, because the drain deviation never
 reaches it: `consume_fifo` holds no barrier and takes no drain, so it publishes
 the tier's 5 000 messages per shard and consumes them through the sequenced
-path. LocalStack serves that path at a few messages per second, which makes
-each of the three FIFO cells (one per payload) a ten-hour cell. SQS runs
+path. That is 5 000 messages per shard queue, which at 64 KiB is past the
+emulator's limits. SQS runs
 **100 per FIFO worker** instead (one worker per shard on this backend), set
 as `SQS_FIFO_MESSAGES` in `scripts/bench.sh` and passed as `--fifo-messages`,
 which replaces the tier's per-consumer count in the same unit; every other
@@ -462,7 +465,7 @@ for scheduling, not published numbers:
 | `redis` | ~166 000 | about an hour |
 | `nats` | ~48 000 | about an hour |
 | `rabbitmq` | ~18 000 | closer to two |
-| `sqs` | ~900 | about an hour, and only because of the corpus deviation above |
+| `sqs` | not timed on the emulator yet | its corpora are small, see the deviation above |
 
 Ratios move with the host; the ordering does not. Time one cell before
 committing an evening to a backend nobody has measured here.
@@ -476,9 +479,9 @@ other knob, including `--drain-messages`, is shared. The script prints a
 `deviation:` line at the top of the in-process log.
 
 This is the mirror image of the SQS deviation. SQS drains a smaller corpus
-because it is the only backend slow enough that the pinned *count* means
-something else there; in-process is allowed a larger one because it is the only
-backend fast enough that the pinned *byte cap* does. At 3 GiB the 64 KiB leg is
+because its emulator holds less than the pinned corpus; in-process is allowed a
+larger one because it is the only backend fast enough that the pinned *byte
+cap* means something else there. At 3 GiB the 64 KiB leg is
 49 152 messages, and the last pre-cap in-process leg drained every one of its
 64 KiB cells in 0.09-0.46 s — under the 1 s floor, so the harness marked all
 eleven rows `setup_bound` and the charts withheld all eleven. The fastest
