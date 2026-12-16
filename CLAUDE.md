@@ -149,10 +149,17 @@ there rather than restating the table in a third place.
   `.github/workflows/ci.yml`). `metrics` and `env-config` are load-bearing:
   the `tests/metrics_inmemory_*.rs` and env-schema tests are gated on them
   and compile to zero tests without them.
-- **Integration tests** require Docker (real brokers via `testcontainers`). The
-  AWS/MSK tests additionally require `LOCALSTACK_AUTH_TOKEN`, supplied via
-  `dotenvx run -- cargo nextest run --features <set>`. See `CONTRIBUTING.md`
-  for per-backend feature sets.
+- **Integration tests** require Docker (real brokers via `testcontainers`) and
+  no secrets. The SNS/SQS tests run against the official AWS Emulator in a
+  container, built on first use from the pinned, checksummed
+  `tests/support/aws-emulator.Dockerfile` through the shared fixture
+  `tests/support/aws_emulator.rs`; no AWS account or token is needed. The
+  fixture points `SSL_CERT_FILE` at each emulator's per-run certificate, so
+  those tests must run under `cargo nextest run` (one process per test). The
+  emulator holds at most 10 000 messages per queue and drops SNS deliveries
+  past about 8 MiB per queue: keep test corpora well under both. The MSK-IAM
+  tests set their own dummy AWS credentials and need nothing from `.env`. See
+  `CONTRIBUTING.md` for per-backend feature sets.
 - **Lint gates CI enforces**:
   - `cargo fmt -- --check`
   - `cargo clippy --all-features --all-targets -- -D warnings`
