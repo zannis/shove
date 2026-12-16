@@ -5035,7 +5035,8 @@ fn the_docs_page_names_every_caveat_the_committed_charts_leave_out() {
         if !run.representative {
             assert!(
                 page.contains(&format!("`{backend}` is on no chart"))
-                    && page.contains("LocalStack"),
+                    && page.contains("AWS Emulator")
+                    && page.contains("not tested for load testing"),
                 "the page must say {backend} is left off the charts, and why"
             );
         }
