@@ -34,9 +34,9 @@ never supplies a throughput point. A window under 1 s is too short to publish
 as a rate, even a lower bound, so such a cell is not plotted. Redeliveries are
 counted once.
 
-The document these charts render from measures six backends: **in-process**,
-**Kafka**, **NATS JetStream**, **core NATS**, **RabbitMQ** and **Redis**. It was
-measured on shove 0.18.1 on 2026-12-15 and 2026-12-16, on an Apple M4 Max
+The document these charts render from measures seven backends: **in-process**,
+**Kafka**, **NATS JetStream**, **core NATS**, **RabbitMQ**, **Redis** and
+**SQS** (on LocalStack). It was measured on shove 0.18.1 on 2026-12-15 and 2026-12-16, on an Apple M4 Max
 (16 cores, 64 GB) running macOS 26.6.2, built with
 rustc 1.91.1 (ed61e7d7e 2025-11-07). Every run was measured on the same host: the harness refuses to
 merge runs from different hosts into one document. Every row ran the
@@ -56,8 +56,16 @@ p99. The harness now warms every publisher with
 the drain fill's producers and the ladder's paced producers), so Kafka's rows
 measure steady state.
 
-SQS is not in this document: it was skipped in this pass, and its LocalStack
-numbers are in the 0.18.0 document in git history.
+`sqs` is on no chart. Its numbers describe LocalStack, not the AWS service, so
+they are stated here rather than drawn beside the other backends. SQS has no
+coordinated consumer groups, so its parallel consume is the `supervisor` flow,
+the same `run` primitive every other backend measures as `consume_parallel`.
+LocalStack drains the `supervisor` flow at about 2,200-3,000 msg/s at 64 B,
+2,300-3,300 msg/s at 1 KiB and 1,200-2,100 msg/s at 64 KiB, at one to eight
+consumers. The `consume_batch` drain, clamped to `ReceiveMessage`'s ten
+messages per batch, runs 2,900-3,800 msg/s at 64 B, 2,700-3,800 at 1 KiB and
+1,300-2,600 at 64 KiB. That flat profile is LocalStack's own ceiling, not
+SQS's. SQS was measured on 2026-12-16 on AC power with Low Power Mode off.
 
 Every containerised drain-capable backend drains six million messages at 64 B,
 3,145,728 at 1 KiB and 49,152 at 64 KiB, under the 3 GiB byte cap. In-process,
