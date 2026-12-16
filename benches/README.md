@@ -394,9 +394,11 @@ messages anyway stalls and is recorded as a failure, never as a short row.
 Nothing that holds a backlog runs at 64 KiB. About 115 messages fit the
 emulator's queue at that size: a drain of them is a window far under a second,
 and an offered-load rung's backlog reaches them before its first completion.
-So the binary skips the 64 KiB drains, ladder rungs and `dlq_drain` with a
-printed reason. The 64 KiB publish and FIFO cells still run (FIFO spreads its
-corpus over one queue per shard).
+The publish cells and `dlq_drain` fill one queue with no consumer reading it,
+so they are no different. The binary skips every one of these at 64 KiB with a
+printed reason, and caps the publish and `dlq_drain` corpora at the smaller
+payloads to what the queue holds. Only the 64 KiB FIFO cells run, since FIFO
+spreads its corpus over one queue per shard.
 
 It is recorded on the rows rather than only here. Every drain row carries
 `drain.corpus`, so the document says what each cell drained, and the

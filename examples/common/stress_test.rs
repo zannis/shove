@@ -2456,8 +2456,9 @@ pub struct HarnessConfig<B: Backend> {
     /// harness's own DLQ corpus is capped to them, and a rung's backlog stops
     /// at them.
     pub queue_limits: Option<QueueLimits>,
-    /// Cells that hold a backlog in one queue — drains, offered-load rungs
-    /// and the DLQ drain — are dropped above this payload, with the reason:
+    /// Cells that hold a backlog in one queue — drains, offered-load rungs,
+    /// the publish cells and the DLQ drain — are dropped above this payload,
+    /// with the reason:
     /// where too few messages of that size fit the queue to measure.
     pub backlog_payload_limit: Option<(usize, &'static str)>,
     /// The flows this backend cannot run, each with the reason recorded in
@@ -7376,7 +7377,7 @@ fn filter_scenarios<B: Backend>(
             continue;
         }
         let holds_backlog =
-            scenario.drain.is_some() || scenario.load.is_some() || scenario.flow == Flow::DlqDrain;
+            scenario.drain.is_some() || scenario.load.is_some() || fills_one_queue(scenario.flow);
         if let Some((limit, reason)) = hcfg.backlog_payload_limit
             && holds_backlog
             && scenario.payload_bytes > limit
@@ -7384,7 +7385,8 @@ fn filter_scenarios<B: Backend>(
             if !drain_announced {
                 drain_announced = true;
                 eprintln!(
-                    "skipping drains, offered-load rungs and dlq_drain above {limit} B — {reason}"
+                    "skipping drains, offered-load rungs, publish cells and dlq_drain above \
+                     {limit} B — {reason}"
                 );
             }
             continue;
@@ -7608,23 +7610,34 @@ fn refused_drain_capacity<B: Backend>(
     })
 }
 
-/// Cap each `dlq_drain` corpus to what a limited queue holds. The corpus is
-/// the harness's own floor rather than an operator flag, so it is fitted to
-/// the backend instead of refused, and the rows record what ran.
-fn fit_dlq_corpus<B: Backend>(hcfg: &HarnessConfig<B>, scenarios: &mut [Scenario]) {
+/// Whether a flow fills one queue with no consumer reading it while it runs:
+/// the publish cells fill the topic's subscribed queue, the DLQ drain fills
+/// its DLQ before draining it.
+fn fills_one_queue(flow: Flow) -> bool {
+    matches!(
+        flow,
+        Flow::PublishSingle | Flow::PublishBatch | Flow::DlqDrain
+    )
+}
+
+/// Cap each corpus that fills one queue to what a limited queue holds. That
+/// corpus is the harness's own (the tier's, or its floor) rather than an
+/// operator flag, so it is fitted to the backend instead of refused, and the
+/// rows record what ran.
+fn fit_queue_corpus<B: Backend>(hcfg: &HarnessConfig<B>, scenarios: &mut [Scenario]) {
     let Some(limits) = hcfg.queue_limits else {
         return;
     };
-    let mut announced: Vec<usize> = Vec::new();
-    for s in scenarios.iter_mut().filter(|s| s.flow == Flow::DlqDrain) {
+    let mut announced: Vec<(Flow, usize)> = Vec::new();
+    for s in scenarios.iter_mut().filter(|s| fills_one_queue(s.flow)) {
         let capacity = limits.capacity(s.payload_bytes);
         if s.messages > capacity {
-            if !announced.contains(&s.payload_bytes) {
-                announced.push(s.payload_bytes);
+            if !announced.contains(&(s.flow, s.payload_bytes)) {
+                announced.push((s.flow, s.payload_bytes));
                 eprintln!(
-                    "note: the dlq_drain corpus at {} B is capped from {} to {capacity} messages, \
-                     the most this backend's queue holds",
-                    s.payload_bytes, s.messages
+                    "note: the {} corpus at {} B is capped from {} to {capacity} messages, the \
+                     most this backend's queue holds",
+                    s.flow, s.payload_bytes, s.messages
                 );
             }
             s.messages = capacity;
@@ -7692,7 +7705,7 @@ fn select_scenarios<B: Backend>(
         hcfg,
         build_scenarios(cli, default_flow, hcfg.fifo_workers, hcfg.batch_size_cap),
     );
-    fit_dlq_corpus(hcfg, &mut scenarios);
+    fit_queue_corpus(hcfg, &mut scenarios);
     if let Some(reason) = refused_drain_capacity(hcfg, &scenarios) {
         return Err(reason);
     }
@@ -13301,6 +13314,31 @@ mod tests {
     }
 
     #[test]
+    fn a_publish_corpus_is_capped_to_what_its_subscribed_queue_holds() {
+        // The publish cells fill the topic's queue with no consumer reading it.
+        let cli = cli_args(&[
+            "--flow",
+            "publish-single,publish-batch",
+            "--payload",
+            "64",
+            "--tier",
+            "moderate",
+            "--handler",
+            "zero",
+        ]);
+        let limits = QueueLimits {
+            messages: 1_000,
+            bytes: 64 * 1024,
+        };
+        let scenarios =
+            select_scenarios(&cli, &queue_limited(), Flow::ConsumerGroup).expect("runs");
+        assert_eq!(scenarios.len(), 2);
+        for s in &scenarios {
+            assert_eq!(s.messages, limits.capacity(64), "{s:?}");
+        }
+    }
+
+    #[test]
     fn drains_above_the_payload_limit_are_dropped_and_every_other_cell_kept() {
         let hcfg = queue_limited()
             .without_backlog_cells_above(1024, "too few messages fit a 64 KiB drain");
@@ -13354,7 +13392,10 @@ mod tests {
             .collect();
         assert!(kept.contains(&(Flow::DlqDrain, 64)), "{kept:?}");
         assert!(!kept.contains(&(Flow::DlqDrain, 65536)), "{kept:?}");
-        assert!(kept.contains(&(Flow::PublishSingle, 65536)), "{kept:?}");
+        // A publish cell fills its subscribed queue with no consumer, so it
+        // holds a backlog too; FIFO spreads its corpus over a queue per shard.
+        assert!(kept.contains(&(Flow::PublishSingle, 64)), "{kept:?}");
+        assert!(!kept.contains(&(Flow::PublishSingle, 65536)), "{kept:?}");
         assert!(kept.contains(&(Flow::ConsumeFifo, 65536)), "{kept:?}");
     }
 

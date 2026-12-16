@@ -59,8 +59,8 @@ MATRIX=(
 # 64 B and 1 KiB legs drain the full 7 000. The stress binary refuses a corpus
 # past the emulator's limits rather than writing a short row, caps its own
 # dlq_drain corpus to them, stops a ladder rung whose backlog reaches them,
-# and skips every 64 KiB cell that holds a backlog (drains, rungs, dlq_drain):
-# too few messages fit the queue at that size to time one.
+# and skips every 64 KiB cell that holds a backlog (drains, rungs, publish
+# cells, dlq_drain): too few messages fit the queue at that size to time one.
 #
 # The row records `drain.corpus`, so the deviation is in the document rather
 # than only here. This is a per-backend corpus, not a second matrix: every
@@ -220,7 +220,7 @@ log="$LOG_DIR/$target-$(date -u +%Y%m%dT%H%M%SZ).log"
 echo "backend:  $target ($example, --features $features)"
 echo "matrix:   ${MATRIX[*]} ${extra[*]:-}"
 if [ "$target" = sqs ]; then
-  echo "deviation: drain corpus $SQS_DRAIN_MESSAGES under a $SQS_DRAIN_MAX_BYTES B cap, not the pinned 6000000 under 3221225472, no 64 KiB drains, rungs or dlq_drain, and FIFO corpus $SQS_FIFO_MESSAGES per FIFO worker — the AWS Emulator's queue limits; see the comments in this script"
+  echo "deviation: drain corpus $SQS_DRAIN_MESSAGES under a $SQS_DRAIN_MAX_BYTES B cap, not the pinned 6000000 under 3221225472, no 64 KiB cell but FIFO, and FIFO corpus $SQS_FIFO_MESSAGES per FIFO worker — the AWS Emulator's queue limits; see the comments in this script"
 fi
 if [ "$target" = nats-core ]; then
   echo "deviation: no drain rows — core NATS keeps nothing for a consumer not yet listening, so the consume flows run only the offered-load ladder and the --drain-* knobs are inert"

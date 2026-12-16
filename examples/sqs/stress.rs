@@ -55,8 +55,9 @@ const EMULATOR_QUEUE_MESSAGES: u64 = 9_000;
 const EMULATOR_QUEUE_BYTES: u64 = 7 * 1024 * 1024 + 512 * 1024;
 
 /// About 115 messages of 64 KiB fit [`EMULATOR_QUEUE_BYTES`]: a drain of them
-/// is a window far under a second, and a rung's backlog reaches them before
-/// its first completion. Every cell that holds a backlog stops at 1 KiB.
+/// is a window far under a second, a rung's backlog reaches them before its
+/// first completion, and a publish cell would overflow its subscribed queue.
+/// Every cell that holds a backlog stops at 1 KiB.
 const EMULATOR_MAX_BACKLOG_PAYLOAD: usize = 1024;
 
 /// Outer publish chunk size — the SNS publisher internally re-chunks to the
@@ -304,7 +305,7 @@ fn fit_to_the_emulator(hcfg: HarnessConfig<Sqs>) -> HarnessConfig<Sqs> {
         .without_backlog_cells_above(
             EMULATOR_MAX_BACKLOG_PAYLOAD,
             "the AWS Emulator holds about 8 MiB per queue, so about 115 messages of 64 KiB \
-             fit, too few to time a drain or hold a rung's backlog",
+             fit, too few to time a drain, hold a rung's backlog or take a publish run",
         )
 }
 
