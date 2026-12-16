@@ -11182,8 +11182,15 @@ mod tests {
                 .iter()
                 .map(|r| r.backend.as_str())
                 .collect::<Vec<_>>(),
-            ["inmemory", "nats", "nats-core", "rabbitmq", "redis", "sqs"],
-            "the document publishes these six backends; Kafka returns with its re-measure"
+            [
+                "inmemory",
+                "kafka",
+                "nats",
+                "nats-core",
+                "rabbitmq",
+                "redis"
+            ],
+            "the document publishes these six backends; SQS was skipped in this pass"
         );
         for run in &doc.runs {
             validate_run(run).unwrap_or_else(|e| {

@@ -110,7 +110,7 @@ comparable with anything: a **single-consumer** drain whose loop spends most
 of each cycle waiting on the Docker VM is measured at a reduced CPU clock, so
 that row is a floor rather than a ceiling. In the committed document it is
 Redis `consume_batch` at 64 B and 1 KiB with one consumer, measured at
-0.554x and 0.624x their `consume_parallel` cells — where an unrelated busy
+0.533x and 0.460x their `consume_parallel` cells — where an unrelated busy
 process on the host takes the same cell *above* that comparator. Do not
 quote, chart or diff a 1c drain rate from this host as a backend or version
 result without reading **A lone consumer on the macOS host clocks down**
@@ -118,7 +118,7 @@ below; on those flows the multi-consumer cells of the same row are the
 comparable ones. The document says so as well as this file: those two cells
 are not in `results[]` at all but in `withheld[]`, carrying
 `comparability: "host_clock_floor"`, so a reader that only parses the JSON
-finds no row to derive 0.554 and 0.624 from — see **`withheld[]`: the cells
+finds no row to derive 0.533 and 0.460 from — see **`withheld[]`: the cells
 the document declines to publish**.
 
 ## The offered-load ladder
@@ -242,17 +242,19 @@ effect survives `pmset -g` reading `powermode 0`. A cell that runs **one**
 consumer whose loop spends most of each cycle waiting on the Docker VM is
 measured at a reduced clock, and the rate it publishes is a floor for that
 flow rather than its ceiling. Where the current document shows it is Redis
-`consume_batch` at 64 B and 1 KiB. At 64 B one consumer draws 165 584 msg/s
-where `consume_parallel` at the same cell draws 299 051 (0.554x), while two
-consumers draw 1 132 925 — 566k each, 3.4x the per-consumer rate at one. At
-1 KiB one consumer draws 147 625 against 236 646 (0.624x). At 64 KiB the
-effect is absent: the one-consumer batch drain runs 1.23x its
-`consume_parallel` cell. Measured 2026-12-15 on shove 0.18.0, Low Power Mode
-off, on the matrix's drain corpus: 6 000 000 messages at 64 B, 3 145 728 at
-1 KiB and 49 152 at 64 KiB.
+`consume_batch` at 64 B and 1 KiB. At 64 B one consumer draws 154 600 msg/s
+where `consume_parallel` at the same cell draws 289 859 (0.533x), while two
+consumers draw 1 135 896 — 568k each, 3.7x the per-consumer rate at one. At
+1 KiB one consumer draws 106 372 against 231 335 (0.460x). At 64 KiB the
+effect is absent: the one-consumer batch drain runs 1.15x its
+`consume_parallel` cell. Measured 2026-12-15 on shove 0.18.1, on battery in
+High Power mode (`powermode 2`) with the maintainer's approval, on the
+matrix's drain corpus: 6 000 000 messages at 64 B, 3 145 728 at 1 KiB and
+49 152 at 64 KiB.
 
-The 0.14.0 document showed the same two cells at 0.457x and 0.439x, and the
-investigation below was run against that one on 2026-09-11, on the same host.
+The 0.14.0 document showed the same two cells at 0.457x and 0.439x and the
+0.18.0 document at 0.554x and 0.624x, and the investigation below was run
+against the 0.14.0 one on 2026-09-11, on the same host.
 The clock is the cause rather than the loop, and each of the three
 measurements that say so excludes something else:
 
@@ -292,9 +294,10 @@ across the multi-consumer cells on the same row. Repeated quiet-host runs of
 that Redis cell draw from a 130-270k band, which is why the deficit is not a
 stable rate to reason from. The effect needs a loop that is both
 single-threaded and mostly idle: it is absent at 64 KiB, where 32 MB of reply
-per cycle keeps the core busy and that 1c row runs 1.23x its `consume_parallel`
-instead; absent on Kafka in the 0.14.0 document, whose per-cycle client work
-is heavier; and absent in-process, with no broker and no VM in the cycle.
+per cycle keeps the core busy and that 1c row runs 1.15x its `consume_parallel`
+instead; absent on Kafka, whose per-cycle client work is heavier and whose 1c
+batch drain runs 2.5x its `consume_parallel` cell at 64 B in the 0.18.1
+document; and absent in-process, with no broker and no VM in the cycle.
 
 Nothing in the harness compensates for it. A keep-awake companion would make
 every cell measure a host state the published rows do not have, so the choice
@@ -390,12 +393,11 @@ runs tens of seconds against a 1 s floor, the group assembles in the first
 handful of messages, and `--drain-max-bytes` still binds the 64 KiB leg at
 49 152, so that leg is not deviated at all.
 
-It is recorded in two places rather than only here. Every drain row carries
-`drain.corpus`, so the document says what each cell drained; and when a
-slice's backends disagree the charts name them ("corpus differs by backend:
-… sqs 60k") instead of listing the sizes unattributed. Nothing about reading
-an SQS row changes — a rate is a rate — but a shorter window is a noisier
-estimate, which is why the size is on the chart and not just in the script.
+It is recorded on the rows rather than only here. Every drain row carries
+`drain.corpus`, so the document says what each cell drained. Nothing about
+reading an SQS row changes — a rate is a rate — but a shorter window is a
+noisier estimate, which is why the size is in the document and not just in the
+script.
 
 The FIFO cell deviates too, and separately, because the drain deviation never
 reaches it: `consume_fifo` holds no barrier and takes no drain, so it publishes
@@ -408,22 +410,33 @@ which replaces the tier's per-consumer count in the same unit; every other
 backend runs the tier's count. The row records the corpus it ran in
 `messages`.
 
-**Kafka is not in the 0.18.0 document.** shove's Kafka client builds its
-producer at the first publish, so a measured cell pays that one-off setup
-inside its own window, which skews the short publish cells and the ladder's
-p99. The harness is getting a producer warm-up, and Kafka will be re-measured
-with it in 0.18.1.
+**SQS is not in the 0.18.1 document.** It was skipped in this pass; its
+LocalStack numbers are in the 0.18.0 document in git history.
 
-The 0.18.0 document has other gaps a reader comparing versions should know
-about, each explained on the performance page's "What the 0.18.0 document does
+The 0.18.1 document was measured on 2026-12-15 and 2026-12-16. In-process,
+core NATS, NATS JetStream and Kafka ran on AC power with Low Power Mode off.
+Redis ran on battery in High Power mode (`powermode 2`), with the maintainer's
+approval and the script's power check overridden, since that check refuses any
+mode but 0. An earlier RabbitMQ attempt on battery was stopped part-way and
+left no rows in the document; RabbitMQ was then re-run from its first cell on
+AC power.
+
+Kafka is back in it, measured with the publisher warm-up (see "Warmed
+publishers"): every publisher is built and warmed before its window opens, so
+no Kafka cell pays the producer's one-time setup inside its measurement.
+
+The 0.18.1 document has other gaps a reader comparing versions should know
+about, each explained on the performance page's "What the 0.18.1 document does
 not show":
 
 - NATS JetStream failed `consume_batch` at 64 KiB with four and eight
   consumers on the 25 000 msg/s rung, and `broadcast` at 64 KiB with eight
   consumers, all on the producer's publish-ack timeout.
-- RabbitMQ failed `consumer_group` at 64 KiB with eight consumers as consumed
-  before assembly (see "The in-process byte cap deviation").
-- SQS drains the reduced corpus described above.
+- NATS JetStream's `consume_parallel` drains at 64 B are 4.5 % to 7.5 % below
+  the 0.18.0 pass at every consumer count. That is what was observed, within
+  the run-to-run variance seen on this host.
+- Every Kafka drain at 64 KiB finished in under 1 s, so Kafka publishes no
+  64 KiB drain rate.
 
 Kafka is the reference backend for the batched-consume flow. Its batch and
 parallel scenarios declare one partition per consumer so every group member
@@ -485,10 +498,11 @@ measured rows rather than a forecast. At 32 GiB the 64 KiB leg drains 524 288
 messages — 32 GiB of payload staged in the harness process, which is the cap
 doing exactly what it says. All twelve 64 KiB drain rows land in 3.1-10.8 s,
 every one of them clears the floor as `framework`, and the leg publishes whole
-where it was withheld whole.
+where it was withheld whole. In the 0.18.1 document they land in 1.9-10.5 s.
 
-Rates at that corpus are 43 k-147 k msg/s, well below the 95 k-514 k the same
-cells reported at 49 152. A rate measured over a 0.1 s window does not predict
+Rates at that corpus are 43 k-147 k msg/s in the pass that introduced the cap
+(44 k-241 k in the 0.18.1 document), well below the 95 k-514 k the same cells
+reported at 49 152. A rate measured over a 0.1 s window does not predict
 the rate over a 5 s one, so size the corpus from the window you want, not from
 the throughput a sub-floor cell happened to report. `MIN_FRAMEWORK_CORPUS_MESSAGES`'s
 own doc declines to chase a window that hardware speed keeps moving — a cell
@@ -498,15 +512,16 @@ than the pass.
 It moves the 1 KiB leg too, by design: at 3 GiB that leg was byte-bound at
 3 145 728, and 32 GiB puts it back on the pinned count of 6 000 000 where the
 64 B leg already sits. In-process now runs two of its three legs on the matrix's
-own corpus rather than one, in 2.1-9.8 s per 1 KiB cell, and the 1 KiB cell that
-previously drained in 0.95 s clears the floor with the rest: the leg has no
-`setup_bound` drain row at either payload.
+own corpus rather than one, in 2.1-9.8 s per 1 KiB cell in the pass that
+introduced the cap, and the 1 KiB cell that previously drained in 0.95 s
+cleared the floor with the rest. In-process has since got faster: in the 0.18.1
+document its 1 KiB batch drains with four and eight consumers, and at 64 B its
+batch drains with two, four and eight and its parallel and group drains with
+eight, finish in 0.24-0.81 s and are `setup_bound`.
 
 As with the SQS deviation it is recorded on the rows, not only here: every
-drain row carries `drain.corpus`, and where a slice's backends disagree the
-charts name them — today "corpus differs by backend: inmemory 524k / 6.0M;
-nats, rabbitmq, redis 49k / 3.1M / 6.0M; sqs 49k / 60k" — rather than
-listing sizes unattributed.
+drain row carries `drain.corpus`, and the performance page states the corpus
+each backend drains.
 
 One thing it does **not** fix, so the rerun is not read as fixing it: two cells
 failed "consumed before assembly" at 64 KiB with eight consumers, and the cap
@@ -517,7 +532,9 @@ other is RabbitMQ's `consumer_group`, whose eight-consumer drain ran through
 re-measure. The cap cannot reach it: RabbitMQ stages inside the 8 GB VM at the pinned
 3 GiB, and putting the assembly well under half a corpus needs ~196 k messages,
 or 12 GiB inside that VM. That one is a worker-assembly cost rather than a
-corpus size, and it is still the document's one drain failure.
+corpus size. On the 0.18.1 re-measure the same cell assembled at 352 of
+49 152 and published a row, so the 0.18.1 document has no drain failure; the
+cap is still not what cleared it.
 
 ## Results document and provenance
 
@@ -660,7 +677,7 @@ what was derived from it* below.
 That distinction is the whole difference between this and the
 ignorable-disclaimer mistake this section elsewhere is the repair of. That
 mistake was to make an additive key carry the **retraction** — an old reader
-skips the key and republishes `6.8419…`, the withheld measurement in quotient
+skips the key and republishes `7.3473…`, the withheld measurement in quotient
 form. Here the retraction is the `null`, which no reader can skip; the contract
 states which contract moved, for a reader that has already been stopped by it,
 or refuses one that knows the key and not the version.
@@ -704,11 +721,11 @@ tests) holds the hand-edited artifact to the producer that guards every merge:
 its version gates, every run's row rules, and the declaration it would derive
 from those rows.
 
-All of it expires together, and has once already. The harness never writes a
+All of it expires together, and has twice already. The harness never writes a
 `withheld[]` entry, so a re-measure of Redis writes ordinary rows, no nulls and
-no `document_contract` key, and those tests fail by design. The 0.18.0
-re-measure did exactly that; the same two cells showed the same signature
-against the new numbers (see **A lone consumer on the macOS host clocks
+no `document_contract` key, and those tests fail by design. The 0.18.0 and
+0.18.1 re-measures did exactly that; each time the same two cells showed the
+same signature against the new numbers (see **A lone consumer on the macOS host clocks
 down**), so they were withheld again by hand, with their six derivations nulled
 and the declaration restored. A re-measure where the cells no longer show it
 retires the withholding, and this section is rewritten with the tests.
@@ -728,8 +745,9 @@ The rest of what makes a hand-added claim safe in a generated document:
   only half the job. `scaling_efficiency` is each family's throughput over its
   *one-consumer* row, so withholding that row while leaving the quotient
   published hands a reader the disclaimed number back in derived form: Redis
-  `consume_batch` at 64 B / 2c would publish `6.841980369526968`, which is
-  exactly `1,132,925 / 165,584` — the withheld measurement. Those rows now publish
+  `consume_batch` at 64 B / 2c would publish `7.347317055116929`, which is
+  `1,135,896 / 154,600`, computed from the unrounded rates — the withheld
+  measurement. Those rows now publish
   `scaling_efficiency: null`, and the harness refuses both mistakes: a
   quotient over a withheld baseline, and a `null` where the baseline *is*
   published (which would claim a withholding the document never declared).
@@ -843,19 +861,20 @@ check before trusting a document:
   cell-to-cell noise seen on the same host.
 - A **1-consumer** cell far under its own 2-consumer per-consumer rate on the
   macOS host is that host's clock management, not the backend and not the
-  flow: the measured Redis `consume_batch` 64 B row draws 166k at one
-  consumer against 566k each at two, and repeated quiet-host runs of it draw
+  flow: the measured Redis `consume_batch` 64 B row draws 155k at one
+  consumer against 568k each at two, and repeated quiet-host runs of it draw
   anywhere in 130-270k. Such a row is a floor, so it is not a rate to reason
   from and not comparable across backends or versions — see **A lone consumer
   on the macOS host clocks down**, and the cell's place in `withheld[]` under
   `comparability: "host_clock_floor"`, which is the same statement in the
   data. The per-consumer rate at two consumers is
   the test, and it isolates the affected rows across the whole document: it is
-  3.42x and 2.47x the 1c rate on those two Redis cells, and **at most 1.11x**
-  on every other 1c `consume_batch` drain cell in the document, which hold
-  flat or fall from one to two consumers the way contention makes them. The
-  1.11x is in-process at 64 B, whose 2c row is `setup_bound` rather than
-  `framework`; every other cell is at most 0.91x.
+  3.67x and 3.47x the 1c rate on those two Redis cells, and **at most 1.53x**
+  on every other 1c `consume_batch` drain cell in the document. The 1.53x is
+  in-process at 1 KiB, whose 1c row (877k) is within 1 % of the 0.18.0
+  pass's 884k while its 2c row rose from 1.28M to 2.68M; every other cell is
+  at most 0.97x, holding flat or falling from one to two consumers the way
+  contention makes them.
 
 ## Related benchmarks
 
