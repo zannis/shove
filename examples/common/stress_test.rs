@@ -1006,15 +1006,22 @@ impl QueueLimits {
 }
 
 /// The encoded size of one stress message carrying `payload_bytes`, with the
-/// widest ids so the estimate never undershoots. `u64::MAX` if it cannot be
-/// encoded, which no queue limit admits.
+/// widest ids so the estimate never undershoots. The filler needs no JSON
+/// escaping, so the payload adds exactly its length; the envelope is encoded
+/// once rather than a 64 KiB string per call, since the ladder asks every
+/// sample. `u64::MAX` if it cannot be encoded, which no queue limit admits.
 fn encoded_len(payload_bytes: usize) -> u64 {
-    serde_json::to_vec(&StressTestMsg {
-        id: u64::MAX,
-        published_at_ns: u64::MAX,
-        payload: payload_of(payload_bytes),
-    })
-    .map_or(u64::MAX, |v| v.len() as u64)
+    static ENVELOPE: OnceLock<Option<u64>> = OnceLock::new();
+    let envelope = ENVELOPE.get_or_init(|| {
+        serde_json::to_vec(&StressTestMsg {
+            id: u64::MAX,
+            published_at_ns: u64::MAX,
+            payload: String::new(),
+        })
+        .ok()
+        .map(|v| v.len() as u64)
+    });
+    envelope.map_or(u64::MAX, |e| e.saturating_add(payload_bytes as u64))
 }
 
 /// When an offered-load rung's backlog has grown too large to keep
@@ -13265,6 +13272,19 @@ mod tests {
     /// holds at most 1 000 messages and 64 KiB here, scaled down for speed.
     fn queue_limited() -> HarnessConfig<shove::InMemory> {
         HarnessConfig::<shove::InMemory>::new("sqs").with_queue_limits(1_000, 64 * 1024)
+    }
+
+    #[test]
+    fn the_encoded_size_estimate_matches_an_encoded_message() {
+        for payload in [64, 1024, 65536] {
+            let encoded = serde_json::to_vec(&StressTestMsg {
+                id: u64::MAX,
+                published_at_ns: u64::MAX,
+                payload: payload_of(payload),
+            })
+            .expect("encode");
+            assert_eq!(encoded_len(payload), encoded.len() as u64);
+        }
     }
 
     #[test]
