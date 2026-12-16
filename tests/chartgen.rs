@@ -895,7 +895,7 @@ fn every_chart_carries_only_a_title_a_subtitle_and_a_footer_in_its_margin() {
             "{chart:?}: {subtitle}"
         );
         assert_eq!(
-            footer, "shove 0.18.0 · Apple M4 Max · 2026-12-15 · method: shove.rs/ops/performance",
+            footer, "shove 0.18.1 · Apple M4 Max · 2026-12-16 · method: shove.rs/ops/performance",
             "{chart:?}"
         );
     }
@@ -2185,8 +2185,8 @@ fn a_withheld_baseline_leaves_no_derived_scaling_value_behind() {
     // Relocating a row withholds the measurement. It does not, by itself,
     // withhold what was *computed* from it — and `scaling_efficiency` is
     // computed from exactly the row that moved: each family's throughput over
-    // its one-consumer row. The 64 B / 2c row would publish 6.841980369526968,
-    // which is 1,132,925 / 165,584 — the withheld number in quotient form. A
+    // its one-consumer row. The 64 B / 2c row would publish 7.347317055116929,
+    // which is 1,135,896 / 154,600 — the withheld number in quotient form. A
     // reader that correctly finds no 1c row could still present a conclusion
     // derived from the 1c row, which is the same failure as publishing it.
     //
