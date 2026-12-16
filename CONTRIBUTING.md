@@ -13,8 +13,6 @@ crate locally so your change passes CI on the first try.
   [`testcontainers`](https://docs.rs/testcontainers).
 - **`cargo-nextest`** — this repo runs tests with `cargo nextest run`, not
   `cargo test`. Install with `cargo install cargo-nextest --locked`.
-- **`dotenvx`** — used to load `.env` for the MSK-IAM integration test.
-  Install from https://dotenvx.com.
 
 ## Fast feedback loop (no Docker, no secrets)
 
@@ -56,12 +54,8 @@ certificate. The emulator holds at most 10 000 messages per queue and drops
 what SNS delivers past about 8 MiB per queue, so keep a test's corpus well
 under both.
 
-The MSK-IAM test is documented with `dotenvx`:
-
-```sh
-cp .env.example .env
-dotenvx run -- cargo nextest run --features <backend-feature-set>
-```
+The MSK-IAM tests set their own dummy AWS credentials, so no suite needs a
+secret or a `.env` file.
 
 Per-backend feature sets (matching the CI matrix):
 
@@ -88,8 +82,7 @@ and `libsasl2-dev` for `kafka-gssapi` (Cyrus SASL). `kafka-ssl` alone links
 OpenSSL only, and CI asserts that by checking that `sasl2-sys` is absent from
 its `cargo tree -e features` output and present under `kafka-gssapi`.
 
-Backends that need no secrets (inmemory, rabbitmq, nats, kafka, redis-streams,
-aws-sns-sqs) can be run without `dotenvx`:
+Run any backend's suite with its feature set:
 
 ```sh
 cargo nextest run --features <backend-feature-set>
