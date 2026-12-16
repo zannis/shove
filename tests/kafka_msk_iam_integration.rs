@@ -43,7 +43,7 @@
 //! # Run
 //!
 //! ```
-//! dotenvx run -- cargo nextest run \
+//! cargo nextest run \
 //!     --features kafka-msk-iam,test-support --test kafka_msk_iam_integration --no-capture
 //! ```
 

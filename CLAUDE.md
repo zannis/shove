@@ -158,7 +158,7 @@ there rather than restating the table in a third place.
   those tests must run under `cargo nextest run` (one process per test). The
   emulator holds at most 10 000 messages per queue and drops SNS deliveries
   past about 8 MiB per queue: keep test corpora well under both. The MSK-IAM
-  tests set their own dummy AWS credentials and need nothing from `.env`. See
+  tests set their own dummy AWS credentials, so no suite needs a secret or `.env`. See
   `CONTRIBUTING.md` for per-backend feature sets.
 - **Lint gates CI enforces**:
   - `cargo fmt -- --check`
